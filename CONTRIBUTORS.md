@@ -1,6 +1,6 @@
 # Contributors
 
-Rustdows is stronger because of the time, ideas, code, testing, and feedback shared by its community. We are sincerely grateful to every contributor recognized below for helping improve the project and make it useful to others. The current `main` history credits 73 contributors through commits. The list also recognizes the original creator of Oxid, [@bloodyhill](https://github.com/bloodyhill), and project maintainers [@favdrizz](https://github.com/favdrizz) and [@ValkyrieOS](https://github.com/ValkyrieOS). Pull request numbers are shown where they could be matched to the contribution history.
+Rustdows is maintained by [@favdrizz](https://github.com/favdrizz). The table below credits upstream contributors from the WinRust foundation (MIT OR Apache-2.0), including the original creator of Oxid, [@bloodyhill](https://github.com/bloodyhill). Pull request numbers refer to upstream history.
 
 | Contributor | Pull requests or role |
 |---|---|

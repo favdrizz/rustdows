@@ -7,11 +7,21 @@
 <p align="center">
   <a href="https://github.com/favdrizz/Rustdows/releases/latest"><img src="https://img.shields.io/github/v/release/favdrizz/Rustdows?style=for-the-badge&logo=github&label=release&color=B7410E" alt="Latest release"></a>
   <a href="https://github.com/favdrizz/Rustdows/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/favdrizz/Rustdows/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=build" alt="Build"></a>
+  <a href="https://github.com/favdrizz/Rustdows/issues"><img src="https://img.shields.io/github/issues/favdrizz/Rustdows?style=for-the-badge&color=0078D4" alt="Issues"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?style=for-the-badge" alt="Windows 10 | 11 x64">
   <img src="https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-555?style=for-the-badge" alt="License">
 </p>
 
-<p align="center"><b>English</b> · <a href="README.tr.md">Türkçe</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="NOTICE">Credits</a></p>
+<p align="center">
+  <b>English</b> ·
+  <a href="README.tr.md">Türkçe</a> ·
+  <a href="https://github.com/favdrizz/Rustdows/releases/latest">Download</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/favdrizz/Rustdows/issues">Issues</a> ·
+  <a href="NOTICE">Credits</a>
+</p>
+
+<p align="center"><img src="docs/screenshots/setup.png" alt="Rustdows Setup wizard showing Windows 10/11 profile cards, install modes, and optional features" width="680"></p>
 
 ---
 
@@ -57,6 +67,9 @@ Any of the following removes Rustdows and restores stock Windows components:
 Requires Windows 10/11, Rust toolchain (`1.85+`), and MSVC build tools.
 
 ```powershell
+git clone https://github.com/favdrizz/Rustdows.git
+cd Rustdows
+
 # Build all plugins into payload\ and embed them into the standalone installer
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 Copy-Item -Force target\release\plugin-launcher.exe Rustdows-Setup.exe
@@ -68,10 +81,8 @@ powershell -ExecutionPolicy Bypass -File scripts\check.ps1
 ### Signed auto-updates (maintainers)
 Generate your own Ed25519 key pair with `cargo run -p rustdows-sign -- keygen`, place the **public** key in `update-key.pub`, and keep the **private** key strictly outside the repository (e.g. GitHub Secrets).
 
-## Credits & License
+## License & Credits
 
-Rustdows is maintained by **favdrizz** and distributed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+Maintained by [@favdrizz](https://github.com/favdrizz) and distributed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 
-Special thanks to upstream projects credited in [NOTICE](NOTICE):
-- **WinRust** (`https://github.com/HuhDept/WinRust`) — original native Rust Windows shell foundation.
-- **frame-rust Open Catalog** — MIT-licensed procedural/live wallpaper scene designs.
+Upstream attributions and third-party notices are listed in [NOTICE](NOTICE) and [CONTRIBUTORS.md](CONTRIBUTORS.md).

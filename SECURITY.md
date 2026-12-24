@@ -5,8 +5,7 @@ Older releases are unsupported; please update to the latest release before repor
 ## Reporting a vulnerability
 Please report security vulnerabilities privately using GitHub's **Report a vulnerability** feature:
 https://github.com/favdrizz/Rustdows/security/advisories/new
-Do not report undisclosed vulnerabilities in public Issues, Discussions, pull requests, or Discord.
-If that page is unavailable, message favdrizz privately on Discord: https://discord.gg/5H4r7kBsxP
+Do not report undisclosed vulnerabilities in public Issues, Discussions, or pull requests.
 Please include, when possible:
 - The affected Rustdows version or commit and Windows version.
 - The security impact and conditions required to reproduce it.

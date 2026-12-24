@@ -1,9 +1,19 @@
-# Rustdows
+<p align="center"><img src="assets/logo.svg" alt="Rustdows" width="112"></p>
 
-**Rust ile sıfırdan inşa edilmiş, hızlı ve modern Windows kabuğu.**  
-[.NET yok, Electron yok — tek parça `Rustdows-Setup.exe` ile yüksek yenileme hızlı görev çubuğu, Oxid cam dock, Explorer değişimi, NTFS arama, Görev Yöneticisi ve Ayarlar.]
+<h1 align="center">Rustdows</h1>
 
-[English](README.md) · [Değişiklik Günlüğü](CHANGELOG.md) · [Katkılar ve Lisans](NOTICE)
+<p align="center"><b>Rust ile sıfırdan inşa edilmiş, hızlı ve modern Windows kabuğu.</b><br>.NET yok, Electron yok — tek parça <code>Rustdows-Setup.exe</code> ile sınırsız yenileme hızlı görev çubuğu, Oxid cam dock, Explorer değişimi, NTFS arama, Görev Yöneticisi ve Ayarlar.</p>
+
+<p align="center">
+  <a href="README.md">English</a> ·
+  <b>Türkçe</b> ·
+  <a href="https://github.com/favdrizz/Rustdows/releases/latest">İndir</a> ·
+  <a href="CHANGELOG.md">Değişiklik Günlüğü</a> ·
+  <a href="https://github.com/favdrizz/Rustdows/issues">Sorun Bildir</a> ·
+  <a href="NOTICE">Katkılar ve Lisans</a>
+</p>
+
+<p align="center"><img src="docs/screenshots/setup.png" alt="Rustdows Kurulum sihirbazı" width="680"></p>
 
 ---
 
@@ -22,7 +32,7 @@
 
 ## Kurulum & Kaldırma
 
-- **Kurulum:** [Releases](https://github.com/favdrizz/Rustdows/releases/latest) sayfasından `Rustdows-Setup.exe` dosyasını indirip yönetici olarak çalıştır.
+- **Kurulum:** [GitHub Releases](https://github.com/favdrizz/Rustdows/releases/latest) sayfasından `Rustdows-Setup.exe` dosyasını indirip yönetici olarak çalıştır.
 - **Kaldırma:**
   - `Rustdows-Setup.exe` → **Rustdows'u kaldır** → **Hepsini kaldır**
   - **Ayarlar → Uygulamalar → Yüklü uygulamalar → Rustdows → Kaldır**
@@ -31,11 +41,13 @@
 ## Kaynaktan Derleme
 
 ```powershell
+git clone https://github.com/favdrizz/Rustdows.git
+cd Rustdows
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1
 ```
 
 ## Lisans ve Teşekkür
 
-**MIT OR Apache-2.0** lisanslıdır ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).  
-Orijinal **WinRust** (`HuhDept/WinRust`) ve **frame-rust** Open Catalog projelerine teşekkürler ([NOTICE](NOTICE)).
+[@favdrizz](https://github.com/favdrizz) tarafından sürdürülür ve **MIT OR Apache-2.0** lisansıyla dağıtılır ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).  
+Üçüncü taraf ve temel proje atıfları [NOTICE](NOTICE) ve [CONTRIBUTORS.md](CONTRIBUTORS.md) dosyalarında yer alır.

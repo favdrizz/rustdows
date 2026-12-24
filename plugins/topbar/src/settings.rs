@@ -1081,19 +1081,19 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     second::invalidate();
                     relook(false);
                 }),
-                choice(t!("Увеличение значков", "Icon magnification", tr: "Simge büyütme"), &[
-                    (0, t!("Среднее", "Medium", tr: "Orta").to_string()),
-                    (1, t!("Выкл.", "Off", tr: "Kapalı").to_string()),
-                    (2, t!("Лёгкое", "Subtle", tr: "Hafif").to_string()),
-                    (3, t!("Mac", "Mac", tr: "Mac").to_string()),
+                choice(t!("Увеличение значков", "Icon magnification", tr: "Simge büyütme", tw: "圖示放大"), &[
+                    (0, t!("Среднее", "Medium", tr: "Orta", tw: "中").to_string()),
+                    (1, t!("Выкл.", "Off", tr: "Kapalı", tw: "關閉").to_string()),
+                    (2, t!("Лёгкое", "Subtle", tr: "Hafif", tw: "輕微").to_string()),
+                    (3, t!("Mac", "Mac", tr: "Mac", tw: "Mac").to_string()),
                 ], crate::opt(Opt::DockZoom), |v| {
                     crate::set_opt(Opt::DockZoom, v);
                     relook(true);
                 }),
-                choice(t!("Анимация окон", "Window animations", tr: "Pencere animasyonları"), &[
-                    (0, t!("Плавная", "Smooth", tr: "Akıcı").to_string()),
-                    (1, t!("Выкл.", "Off", tr: "Kapalı").to_string()),
-                    (2, t!("Быстрая", "Fast", tr: "Hızlı").to_string()),
+                choice(t!("Анимация окон", "Window animations", tr: "Pencere animasyonları", tw: "視窗動畫"), &[
+                    (0, t!("Плавная", "Smooth", tr: "Akıcı", tw: "流暢").to_string()),
+                    (1, t!("Выкл.", "Off", tr: "Kapalı", tw: "關閉").to_string()),
+                    (2, t!("Быстрая", "Fast", tr: "Hızlı", tw: "快速").to_string()),
                 ], crate::opt(Opt::WinAnim), |v| crate::set_opt(Opt::WinAnim, v)),
                 choice(t!("Текст", "Text", ja: "文字", pt: "Texto", zh: "文字", es: "Texto", fr: "Texte", tr: "Metin", tw: "文字", ko: "글자 크기", uk: "Текст"), &texts, match crate::opt(Opt::FontPct) { 0 => 100, p => p }, |v| {
                     crate::set_opt(Opt::FontPct, if v == 100 { 0 } else { v });

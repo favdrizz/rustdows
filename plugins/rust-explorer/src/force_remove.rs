@@ -460,7 +460,7 @@ pub(crate) fn run_elevated_force_delete(owner_hwnd: isize, paths: &[PathBuf], ca
     if trimmed == "OK" {
         Ok(())
     } else if trimmed.is_empty() {
-        Err(tf!("Не удалось завершить принудительное удаление", "Could not finish force delete", tr: "Zorla silme tamamlanamadı").to_string())
+        Err(tf!("Не удалось завершить принудительное удаление", "Could not finish force delete", tr: "Zorla silme tamamlanamadı", tw: "無法完成強制刪除").to_string())
     } else {
         Err(trimmed.to_string())
     }

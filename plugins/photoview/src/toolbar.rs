@@ -67,8 +67,8 @@ pub fn build_layout(cw: i32, ch: i32, mode: EditorMode, scale: f32, y_offset: i3
     let btn_h = px(34, scale);
     let specs: Vec<(BarAction, i32, &'static str, &'static str)> = match mode {
         EditorMode::Crop => vec![
-            (BarAction::CropApply, px(98, scale), "\u{E73E}", t!("Применить", "Apply", tr: "Uygula")),
-            (BarAction::CropCancel, px(84, scale), "\u{E711}", t!("Отмена", "Cancel", tr: "İptal")),
+            (BarAction::CropApply, px(98, scale), "\u{E73E}", t!("Применить", "Apply", tr: "Uygula", tw: "套用")),
+            (BarAction::CropCancel, px(84, scale), "\u{E711}", t!("Отмена", "Cancel", tr: "İptal", tw: "取消")),
         ],
         EditorMode::Markup => vec![
             (BarAction::Tool(MarkupTool::Pen), px(34, scale), "\u{E76D}", ""),
@@ -77,15 +77,15 @@ pub fn build_layout(cw: i32, ch: i32, mode: EditorMode, scale: f32, y_offset: i3
             (BarAction::Tool(MarkupTool::Arrow), px(34, scale), "\u{E72A}", ""),
             (BarAction::Tool(MarkupTool::Blur), px(34, scale), "\u{E80A}", ""),
             (BarAction::Undo, px(34, scale), "\u{E7A7}", ""),
-            (BarAction::MarkupApply, px(84, scale), "\u{E73E}", t!("Готово", "Done", tr: "Tamam")),
+            (BarAction::MarkupApply, px(84, scale), "\u{E73E}", t!("Готово", "Done", tr: "Tamam", tw: "完成")),
         ],
         EditorMode::View => vec![
-            (BarAction::Crop, px(76, scale), "\u{E7A8}", t!("Обрезка", "Crop", tr: "Kırp")),
-            (BarAction::Markup, px(88, scale), "\u{E76D}", t!("Правка", "Markup", tr: "İşaretle")),
+            (BarAction::Crop, px(76, scale), "\u{E7A8}", t!("Обрезка", "Crop", tr: "Kırp", tw: "裁切")),
+            (BarAction::Markup, px(88, scale), "\u{E76D}", t!("Правка", "Markup", tr: "İşaretle", tw: "標記")),
             (BarAction::Rotate, px(36, scale), "\u{E7AD}", ""),
-            (BarAction::Copy, px(82, scale), "\u{E8C8}", t!("Копир.", "Copy", tr: "Kopyala")),
-            (BarAction::Save, px(82, scale), "\u{E74E}", t!("Сохр.", "Save", tr: "Kaydet")),
-            (BarAction::Wallpaper, px(112, scale), "\u{E91B}", t!("Обои", "Wallpaper", tr: "Duvar Kağıdı")),
+            (BarAction::Copy, px(82, scale), "\u{E8C8}", t!("Копир.", "Copy", tr: "Kopyala", tw: "複製")),
+            (BarAction::Save, px(82, scale), "\u{E74E}", t!("Сохр.", "Save", tr: "Kaydet", tw: "儲存")),
+            (BarAction::Wallpaper, px(112, scale), "\u{E91B}", t!("Обои", "Wallpaper", tr: "Duvar Kağıdı", tw: "桌布")),
         ],
     };
     let total_w = pad * 2 + specs.iter().map(|s| s.1).sum::<i32>() + gap * specs.len().saturating_sub(1) as i32;

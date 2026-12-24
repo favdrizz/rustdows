@@ -478,7 +478,7 @@ unsafe fn handle_bar_action(hwnd: HWND, act: toolbar::BarAction) {
                     a.immediate_hq = true;
                     a.ed.dirty = true;
                     need_title = true;
-                    toast = Some(rustdows_common::t!("Обрезано", "Cropped", tr: "Kırpıldı"));
+                    toast = Some(rustdows_common::t!("Обрезано", "Cropped", tr: "Kırpıldı", tw: "已裁切"));
                 }
             }
             a.ed.mode = Some(editor::EditorMode::View);
@@ -535,19 +535,19 @@ unsafe fn handle_bar_action(hwnd: HWND, act: toolbar::BarAction) {
     });
     if let Some(img) = do_copy {
         toast = Some(if unsafe { editor::copy_image_to_clipboard(hwnd, &img) } {
-            rustdows_common::t!("Скопировано", "Copied to clipboard", tr: "Panoya kopyalandı")
+            rustdows_common::t!("Скопировано", "Copied to clipboard", tr: "Panoya kopyalandı", tw: "已複製到剪貼簿")
         } else {
-            rustdows_common::t!("Не удалось скопировать", "Copy failed", tr: "Kopyalanamadı")
+            rustdows_common::t!("Не удалось скопировать", "Copy failed", tr: "Kopyalanamadı", tw: "複製失敗")
         });
     }
     if let Some((dst, img)) = do_save {
         match editor::save_image(&dst, &img) {
             Ok(()) => {
                 APP.with_borrow_mut(|a| a.ed.dirty = false);
-                toast = Some(rustdows_common::t!("Сохранено", "Saved", tr: "Kaydedildi"));
+                toast = Some(rustdows_common::t!("Сохранено", "Saved", tr: "Kaydedildi", tw: "已儲存"));
             }
             Err(_) => {
-                toast = Some(rustdows_common::t!("Не удалось сохранить", "Save failed", tr: "Kaydedilemedi"));
+                toast = Some(rustdows_common::t!("Не удалось сохранить", "Save failed", tr: "Kaydedilemedi", tw: "儲存失敗"));
             }
         }
     }
@@ -557,9 +557,9 @@ unsafe fn handle_bar_action(hwnd: HWND, act: toolbar::BarAction) {
             None => dst.is_file(),
         };
         if ready && rustdows_common::wallpaper::set(&dst.to_string_lossy()) {
-            toast = Some(rustdows_common::t!("Обои установлены", "Wallpaper updated", tr: "Duvar kağıdı ayarlandı"));
+            toast = Some(rustdows_common::t!("Обои установлены", "Wallpaper updated", tr: "Duvar kağıdı ayarlandı", tw: "桌布已更新"));
         } else {
-            toast = Some(rustdows_common::t!("Не удалось установить обои", "Could not set wallpaper", tr: "Duvar kağıdı ayarlanamadı"));
+            toast = Some(rustdows_common::t!("Не удалось установить обои", "Could not set wallpaper", tr: "Duvar kağıdı ayarlanamadı", tw: "無法設定桌布"));
         }
     }
     if need_title {
