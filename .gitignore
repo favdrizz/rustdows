@@ -1,0 +1,10 @@
+target/
+/share
+/ripgrep
+/payload/*.exe
+/Rustdows-Setup.exe
+/Rustdows.exe
+*.log
+.claude/
+CLAUDE.md
+.agent-notes/

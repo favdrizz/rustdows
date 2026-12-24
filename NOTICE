@@ -1,0 +1,8 @@
+# Rustdows
+
+**Rustdows** is maintained by **favdrizz** (`https://github.com/favdrizz/Rustdows`) and is dual-licensed under **MIT OR Apache-2.0** (see `LICENSE-MIT` and `LICENSE-APACHE`).
+
+## Upstream Attributions
+
+- **WinRust** (`https://github.com/HuhDept/WinRust`) — Original native Rust Windows shell, taskbar, Explorer replacement, search, task manager, settings, and tooling foundation, dual-licensed under MIT OR Apache-2.0.
+- **frame-rust Open Catalog** — Procedural/live wallpaper scene designs and metadata catalog concepts (MIT License) adapted into `common/src/frame_catalog.rs` and `plugins/rs-wallpaper/src/scenes.rs`.
