@@ -2,6 +2,18 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.8.9
+
+### Added
+- **Themed `Win+Tab` Task View & native virtual desktops (`topbar`):**
+  - Dual backend: real Windows virtual desktops (`IVirtualDesktopManager` + registry) when Explorer is active, and pure-Rust workspaces (up to 9 desktops) when running under `rs-shell`.
+  - Theme-matched full-screen overlay for **Oxid (Liquid Glass)**, **Windows 11 (Fluent+)**, and **Windows 10** with blurred backdrop, live DWM thumbnails for active desktop windows, cached snapshots for off-desktop windows, and uncapped `DwmFlush()` spring animation.
+  - Full mouse & keyboard controls: drag window cards onto desktops, inline themed context menu, mouse wheel desktop switching, `Ctrl+Win+Left/Right/D/F4`, `Delete`, `Enter`, `Esc`, and `topbar --preview taskview`.
+  - Crash/exit window safety: hidden off-desktop HWNDs (+ PIDs) are persisted to `%LOCALAPPDATA%\Rustdows\hidden-workspaces.txt` and automatically restored on shutdown or next startup.
+
+### Fixed
+- Completed repository rebranding across `README.md`, `README.tr.md`, `SECURITY.md`, and `CONTRIBUTORS.md`, embedded setup screenshot (`docs/screenshots/setup.png`), and added missing Traditional Chinese (`tw:`) translations so `scripts/check-zh-tw.py` passes cleanly.
+
 ## v0.8.8 (Initial Rustdows Public Release)
 
 ### Added
