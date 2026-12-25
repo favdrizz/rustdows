@@ -1,11 +1,11 @@
-# Rebuild one piece and swap it into %LOCALAPPDATA%\plugin-launcher\bin (set up by user-mode.ps1). No admin, no UAC.
+# Rebuild one piece and swap it into %LOCALAPPDATA%\rustdows\bin (set up by user-mode.ps1). No admin, no UAC.
 #   powershell -ExecutionPolicy Bypass -File scripts\dev-update.ps1 <topbar|rs-shell|rust-explorer|reshell>
 # topbar / reshell are restarted by rs-shell within ~6 s; rs-shell and rust-explorer take effect at the next sign-in
 # (or restart rust-explorer --desktop yourself). Never kills rs-shell: it is the session's shell.
 param([Parameter(Mandatory)][ValidateSet('topbar', 'rs-shell', 'rust-explorer', 'reshell')][string]$Name)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$bin = "$env:LOCALAPPDATA\plugin-launcher\bin"
+$bin = "$env:LOCALAPPDATA\rustdows\bin"
 $exe = "$Name.exe"
 if (-not (Test-Path "$bin\rs-shell.exe")) { throw "run scripts\user-mode.ps1 first" }
 Push-Location $root; cargo build --release -p $Name; $rc = $LASTEXITCODE; Pop-Location

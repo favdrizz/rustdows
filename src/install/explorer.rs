@@ -22,7 +22,8 @@ pub(crate) fn rx_dir() -> PathBuf {
 // installing user), rs-shell --overlay starts at sign-in and, with the ReplaceExplorer switch, ends the shell Explorer once topbar
 // and the rust-explorer desktop are on screen. AutoRestartShell is set to 0 so Windows does not bring Explorer back.
 // Uninstall puts everything back and starts Explorer again. rs-shell itself hands the session back to Explorer if topbar dies.
-pub(crate) const RX_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-explorer";
+pub(crate) const RX_STATE: &str = r"HKLM\SOFTWARE\Rustdows\rust-explorer";
+const LEGACY_RX_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-explorer";
 pub(crate) const WINLOGON_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
 const RX_SETUP_PENDING: Dword<'static> = (RX_STATE, "SetupPending");
 const AUTO_RESTART_SHELL: dword_snapshot::OptionalDwordBackup<'static> = dword_snapshot::OptionalDwordBackup {
@@ -329,7 +330,16 @@ fn restore_folder_bindings() -> Result<(), String> {
 }
 
 pub(crate) fn rx_lnk() -> PathBuf {
-    program_data().join(r"plugin-launcher\rs-overlay.lnk")
+    program_data().join(r"Rustdows\installer\rs-overlay.lnk")
+}
+
+/// Copies any pre-rebrand `HKLM\SOFTWARE\plugin-launcher\rust-explorer` backup into `RX_STATE` once.
+fn migrate_legacy_rx_state() {
+    if run("reg", &["query", RX_STATE]).is_err() && run("reg", &["query", LEGACY_RX_STATE]).is_ok() {
+        if run("reg", &["copy", LEGACY_RX_STATE, RX_STATE, "/s", "/f"]).is_ok() {
+            let _ = run("reg", &["delete", LEGACY_RX_STATE, "/f"]);
+        }
+    }
 }
 
 fn remove_dword((key, name): Dword<'_>) -> Result<(), String> {
@@ -357,6 +367,7 @@ pub(crate) fn rx_installed() -> bool {
     // An interrupted or damaged installation can still have registry changes to undo.
     rx_dir().join("rust-explorer.exe").is_file()
         || !matches!(AUTO_RESTART_SHELL.load(trim_read), Ok(None))
+        || run("reg", &["query", LEGACY_RX_STATE]).is_ok()
 }
 
 pub(crate) fn rx_install() -> Result<(), String> {
@@ -371,6 +382,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
     if !bar_dir().join("topbar.exe").is_file() {
         return Err(t!("сначала установите topbar: без него после отключения Explorer не будет панели", "install topbar first: without it there will be no bar after Explorer is disabled", ja: "先に topbar をインストールしてください。ないとエクスプローラーを無効にした後にバーがなくなります", pt: "instale a topbar primeiro: sem ela não haverá barra depois que o Explorer for desativado", zh: "请先安装 topbar：否则禁用 Explorer 后将没有任务栏", es: "instala primero la topbar: sin ella no habrá barra cuando se desactive el Explorador", de: "Installieren Sie zuerst topbar: Ohne topbar gibt es nach dem Deaktivieren des Explorers keine Leiste", fr: "installez d’abord topbar : sans lui, aucune barre ne sera disponible après la désactivation de l’Explorateur", tr: "önce üst çubuğu yükleyin: Bu yükleme olmazsa, Explorer devre dışı bırakıldıktan sonra çubuğa veda etmeniz gerekecek", tw: "請先安裝 topbar：否則停用檔案總管後將沒有工作列", uk: "спочатку встановіть topbar: без неї після вимкнення Провідника не буде панелі").into());
     }
+    migrate_legacy_rx_state();
     // An older installation may already have applied the tweaks without saving the originals.
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
     let setup_pending = trim_read(RX_SETUP_PENDING)? == Some(1);
@@ -464,6 +476,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
 }
 
 pub(crate) fn rx_uninstall() -> Result<(), String> {
+    migrate_legacy_rx_state();
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
     if !has_snapshot && trim_read(RX_SETUP_PENDING)? == Some(1) {
         // The installer writes the shell associations only after it captures the baseline.
@@ -495,10 +508,12 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
     // Hand back the shell even on a failed import. Keep the executable and every export for retry.
     folder_restore?;
     let _ = fs::remove_file(rx_lnk());
+    let _ = fs::remove_file(program_data().join(r"plugin-launcher\rs-overlay.lnk"));
     // Complete the shell hand-off even if a service failed to return to its saved state.
     service_restore?;
     let _ = fs::remove_file(start_lnk("Rust Explorer"));
     let remove_snapshot = run("reg", &["delete", RX_STATE, "/f"]);
+    let _ = run("reg", &["delete", LEGACY_RX_STATE, "/f"]);
     if has_snapshot {
         remove_snapshot?;
     }

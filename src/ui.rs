@@ -1160,7 +1160,7 @@ pub(crate) fn start(hwnd: HWND, which: usize, job: impl FnOnce() -> Result<Strin
     HOVER.set(None);
     PAGE.set(2);
     unsafe {
-        SetTimer(hwnd, 1, 40, None); // the progress page animates while it waits
+        rustdows_common::vsync::request(hwnd, 0); // the progress page follows display VSync while it waits
         InvalidateRect(hwnd, null(), 0);
     }
     let h = hwnd as isize;
@@ -1177,7 +1177,7 @@ pub(crate) fn start(hwnd: HWND, which: usize, job: impl FnOnce() -> Result<Strin
 
 /// The job ended (WM_DONE): the done page.
 pub(crate) unsafe fn finished(hwnd: HWND) {
-    KillTimer(hwnd, 1);
+    rustdows_common::vsync::cancel(0);
     PAGE.set(3);
     InvalidateRect(hwnd, null(), 0);
 }
@@ -1232,7 +1232,7 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
     if !failed.is_empty() {
         return Err(format!("{}.{}", failed.join("; "), if done.is_empty() { String::new() } else { format!(" {done}.") }));
     }
-    let note = if warned { t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " There are warnings (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告があります (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Há avisos (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 有警告（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Hay advertencias (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Es gibt Warnungen (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Il y a des avertissements (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar var (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 發生警告（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", uk: " Є попередження (див. %ProgramData%\\plugin-launcher\\install.log).") } else { "" };
+    let note = if warned { t!(" Есть предупреждения (см. %ProgramData%\\Rustdows\\installer\\install.log).", " There are warnings (see %ProgramData%\\Rustdows\\installer\\install.log).", ja: " 警告があります (%ProgramData%\\Rustdows\\installer\\install.log を参照)。", pt: " Há avisos (veja %ProgramData%\\Rustdows\\installer\\install.log).", zh: " 有警告（见 %ProgramData%\\Rustdows\\installer\\install.log）。", es: " Hay advertencias (consulta %ProgramData%\\Rustdows\\installer\\install.log).", de: " Es gibt Warnungen (siehe %ProgramData%\\Rustdows\\installer\\install.log).", fr: " Il y a des avertissements (voir %ProgramData%\\Rustdows\\installer\\install.log).", tr: " Uyarılar var (bkz. %ProgramData%\\Rustdows\\installer\\install.log).", tw: " 發生警告（請參閱 %ProgramData%\\Rustdows\\installer\\install.log）。", uk: " Є попередження (див. %ProgramData%\\Rustdows\\installer\\install.log).") } else { "" };
     Ok(format!("{done}.{note}"))
 }
 
@@ -1506,7 +1506,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
 thread_local! { static LANG_OPEN: Cell<Option<HWND>> = const { Cell::new(None) }; } // the open language list
 thread_local! { static LANG_PARENT: Cell<Option<HWND>> = const { Cell::new(None) }; } // the window it belongs to
 thread_local! { static LANG_HOVER: Cell<usize> = const { Cell::new(usize::MAX) }; }
-thread_local! { static LANG_ANIM: Cell<Option<(std::time::Instant, i32, i32)>> = const { Cell::new(None) }; } // opened at, final x, y
+thread_local! { static LANG_ANIM: Cell<Option<(u64, i32, i32)>> = const { Cell::new(None) }; } // fade start (QPC µs; 0 = waits for the first paint), final x, y
 const LANG_ANIM_MS: f32 = 160.0;
 pub(crate) const WM_LANG_DONE: u32 = WM_APP + 9; // a language was picked in the list: say that a restart is needed
 const LANGS: [i18n::Lang; 13] = [i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Ja, i18n::Lang::Pt, i18n::Lang::Zh, i18n::Lang::Cs, i18n::Lang::Es, i18n::Lang::De, i18n::Lang::Fr, i18n::Lang::Tr, i18n::Lang::ZhTw, i18n::Lang::Ko, i18n::Lang::Uk];
@@ -1573,6 +1573,12 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match msg {
         WM_PAINT => {
             paint_lang_list(h);
+            // The opening fade starts once the list is on screen: a slow first paint must not eat it.
+            if let Some((t0, x, y)) = LANG_ANIM.get() {
+                if t0 == 0 {
+                    LANG_ANIM.set(Some((rustdows_common::vsync::now_us(), x, y)));
+                }
+            }
             0
         }
         WM_MOUSEMOVE => {
@@ -1613,21 +1619,29 @@ unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
             DestroyWindow(h);
             0
         }
-        WM_TIMER => {
-            // opening animation: fades in while sliding down into place, ease-out
-            if let Some((t0, x, y)) = LANG_ANIM.get() {
-                let t = (t0.elapsed().as_secs_f32() * 1000.0 / LANG_ANIM_MS).min(1.0);
-                let e = 1.0 - (1.0 - t).powi(3);
-                SetLayeredWindowAttributes(h, 0, (255.0 * e) as u8, LWA_ALPHA);
-                SetWindowPos(h, null_mut(), x, y - (8.0 * lang_scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                if t >= 1.0 {
-                    KillTimer(h, 1);
-                    LANG_ANIM.set(None);
+        m if m == rustdows_common::vsync::WM_APP_VSYNC => {
+            // opening animation on display VSync: fades in while sliding down into place, ease-out
+            if wp == 1 {
+                rustdows_common::vsync::ack(1);
+                match LANG_ANIM.get() {
+                    Some((0, ..)) => {} // not painted yet: the fade starts on the first paint
+                    Some((t0, x, y)) => {
+                        let t = (rustdows_common::vsync::now_us().saturating_sub(t0) as f32 / 1000.0 / LANG_ANIM_MS).min(1.0);
+                        let e = 1.0 - (1.0 - t).powi(3);
+                        SetLayeredWindowAttributes(h, 0, (255.0 * e) as u8, LWA_ALPHA);
+                        SetWindowPos(h, null_mut(), x, y - (8.0 * lang_scale() * (1.0 - e)) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        if t >= 1.0 {
+                            rustdows_common::vsync::cancel(1);
+                            LANG_ANIM.set(None);
+                        }
+                    }
+                    None => rustdows_common::vsync::cancel(1),
                 }
             }
             0
         }
         WM_DESTROY => {
+            rustdows_common::vsync::cancel(1);
             LANG_OPEN.set(None);
             LANG_ANIM.set(None);
             if let Some(p) = LANG_PARENT.get() {
@@ -1659,8 +1673,8 @@ pub(crate) unsafe fn open_lang_list(hwnd: HWND) {
     LANG_PARENT.set(Some(hwnd));
     LANG_OPEN.set(Some(list));
     SetLayeredWindowAttributes(list, 0, 0, LWA_ALPHA);
-    LANG_ANIM.set(Some((std::time::Instant::now(), pt.x, pt.y)));
-    SetTimer(list, 1, 10, None);
+    LANG_ANIM.set(Some((0, pt.x, pt.y))); // 0 = clock starts on the list's first paint
+    rustdows_common::vsync::request(list, 1);
     ShowWindow(list, SW_SHOW);
     SetForegroundWindow(list);
     InvalidateRect(hwnd, null(), 0); // the caret points up while the list is open
@@ -1734,8 +1748,11 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         },
         WM_LANG_DONE => lang_changed(hwnd, wp != 0),
         WM_DONE => finished(hwnd),
-        WM_TIMER if wp == 1 => {
-            InvalidateRect(hwnd, null(), 0); // the progress page's animation
+        m if m == rustdows_common::vsync::WM_APP_VSYNC => {
+            if wp == 0 {
+                rustdows_common::vsync::ack(0);
+                InvalidateRect(hwnd, null(), 0); // the progress page's sweep follows display VSync
+            }
         }
         WM_CLOSE if BUSY.load(Relaxed) => {} // closing mid-install would leave the system half-changed
         WM_DESTROY => {
@@ -1744,6 +1761,8 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     DestroyWindow(h);
                 }
             });
+            rustdows_common::vsync::cancel(0);
+            rustdows_common::vsync::stop();
             PostQuitMessage(0)
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

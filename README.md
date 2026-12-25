@@ -72,14 +72,14 @@ cd Rustdows
 
 # Build all plugins into payload\ and embed them into the standalone installer
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
-Copy-Item -Force target\release\plugin-launcher.exe Rustdows-Setup.exe
+Copy-Item -Force target\release\rustdows.exe Rustdows-Setup.exe
 
 # Run clippy (-D warnings) and tests across both workspaces
 powershell -ExecutionPolicy Bypass -File scripts\check.ps1
 ```
 
 ### Signed auto-updates (maintainers)
-Generate your own Ed25519 key pair with `cargo run -p rustdows-sign -- keygen`, place the **public** key in `update-key.pub`, and keep the **private** key strictly outside the repository (e.g. GitHub Secrets).
+Generate your own Ed25519 key pair with `cargo run -p rustdows-sign -- keygen update-key.pub`, place the **public** key in `update-key.pub`, and add the contents of `%USERPROFILE%\.rustdows\update-signing.key` as the `RUSTDOWS_SIGNING_KEY` GitHub Actions secret (never commit the private key). Tagged releases automatically publish `manifest.txt` and `manifest.sig` when that secret is configured.
 
 ## License & Credits
 

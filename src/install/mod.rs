@@ -52,7 +52,7 @@ pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), Stri
 }
 
 pub(crate) fn log(s: &str) {
-    let d = program_data().join("plugin-launcher");
+    let d = program_data().join(r"Rustdows\installer");
     // SYSTEM and admins append here: a folder another user made first must not stay theirs (a link in place of the log
     // would send the lines anywhere). A junction is removed, not followed: its target is somebody else's folder.
     if fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -99,7 +99,7 @@ pub(crate) fn disk_payload() -> Option<PathBuf> {
 /// Unpacks the `need`ed bundled plugins, runs `f` on them, deletes them. The folder is under Program Files (admin-only writable),
 /// not %TEMP%: a user-level process must not be able to swap an exe that is about to be installed as a SYSTEM task.
 pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
-    let d = program_files().join(format!("plugin-launcher-tmp-{}", std::process::id()));
+    let d = program_files().join(format!("rustdows-tmp-{}", std::process::id()));
     fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     let disk = disk_payload();
     let unpack = |n: &&str| -> Result<(), String> {
@@ -126,7 +126,7 @@ pub(crate) fn program_files() -> PathBuf {
 pub(crate) fn checkpoint() -> Result<(), String> {
     // a stuck System Restore must not hold the whole install (#331); powershell is left to finish on its own
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-Command", "Checkpoint-Computer -Description 'Plugin Launcher' -RestorePointType MODIFY_SETTINGS"])));
+    std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-Command", "Checkpoint-Computer -Description 'Rustdows' -RestorePointType MODIFY_SETTINGS"])));
     rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap_or_else(|_| Err("Checkpoint-Computer: > 15 s".into()))
 }
 
@@ -158,7 +158,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
     updater_sync(); // first install: the Rustdows-update task appears (a failure is a warning)
     let w = WARN.lock().unwrap().clone();
     log(&format!("{}: {} {}", p.name, if was { t!("обновлён", "updated", ja: "更新済み", pt: "atualizado", zh: "已更新", es: "actualizado", de: "aktualisiert", fr: "mis à jour", tr: "güncellendi", tw: "已更新", uk: "оновлено") } else { t!("установлен", "installed", ja: "インストール済み", pt: "instalado", zh: "已安装", es: "instalado", de: "installiert", fr: "installé", tr: "yüklendi", tw: "已安裝", uk: "установлено") }, w.join(" | ")));
-    let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", uk: " Попереджень: {} (див. %ProgramData%\\plugin-launcher\\install.log).", w.len()) };
+    let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\Rustdows\\installer\\install.log).", " Warnings: {} (see %ProgramData%\\Rustdows\\installer\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\Rustdows\\installer\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\Rustdows\\installer\\install.log).", zh: " 警告：{}（见 %ProgramData%\\Rustdows\\installer\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\Rustdows\\installer\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\Rustdows\\installer\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\Rustdows\\installer\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\Rustdows\\installer\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\Rustdows\\installer\\install.log）。", uk: " Попереджень: {} (див. %ProgramData%\\Rustdows\\installer\\install.log).", w.len()) };
     Ok(format!("{} {}.{note}", p.name, if was { t!("обновлён", "updated", ja: "更新済み", pt: "atualizado", zh: "已更新", es: "actualizado", de: "aktualisiert", fr: "mis à jour", tr: "güncellendi", tw: "已更新", uk: "оновлено") } else { t!("установлен", "installed", ja: "インストール済み", pt: "instalado", zh: "已安装", es: "instalado", de: "installiert", fr: "installé", tr: "yüklendi", tw: "已安裝", uk: "установлено") }))
 }
 
@@ -171,7 +171,7 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     updater_sync();
     let w = WARN.lock().unwrap().clone();
     log(&format!("{}: {} {}", p.name, t!("удалён", "removed", ja: "削除済み", pt: "removido", zh: "已移除", es: "quitado", de: "entfernt", fr: "supprimé", tr: "kaldırıldı", tw: "已移除", uk: "видалено"), w.join(" | ")));
-    let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\plugin-launcher\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\plugin-launcher\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\plugin-launcher\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\plugin-launcher\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\plugin-launcher\\install.log）。", uk: " Попереджень: {} (див. %ProgramData%\\plugin-launcher\\install.log).", w.len()) };
+    let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\Rustdows\\installer\\install.log).", " Warnings: {} (see %ProgramData%\\Rustdows\\installer\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\Rustdows\\installer\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\Rustdows\\installer\\install.log).", zh: " 警告：{}（见 %ProgramData%\\Rustdows\\installer\\install.log）。", es: " Advertencias: {} (consulta %ProgramData%\\Rustdows\\installer\\install.log).", de: " Warnungen: {} (siehe %ProgramData%\\Rustdows\\installer\\install.log).", fr: " Avertissements : {} (voir %ProgramData%\\Rustdows\\installer\\install.log).", tr: " Uyarılar: {} (bkz. %ProgramData%\\Rustdows\\installer\\install.log).", tw: " 警告：{}（請參閱 %ProgramData%\\Rustdows\\installer\\install.log）。", uk: " Попереджень: {} (див. %ProgramData%\\Rustdows\\installer\\install.log).", w.len()) };
     Ok(tf!("{} удалён.{note}", "{} removed.{note}", ja: "{} を削除しました。{note}", pt: "{} removido.{note}", zh: "{} 已移除。{note}", es: "{} quitado.{note}", de: "{} entfernt.{note}", fr: "{} supprimé.{note}", tr: "{} kaldırıldı.{note}", tw: "{} 已移除。{note}", uk: "{} видалено.{note}", p.name))
 }
 
@@ -203,7 +203,7 @@ pub(crate) fn rollback() -> Result<String, String> {
     let warnings = WARN.lock().unwrap().join(" | ");
     let note = if warnings.is_empty() { "" } else {
         log(&format!("rollback: {warnings}"));
-        t!(" Есть предупреждения (см. %ProgramData%\\plugin-launcher\\install.log).", " See warnings in %ProgramData%\\plugin-launcher\\install.log.", ja: " 警告は %ProgramData%\\plugin-launcher\\install.log を参照してください。", pt: " Veja os avisos em %ProgramData%\\plugin-launcher\\install.log.", zh: " 警告请见 %ProgramData%\\plugin-launcher\\install.log。", es: " Consulta las advertencias en %ProgramData%\\plugin-launcher\\install.log.", de: " Warnungen siehe %ProgramData%\\plugin-launcher\\install.log.", fr: " Voir les avertissements dans %ProgramData%\\plugin-launcher\\install.log.", tr: " %ProgramData%\\plugin-launcher\\install.log dosyasındaki uyarıları inceleyin.", tw: " 請參閱 %ProgramData%\\plugin-launcher\\install.log 中的警告。", uk: " Див. попередження у %ProgramData%\\plugin-launcher\\install.log.")
+        t!(" Есть предупреждения (см. %ProgramData%\\Rustdows\\installer\\install.log).", " See warnings in %ProgramData%\\Rustdows\\installer\\install.log.", ja: " 警告は %ProgramData%\\Rustdows\\installer\\install.log を参照してください。", pt: " Veja os avisos em %ProgramData%\\Rustdows\\installer\\install.log.", zh: " 警告请见 %ProgramData%\\Rustdows\\installer\\install.log。", es: " Consulta las advertencias en %ProgramData%\\Rustdows\\installer\\install.log.", de: " Warnungen siehe %ProgramData%\\Rustdows\\installer\\install.log.", fr: " Voir les avertissements dans %ProgramData%\\Rustdows\\installer\\install.log.", tr: " %ProgramData%\\Rustdows\\installer\\install.log dosyasındaki uyarıları inceleyin.", tw: " 請參閱 %ProgramData%\\Rustdows\\installer\\install.log 中的警告。", uk: " Див. попередження у %ProgramData%\\Rustdows\\installer\\install.log.")
     };
     if errs.is_empty() {
         Ok(tf!("Все плагины удалены.{note}", "All plugins removed.{note}", ja: "すべてのプラグインを削除しました。{note}", pt: "Todos os plugins foram removidos.{note}", zh: "所有插件已移除。{note}", es: "Se quitaron todos los plugins.{note}", de: "Alle Plugins entfernt.{note}", fr: "Tous les composants ont été supprimés.{note}", tr: "Bütün pluginler yok edildi 💥.{note}", tw: "所有外掛程式已移除。{note}", uk: "Усі плагіни видалено.{note}"))

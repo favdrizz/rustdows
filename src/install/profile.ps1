@@ -1,5 +1,5 @@
 # >>> topbar >>>
-# managed by plugin-launcher: removed together with topbar
+# managed by Rustdows: removed together with topbar
 if (Get-Command zoxide -ErrorAction SilentlyContinue) { Invoke-Expression (& { (zoxide init powershell | Out-String) }) }
 if (Get-Command rg -ErrorAction SilentlyContinue) { Set-Alias grep rg }
 if (Get-Command eza -ErrorAction SilentlyContinue) { function ll { eza -la --git @args } }

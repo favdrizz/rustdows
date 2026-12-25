@@ -335,6 +335,25 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
         restyle(h);
         return 0;
     }
+    // Frames of the open/hover easings come from the VSync pacer; other windows (the notification
+    // centre's switch) handle the same message in their own procedure, so always pass it down.
+    if msg == rustdows_common::vsync::WM_APP_VSYNC && crate::anim::slot_from_wparam(wp).is_some() {
+        let handled = unsafe { crate::anim::on_vsync(h, wp) };
+        let result = unsafe { DefSubclassProc(h, msg, wp, lp) };
+        return if handled { 0 } else { result };
+    }
+    if msg == WM_PAINT {
+        // The opening clock starts once the first frame is on the window, not when painting begins.
+        let result = unsafe { DefSubclassProc(h, msg, wp, lp) };
+        crate::anim::painted(h);
+        return result;
+    }
+    if msg == WM_NCDESTROY {
+        // A window closed mid-animation must not leave its animation state and VSync slot behind.
+        let result = unsafe { DefSubclassProc(h, msg, wp, lp) };
+        crate::anim::forget(h);
+        return result;
+    }
     unsafe {
         match msg {
             WM_ERASEBKGND => {

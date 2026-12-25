@@ -1,6 +1,6 @@
 # Architecture
 
-Rustdows is one installer (`plugin-launcher.exe`, shipped as `Rustdows.exe`) and a set of independent programs ("plugins") that replace
+Rustdows is one installer (`rustdows.exe`, shipped as `Rustdows.exe`) and a set of independent programs ("plugins") that replace
 parts of Windows. Each program is its own exe; none of them links to another. They talk through files, named pipes and the registry.
 
 ## Pieces

@@ -52,7 +52,7 @@ mod tests {
     #[test]
     fn a_missing_source_is_named_not_the_installed_copy() {
         let d = dir("gone");
-        let (src, dst) = (d.join("plugin-launcher-tmp-1").join("rust-explorer.exe"), d.join("rust-explorer.exe"));
+        let (src, dst) = (d.join("rustdows-tmp-1").join("rust-explorer.exe"), d.join("rust-explorer.exe"));
         fs::write(&dst, b"old").unwrap();
         let e = put(&src, &dst).unwrap_err();
         assert!(e.starts_with(&src.display().to_string()), "{e}");

@@ -20,7 +20,6 @@ use rustdows_common::live_wallpaper::{self, Display, Live, displays, fill_crop};
 /// The video's size is known: the crop can be set.
 const WM_LOADED: u32 = WM_APP + 1;
 const TIMER_POLL: usize = 1;
-const TIMER_ANIM: usize = 2;
 const WS_EX_NOREDIRECTIONBITMAP_FLAG: isize = 0x0020_0000;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -250,9 +249,6 @@ impl Surface {
         }
     }
 
-    fn is_unpaused_scene(&self) -> bool {
-        matches!(&self.kind, Kind::Scene(st) if !st.paused)
-    }
 }
 
 impl Drop for Surface {
@@ -285,6 +281,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 true
             });
             if painted { 0 } else { unsafe { DefWindowProcW(hwnd, msg, wp, lp) } }
+        }
+        m if m == rustdows_common::vsync::WM_APP_VSYNC => {
+            if wp == 0 {
+                rustdows_common::vsync::ack(0);
+                SURFACES.with(|cell| {
+                    if let Ok(mut list) = cell.try_borrow_mut() {
+                        for s in list.iter_mut() {
+                            let h = s.hwnd;
+                            if let Kind::Scene(st) = &mut s.kind {
+                                st.tick(h);
+                            }
+                        }
+                    }
+                });
+            }
+            0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -349,22 +361,13 @@ fn main() -> windows_core::Result<()> {
         };
         RegisterClassW(&wc);
 
-        let mut anim_timer_id: usize = 0;
+        let mut anim_hwnd: HWND = null_mut();
         let poll_timer_id = SetTimer(null_mut(), TIMER_POLL, 500, None);
         let mut m: MSG = std::mem::zeroed();
         PostThreadMessageW(GetCurrentThreadId(), WM_TIMER, poll_timer_id, 0);
 
         while rustdows_common::msg::next(&mut m) {
             match m.message {
-                WM_TIMER if m.hwnd.is_null() && m.wParam == anim_timer_id && anim_timer_id != 0 => {
-                    SURFACES.with(|cell| {
-                        for s in cell.borrow_mut().iter_mut() {
-                            if let Kind::Scene(st) = &mut s.kind {
-                                st.tick(s.hwnd);
-                            }
-                        }
-                    });
-                }
                 WM_TIMER if m.hwnd.is_null() => {
                     let now = modified();
                     let edited = now != stamp;
@@ -376,7 +379,8 @@ fn main() -> windows_core::Result<()> {
                     }
                     let front = covering();
                     let game = rustdows_common::eco::game_on();
-                    let want_anim = SURFACES.with(|cell| {
+                    // Animated scenes share the native VSync pacer: one slot on the first running scene window.
+                    let scene: HWND = SURFACES.with(|cell| {
                         let mut list = cell.borrow_mut();
                         if sync(&mut list, &live) || edited {
                             apply_all(&mut list, &live);
@@ -384,14 +388,19 @@ fn main() -> windows_core::Result<()> {
                         for s in list.iter_mut() {
                             s.pause(live.pause && (game || front.iter().any(|&w| covers(w, s.display.rect))));
                         }
-                        list.iter().any(Surface::is_unpaused_scene)
-                    });
-                    if want_anim && anim_timer_id == 0 {
-                        anim_timer_id = SetTimer(null_mut(), TIMER_ANIM, 16, None);
-                    } else if !want_anim && anim_timer_id != 0 {
-                        KillTimer(null_mut(), anim_timer_id);
-                        anim_timer_id = 0;
+                        list.iter().find_map(|s| match &s.kind {
+                            Kind::Scene(st) if !st.paused => Some(s.hwnd),
+                            _ => None,
+                        })
+                    }).unwrap_or(null_mut());
+                    if scene != anim_hwnd && !anim_hwnd.is_null() {
+                        rustdows_common::vsync::cancel(0);
                     }
+                    if !scene.is_null() {
+                        // Re-request every poll: cheap while active, and it wakes the slot again if a post failed.
+                        rustdows_common::vsync::request(scene, 0);
+                    }
+                    anim_hwnd = scene;
                 }
                 WM_LOADED if m.hwnd.is_null() => {
                     SURFACES.with(|cell| apply_all(&mut cell.borrow_mut(), &live));
@@ -402,9 +411,10 @@ fn main() -> windows_core::Result<()> {
                 }
             }
         }
-        if anim_timer_id != 0 {
-            KillTimer(null_mut(), anim_timer_id);
+        if !anim_hwnd.is_null() {
+            rustdows_common::vsync::cancel(0);
         }
+        rustdows_common::vsync::stop();
         SURFACES.with(|cell| cell.borrow_mut().clear());
         MFShutdown()?;
     }

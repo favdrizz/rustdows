@@ -565,11 +565,14 @@ pub fn component_statuses(latest: Option<&str>) -> Vec<(&'static str, &'static s
         .collect()
 }
 
-/// Reads the most recent `autoupdate:` line from `%ProgramData%\plugin-launcher\install.log`
-/// (legacy releases write there instead of `update-state.txt`).
+/// Reads the most recent `autoupdate:` line from `%ProgramData%\Rustdows\installer\install.log`
+/// (falls back to legacy `%ProgramData%\plugin-launcher\install.log` from older releases).
 pub fn read_last_install_log_autoupdate() -> Option<String> {
     let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-    let log = fs::read_to_string(PathBuf::from(pd).join(r"plugin-launcher\install.log")).ok()?;
+    let pd = PathBuf::from(pd);
+    let log = fs::read_to_string(pd.join(r"Rustdows\installer\install.log"))
+        .or_else(|_| fs::read_to_string(pd.join(r"plugin-launcher\install.log")))
+        .ok()?;
     let line = log.lines().rev().find(|l| l.contains("autoupdate:"))?;
     let msg = line.split_once("autoupdate:").map(|(_, rest)| rest.trim()).unwrap_or(line.trim());
     (!msg.is_empty()).then(|| msg.to_string())
@@ -640,9 +643,12 @@ pub fn restart_stale_component(
         // Prefer starting rs-shell directly with the desktop user's normal token: `explorer.exe <shortcut>`
         // shows error -2147219195 when Explorer is replaced by Rustdows.
         if !(sh.is_file() && crate::launch::executable_args(&sh, &["--overlay"])) {
-            let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
-            let lnk = PathBuf::from(pd).join(r"plugin-launcher\rs-overlay.lnk");
-            if lnk.is_file() {
+            let pd = PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()));
+            let lnk = [r"Rustdows\installer\rs-overlay.lnk", r"plugin-launcher\rs-overlay.lnk"]
+                .into_iter()
+                .map(|rel| pd.join(rel))
+                .find(|p| p.is_file());
+            if let Some(lnk) = lnk {
                 let _ = std::process::Command::new("explorer.exe").arg(&lnk).spawn();
             }
         }

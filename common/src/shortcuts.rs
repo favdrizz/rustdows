@@ -188,7 +188,7 @@ pub(crate) fn pf(rel: &str) -> bool {
 }
 
 fn user_bin(exe: &str) -> bool {
-    std::env::var_os("LOCALAPPDATA").is_some_and(|p| PathBuf::from(p).join(r"plugin-launcher\bin").join(exe).is_file())
+    std::env::var_os("LOCALAPPDATA").is_some_and(|p| PathBuf::from(p).join(r"rustdows\bin").join(exe).is_file())
 }
 
 impl Tool {

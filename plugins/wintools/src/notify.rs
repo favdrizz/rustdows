@@ -123,6 +123,7 @@ struct Card {
 }
 
 thread_local!(static CARD: RefCell<Option<Card>> = const { RefCell::new(None) });
+thread_local!(static BAR_PX: Cell<i32> = const { Cell::new(-1) }); // last painted width of the time bar
 
 fn fonts() -> (Font, Font, Font) {
     (Font::new("Segoe UI", 11, 600), Font::new("Segoe UI", 10, 400), Font::new("Segoe UI", 9, 400))
@@ -183,8 +184,11 @@ fn paint_card(dc: HDC, r: RECT, c: &Card) {
 fn set_layered(h: HWND, on: bool, alpha: u8) {
     unsafe {
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let ex = if on { ex | WS_EX_LAYERED as isize } else { ex & !(WS_EX_LAYERED as isize) };
-        SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
+        let want = if on { ex | WS_EX_LAYERED as isize } else { ex & !(WS_EX_LAYERED as isize) };
+        if want != ex {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+            SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
         if on {
             SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA);
         }
@@ -207,7 +211,8 @@ fn leave(h: HWND) {
 
 fn tick(h: HWND) {
     let Some((phase, since, last, x, y, hover)) = CARD.with_borrow(|c| c.as_ref().map(|c| (c.phase, c.since, c.last, c.x, c.y, c.hover))) else { return };
-    let ms = since.elapsed().as_secs_f32() * 1000.0;
+    let now = Instant::now();
+    let ms = now.duration_since(since).as_secs_f32() * 1000.0;
     let moving = anim::enabled();
     let place = |dx: f32, alpha: f32| unsafe {
         SetWindowPos(h, null_mut(), x + (dx * px(1) as f32) as i32, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -229,14 +234,19 @@ fn tick(h: HWND) {
             }
         }
         Phase::Shown => {
-            let dt = if hover { 0.0 } else { last.elapsed().as_secs_f32() * 1000.0 };
-            let done = CARD.with_borrow_mut(|c| {
-                let c = c.as_mut().unwrap();
-                (c.shown, c.last) = (c.shown + dt, Instant::now());
-                c.shown >= LIFE_MS
+            let (done, width, cx, cy) = CARD.with_borrow_mut(|slot| {
+                let c = slot.as_mut().unwrap();
+                let dt = if hover { 0.0 } else { last.elapsed().as_secs_f32() * 1000.0 };
+                c.shown += dt;
+                c.last = now;
+                let (cx, cy) = client(h);
+                let left = (1.0 - c.shown / LIFE_MS).clamp(0.0, 1.0);
+                (c.shown >= LIFE_MS, (cx as f32 * left) as i32, cx, cy)
             });
-            let (cx, cy) = client(h);
-            unsafe { InvalidateRect(h, &RECT { left: 0, top: cy - px(3), right: cx, bottom: cy }, 0) };
+            // The time bar moves under a pixel per VSync at high refresh rates: repaint only when its edge moves.
+            if BAR_PX.replace(width) != width {
+                unsafe { InvalidateRect(h, &RECT { left: 0, top: cy - px(3), right: cx, bottom: cy }, 0) };
+            }
             if done {
                 leave(h);
             }
@@ -266,6 +276,12 @@ unsafe extern "system" fn toast_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return 1,
         WM_PAINT => draw::paint(h, |dc, r| CARD.with_borrow(|c| c.as_ref().map(|c| paint_card(dc, r, c))).unwrap_or(())),
         WM_TIMER => tick(h),
+        m if m == rustdows_common::vsync::WM_APP_VSYNC => {
+            if let Some(slot) = anim::slot_from_wparam(wp) {
+                rustdows_common::vsync::ack(slot);
+                tick(h);
+            }
+        }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_MOUSEMOVE => {
             let at = draw::point(lp);
@@ -303,7 +319,10 @@ unsafe extern "system" fn toast_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             leave(h);
         }
-        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        WM_DESTROY => {
+            anim::forget(h);
+            unsafe { PostQuitMessage(0) }
+        }
         _ => return unsafe { DefWindowProcW(h, msg, wp, lp) },
     }
     0
@@ -345,7 +364,10 @@ fn toast(title: &str, body: &str, open: Option<String>) {
         SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
         SetWindowPos(h, HWND_TOPMOST, x + px(56), y, px(WIDTH), geo.height, SWP_NOACTIVATE);
         ShowWindow(h, SW_SHOWNOACTIVATE);
-        SetTimer(h, 1, 15, None);
+        if anim::bind(h).is_none() {
+            // No free VSync slot: the same easing still runs on a timer.
+            SetTimer(h, 1, 15, None);
+        }
         let mut m: MSG = std::mem::zeroed();
         while rustdows_common::msg::next(&mut m) {
             DispatchMessageW(&m);
@@ -396,12 +418,16 @@ pub fn entries(all: &str, today: &str, yesterday: &str) -> Vec<Entry> {
 
 const HEAD: i32 = 116;
 const LIST_ID: usize = 1;
+const KNOB_MS: f32 = 160.0;
 
 thread_local! {
     static LIST: Cell<isize> = const { Cell::new(0) };
     static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static HOT: Cell<u8> = const { Cell::new(0) }; // 1 the switch, 2 clear
     static KNOB: Cell<f32> = const { Cell::new(0.0) }; // 0 off .. 1 on, moving towards quiet()
+    static KNOB_FROM: Cell<f32> = const { Cell::new(0.0) };
+    static KNOB_T0: Cell<u64> = const { Cell::new(0) };
+    static KNOB_MOVING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// (switch with its label, the switch itself, clear button).
@@ -502,21 +528,33 @@ fn toggle_quiet(h: HWND) {
             let _ = std::fs::write(p, b"");
         }
     }
-    unsafe { SetTimer(h, 3, 15, None) };
+    let target = if quiet() { 1.0 } else { 0.0 };
+    KNOB_FROM.set(KNOB.get());
+    KNOB_T0.set(rustdows_common::vsync::now_us());
+    if anim::enabled() && anim::bind(h).is_some() {
+        anim::hold(h, KNOB_MS); // keeps the frames coming when the opening easing of the same slot ends first
+        KNOB_MOVING.set(true);
+    } else {
+        // Animation effects off or no free slot: the switch is at its new place at once.
+        KNOB.set(target);
+        KNOB_MOVING.set(false);
+        anim::unbind(h);
+        let (area, ..) = controls(h);
+        unsafe { InvalidateRect(h, &area, 0) };
+    }
 }
 
 fn knob_step(h: HWND) {
     let target = if quiet() { 1.0 } else { 0.0 };
-    let step = if anim::enabled() { 15.0 / 160.0 } else { 1.0 };
-    let k = KNOB.get();
-    let k = if target > k { (k + step).min(target) } else { (k - step).max(target) };
-    KNOB.set(k);
+    let t = (rustdows_common::vsync::now_us().saturating_sub(KNOB_T0.get()) as f32 / (KNOB_MS * 1000.0)).clamp(0.0, 1.0);
+    let from = KNOB_FROM.get();
+    KNOB.set(from + (target - from) * anim::ease(t));
     let (area, ..) = controls(h);
-    unsafe {
-        InvalidateRect(h, &area, 0);
-        if k == target {
-            KillTimer(h, 3);
-        }
+    unsafe { InvalidateRect(h, &area, 0) };
+    if t >= 1.0 {
+        KNOB.set(target);
+        KNOB_MOVING.set(false);
+        anim::unbind(h);
     }
 }
 
@@ -545,7 +583,11 @@ unsafe extern "system" fn centre_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return 1;
         }
         WM_ACTIVATE if wp & 0xffff != 0 => load(h),
-        WM_TIMER if wp == 3 => knob_step(h),
+        m if m == rustdows_common::vsync::WM_APP_VSYNC && anim::slot_from_wparam(wp).is_some() => {
+            if KNOB_MOVING.get() {
+                knob_step(h);
+            }
+        }
         WM_MOUSEMOVE => {
             let at = draw::point(lp);
             let (area, _, clear) = controls(h);

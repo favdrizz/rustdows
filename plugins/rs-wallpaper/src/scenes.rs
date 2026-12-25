@@ -1,7 +1,9 @@
-//! Native 60 Hz animated canvas renderer for the 6 `frame-rust` MIT Open Catalog wallpapers
+//! Native uncapped-Hz animated canvas renderer for the 6 `frame-rust` MIT Open Catalog wallpapers
 //! (`aurora-borealis`, `orbital-constellation`, `bokeh-drift`, `synthwave-horizon`,
-//! `minimal-horizon-clock`, `audio-eclipse`). Runs with zero WebView2 or external DLL bloat.
-use std::{f32::consts::TAU, path::Path, ptr::null_mut, time::Instant};
+//! `minimal-horizon-clock`, `audio-eclipse`). Frames follow the display's hardware VSync through
+//! `rustdows_common::vsync` (no 60 Hz timer); runs with zero WebView2 or external DLL bloat.
+use std::{cell::Cell, f32::consts::TAU, mem::size_of, path::Path, ptr::null_mut};
+use rustdows_common::vsync;
 use windows_sys::Win32::{
     Foundation::{HWND, RECT, SYSTEMTIME},
     Graphics::Gdi::*,
@@ -66,13 +68,24 @@ pub struct SceneState {
     pub t: f32,
     pub speed: f32,
     pub paused: bool,
-    last: Instant,
+    last_us: u64,
     nodes: Vec<Node>,
     orbs: Vec<Orb>,
     stars: Vec<Star>,
     buf_w: i32,
     buf_h: i32,
     pixels: Vec<u32>,
+    clock_font: Cell<isize>,
+    clock_font_h: Cell<i32>,
+}
+
+impl Drop for SceneState {
+    fn drop(&mut self) {
+        let font = self.clock_font.replace(0);
+        if font != 0 {
+            unsafe { DeleteObject(font as HGDIOBJ) };
+        }
+    }
 }
 
 fn hash_u32(mut x: u32) -> u32 {
@@ -140,13 +153,15 @@ impl SceneState {
             t: 0.0,
             speed: 1.0,
             paused: false,
-            last: Instant::now(),
+            last_us: vsync::now_us(),
             nodes,
             orbs,
             stars,
             buf_w,
             buf_h,
             pixels: vec![0xFF08_0C15; (buf_w * buf_h) as usize],
+            clock_font: Cell::new(0),
+            clock_font_h: Cell::new(0),
         };
         s.step_dt(0.016);
         s
@@ -159,18 +174,19 @@ impl SceneState {
     pub fn set_paused(&mut self, on: bool) {
         if self.paused != on {
             self.paused = on;
-            self.last = Instant::now();
+            self.last_us = vsync::now_us();
         }
     }
 
+    /// Advances the scene by the real time since the last VSync tick and paints it on the next frame.
     pub fn tick(&mut self, hwnd: HWND) {
         if self.paused {
             return;
         }
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.05);
-        self.last = now;
-        self.step_dt(dt);
+        let now = vsync::now_us();
+        let dt = now.saturating_sub(self.last_us) as f32 / 1_000_000.0;
+        self.last_us = now;
+        self.step_dt(dt.min(0.05));
         if !hwnd.is_null() {
             unsafe { InvalidateRect(hwnd, null_mut(), 0) };
         }
@@ -232,10 +248,13 @@ impl SceneState {
         let inv_h = 1.0 / h.max(1) as f32;
         let t = self.t;
 
+        // Bands and mountain ridge depend only on x: compute them once per frame, not once per pixel.
         let mut curves = [[0.0f32; 4]; 641];
+        let mut ridge = [0.0f32; 641];
         let cw = (w as usize).min(640);
         for x in 0..cw {
             let nx = x as f32 * inv_w;
+            ridge[x] = 0.83 - (nx * 10.5).sin().abs() * 0.06 - (nx * 4.2 + 0.5).cos().abs() * 0.04;
             for b in 0..4 {
                 let phase = t * 0.42 + b as f32 * 1.4;
                 let base = 0.24 + b as f32 * 0.09;
@@ -250,14 +269,13 @@ impl SceneState {
             let bb = (20.0 + ny * 38.0) as i32;
             let row = (y * w) as usize;
             for x in 0..w {
-                let nx = x as f32 * inv_w;
-                let ridge = 0.83 - (nx * 10.5).sin().abs() * 0.06 - (nx * 4.2 + 0.5).cos().abs() * 0.04;
-                if ny >= ridge {
+                let xi = (x as usize).min(cw - 1);
+                if ny >= ridge[xi] {
                     self.pixels[row + x as usize] = pack_bgra(3, 7, 16);
                     continue;
                 }
                 let (mut r, mut g, mut b_col) = (br, bg, bb);
-                let cv = &curves[(x as usize).min(cw - 1)];
+                let cv = &curves[xi];
                 for (band, col) in [(0, (26, 242, 166)), (1, (56, 189, 248)), (2, (133, 82, 245)), (3, (26, 232, 175))] {
                     let dy = (ny - cv[band]).abs();
                     if dy < 0.17 {
@@ -272,8 +290,8 @@ impl SceneState {
             }
         }
 
-        let stars = self.stars.clone();
-        for s in stars {
+        for si in 0..self.stars.len() {
+            let s = self.stars[si];
             let sx = (s.x * w as f32) as i32;
             let sy = (s.y * h as f32) as i32;
             if sx >= 0 && sx < w && sy >= 0 && sy < h {
@@ -304,20 +322,26 @@ impl SceneState {
                 n.y = n.y.clamp(0.0, 1.0);
             }
         }
-        let pts: Vec<(f32, f32, f32)> = self.nodes.iter().map(|n| (n.x * w as f32, n.y * h as f32, n.r)).collect();
+        let (wf, hf) = (w as f32, h as f32);
         let max_d = w.min(h) as f32 * 0.25;
-        for i in 0..pts.len() {
-            for j in (i + 1)..pts.len() {
-                let (ax, ay, _) = pts[i];
-                let (bx, by, _) = pts[j];
-                let d = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        let count = self.nodes.len();
+        for i in 0..count {
+            let a = self.nodes[i];
+            let (ax, ay) = (a.x * wf, a.y * hf);
+            for j in (i + 1)..count {
+                let b = self.nodes[j];
+                let (bx, by) = (b.x * wf, b.y * hf);
+                let (dx, dy) = (bx - ax, by - ay);
+                let d = (dx * dx + dy * dy).sqrt();
                 if d < max_d {
-                    let a = (1.0 - d / max_d) * 0.42;
-                    self.draw_line_additive(ax, ay, bx, by, (56, 189, 248), a);
+                    let alpha = (1.0 - d / max_d) * 0.42;
+                    self.draw_line_additive(ax, ay, bx, by, (56, 189, 248), alpha);
                 }
             }
         }
-        for (px, py, r) in pts {
+        for i in 0..count {
+            let n = self.nodes[i];
+            let (px, py, r) = (n.x * wf, n.y * hf, n.r);
             self.draw_soft_disc(px, py, r * 2.2, (56, 189, 248), 0.45);
             self.draw_soft_disc(px, py, r, (224, 242, 254), 0.95);
         }
@@ -344,8 +368,8 @@ impl SceneState {
                 o.y = -0.15;
             }
         }
-        let orbs = self.orbs.clone();
-        for o in orbs {
+        for oi in 0..self.orbs.len() {
+            let o = self.orbs[oi];
             let px = o.x * w as f32;
             let py = o.y * h as f32;
             let r = o.r * (0.92 + 0.08 * o.p.sin());
@@ -364,6 +388,7 @@ impl SceneState {
         let sun_cy = hor as f32 - h as f32 * 0.06;
         let sun_r = h.min(w) as f32 * 0.18;
 
+        // Sky gradient: one fill per row instead of a per-pixel branch across the whole sky.
         for y in 0..hor {
             let t = y as f32 / hor.max(1) as f32;
             let (sr, sg, sb) = if t < 0.55 {
@@ -374,22 +399,29 @@ impl SceneState {
                 ((44.0 + k * 95.0) as i32, (11.0 + k * 19.0) as i32, (71.0 + k * 38.0) as i32)
             };
             let row = (y * w) as usize;
+            self.pixels[row..row + w as usize].fill(pack_bgra(sr as u8, sg as u8, sb as u8));
+        }
+        // Sun: only inside its bounding box; its scanline cuts show the sky gradient painted above.
+        let sy0 = ((sun_cy - sun_r).floor() as i32).max(0);
+        let sy1 = ((sun_cy + sun_r).ceil() as i32).min(hor - 1);
+        let sx0 = ((sun_cx - sun_r).floor() as i32).max(0);
+        let sx1 = ((sun_cx + sun_r).ceil() as i32).min(w - 1);
+        for y in sy0..=sy1 {
             let dy = y as f32 - sun_cy;
-            for x in 0..w {
+            let cut = y as f32 > sun_cy - sun_r * 0.15 && ((y as f32 - sun_cy + self.t * 3.0) * 0.42).sin() > 0.38;
+            if cut {
+                continue;
+            }
+            let row = (y * w) as usize;
+            for x in sx0..=sx1 {
                 let dx = x as f32 - sun_cx;
-                let d = (dx * dx + dy * dy).sqrt();
-                if d < sun_r {
+                if dx * dx + dy * dy < sun_r * sun_r {
                     let st = ((dy + sun_r) / (2.0 * sun_r)).clamp(0.0, 1.0);
-                    let cut = y as f32 > sun_cy - sun_r * 0.15 && ((y as f32 - sun_cy + self.t * 3.0) * 0.42).sin() > 0.38;
-                    if !cut {
-                        let r = (255.0 - st * 10.0) as u8;
-                        let g = (199.0 - st * 138.0) as u8;
-                        let b = (71.0 + st * 87.0) as u8;
-                        self.pixels[row + x as usize] = pack_bgra(r, g, b);
-                        continue;
-                    }
+                    let r = (255.0 - st * 10.0) as u8;
+                    let g = (199.0 - st * 138.0) as u8;
+                    let b = (71.0 + st * 87.0) as u8;
+                    self.pixels[row + x as usize] = pack_bgra(r, g, b);
                 }
-                self.pixels[row + x as usize] = pack_bgra(sr as u8, sg as u8, sb as u8);
             }
         }
 
@@ -422,13 +454,22 @@ impl SceneState {
         let cy = h as f32 * 0.46;
         let pulse = 0.88 + 0.12 * (self.t * 0.9).sin();
         let inv_s = 1.0 / (w.min(h) as f32 * 0.65);
+        let inv_s2 = inv_s * inv_s;
         for y in 0..h {
-            let dy = (y as f32 - cy) * inv_s;
             let row = (y * w) as usize;
-            for x in 0..w {
-                let dx = (x as f32 - cx) * inv_s;
-                let d = (dx * dx + dy * dy).sqrt().min(1.0);
-                let g = (1.0 - d) * pulse;
+            self.pixels[row..row + w as usize].fill(pack_bgra(8, 12, 21));
+            let dy = y as f32 - cy;
+            let dy2 = dy * dy * inv_s2;
+            if dy2 >= 1.0 {
+                continue;
+            }
+            // Only the glow's bounding span is shaded; the rest of the row keeps the base colour.
+            let span = ((1.0 - dy2).sqrt() / inv_s) as i32 + 1;
+            let xa = (cx as i32 - span).max(0);
+            let xb = (cx as i32 + span).min(w - 1);
+            for x in xa..=xb {
+                let dx = x as f32 - cx;
+                let g = (1.0 - (dx * dx * inv_s2 + dy2).sqrt()).max(0.0) * pulse;
                 let r = (8.0 + g * 20.0) as u8;
                 let gr = (12.0 + g * 35.0) as u8;
                 let b = (21.0 + g * 68.0) as u8;
@@ -511,17 +552,24 @@ impl SceneState {
                 let mut st: SYSTEMTIME = std::mem::zeroed();
                 GetLocalTime(&mut st);
                 let time_str = format!("{:02}:{:02}", st.wHour, st.wMinute);
-                let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
                 let font_h = (dst_h.min(dst_w) / 7).max(48);
-                let font = CreateFontW(-font_h, 0, 0, 0, 300, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-                let old = SelectObject(hdc, font);
+                let mut font = self.clock_font.get();
+                if font == 0 || self.clock_font_h.get() != font_h {
+                    if font != 0 {
+                        DeleteObject(font as HGDIOBJ);
+                    }
+                    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+                    font = CreateFontW(-font_h, 0, 0, 0, 300, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) as isize;
+                    self.clock_font.set(font);
+                    self.clock_font_h.set(font_h);
+                }
+                let old = SelectObject(hdc, font as HGDIOBJ);
                 SetBkMode(hdc, TRANSPARENT as i32);
                 SetTextColor(hdc, 0x00FC_FAF8);
                 let mut rc = RECT { left: 0, top: dst_h / 2 - font_h, right: dst_w, bottom: dst_h / 2 + font_h };
                 let wide_t: Vec<u16> = time_str.encode_utf16().chain([0]).collect();
                 DrawTextW(hdc, wide_t.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(hdc, old);
-                DeleteObject(font);
             }
         }
     }

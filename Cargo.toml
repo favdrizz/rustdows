@@ -1,11 +1,11 @@
 [package]
-name = "plugin-launcher"
+name = "rustdows"
 version = "0.8.11"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
-name = "plugin-launcher"
+name = "rustdows"
 path = "src/main.rs"
 test = false # the embedded manifest demands admin: a test exe could not start from a normal shell
 
@@ -134,3 +134,6 @@ opt-level = 3 # the macOS style writes its glass and its fills into pixels itsel
 
 [profile.release.package.rust-glass]
 opt-level = 3 # Liquid Glass: per-frame work for the macOS style
+
+[profile.release.package.rs-wallpaper]
+opt-level = 3 # software canvas wallpapers: per-pixel animation at the display's refresh rate

@@ -15,7 +15,7 @@ HKLM is real.
 
 ## The installer cannot run its own tests
 
-`plugin-launcher.exe` has `test = false`: its manifest demands admin, so a test exe could not start from a normal shell. Testable
+`rustdows.exe` has `test = false`: its manifest demands admin, so a test exe could not start from a normal shell. Testable
 installer logic lives in modules registered as extra `[[test]]` targets in the root `Cargo.toml` (`selection.rs`, `task.rs`,
 `install/put.rs`, `update/manifest.rs`, `update/swap.rs`, parts of `install/explorer/`). Such a file may use only `std` and the
 `t!`/`tf!` macros. Put new pure logic there, not in a file that pulls in the whole `crate::*`.
@@ -23,7 +23,7 @@ installer logic lives in modules registered as extra `[[test]]` targets in the r
 ## Install code was not run end to end
 
 `src/install/` has not been run in full on a live system. Test one plugin at a time and read the install log
-(`%ProgramData%\plugin-launcher\install.log`, UTF-8: `Get-Content -Encoding UTF8`). Success is `<plugin>: updated` or `installed`;
+(`%ProgramData%\Rustdows\installer\install.log`, UTF-8: `Get-Content -Encoding UTF8`). Success is `<plugin>: updated` or `installed`;
 warnings follow `|`. Failure is `ERROR` (`ОШИБКА` in Russian).
 
 ## Replacing running exes

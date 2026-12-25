@@ -15,7 +15,7 @@ Include enough detail for someone else to reproduce the problem:
 - Your Windows version and which Rustdows plugins are installed.
 - The steps that lead to the issue and what you expected to happen.
 - Any relevant error messages or screenshots.
-- If the installer is involved, the end of `%ProgramData%\plugin-launcher\install.log`.
+- If the installer is involved, the end of `%ProgramData%\Rustdows\installer\install.log`.
 
 Issues and discussion in English or Russian are welcome.
 
@@ -29,7 +29,7 @@ From the repository root, build the plugins and installer with:
 powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
 ```
 
-This produces `target\release\plugin-launcher.exe`. Close any running `plugin-launcher.exe` before rebuilding.
+This produces `target\release\rustdows.exe`. Close any running `rustdows.exe` before rebuilding.
 
 ## Tests
 

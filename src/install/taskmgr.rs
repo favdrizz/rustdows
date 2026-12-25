@@ -4,7 +4,8 @@ use crate::*;
 pub(crate) const TM_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 
 /// Another replacement's Debugger (Process Explorer's "Replace Task Manager" writes the same value), saved once, put back on uninstall.
-pub(crate) const TM_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rtaskmgr-win32";
+pub(crate) const TM_STATE: &str = r"HKLM\SOFTWARE\Rustdows\rtaskmgr-win32";
+const LEGACY_TM_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rtaskmgr-win32";
 
 /// Ours only: a Debugger set by another program is not this plugin.
 pub(crate) fn tm_installed() -> bool {
@@ -17,7 +18,7 @@ pub(crate) fn tm_dir() -> PathBuf {
 
 // Image File Execution Options "Debugger": Windows starts our exe instead of taskmgr.exe (the system file stays untouched, so this is fully reversible).
 pub(crate) fn tm_install() -> Result<(), String> {
-    if let Some(old) = reg_str(TM_KEY, "Debugger").filter(|_| !tm_installed() && reg_str(TM_STATE, "Debugger").is_none()) {
+    if let Some(old) = reg_str(TM_KEY, "Debugger").filter(|_| !tm_installed() && reg_str(TM_STATE, "Debugger").is_none() && reg_str(LEGACY_TM_STATE, "Debugger").is_none()) {
         run("reg", &["add", TM_STATE, "/v", "Debugger", "/t", "REG_SZ", "/d", &old, "/f"])?;
     }
     with_payload(&["Task manager.exe", "rs-du.exe", "debloat.exe"], |d| {
@@ -48,12 +49,13 @@ pub(crate) fn tm_uninstall() -> Result<(), String> {
     let _ = crate::task::delete("rtaskmgr");
     // registry first: with the exe gone, taskmgr.exe would not start at all. Only our value: the key may hold
     // other IFEO settings (e.g. mitigation policies) that are not ours to remove. The replacement found at install comes back.
-    match reg_str(TM_STATE, "Debugger") {
+    match reg_str(TM_STATE, "Debugger").or_else(|| reg_str(LEGACY_TM_STATE, "Debugger")) {
         Some(old) => run("reg", &["add", TM_KEY, "/v", "Debugger", "/t", "REG_SZ", "/d", &old, "/f"])?,
         None if tm_installed() => run("reg", &["delete", TM_KEY, "/v", "Debugger", "/f"])?,
         None => {}
     }
     let _ = run("reg", &["delete", TM_STATE, "/f"]);
+    let _ = run("reg", &["delete", LEGACY_TM_STATE, "/f"]);
     let _ = run("taskkill", &["/f", "/im", "rtaskmgr-win32.exe"]);
     let _ = fs::remove_file(tm_dir().join("rtaskmgr-win32.exe"));
     cleaner_release(bar_dir().join("topbar.exe").is_file());

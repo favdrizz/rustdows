@@ -20,7 +20,7 @@ $dir = Join-Path $env:TEMP "rustdows-release-$Version"
 if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
 New-Item -ItemType Directory $dir | Out-Null
 $exe = Join-Path $dir 'Rustdows.exe'
-Copy-Item "$root\target\release\plugin-launcher.exe" $exe -Force
+Copy-Item "$root\target\release\rustdows.exe" $exe -Force
 $sha = { param($p) (Get-FileHash $p -Algorithm SHA256).Hash.ToLower() }
 # manifest names are the payload.txt names; the asset gets dots for spaces (GitHub would rename it that way anyway)
 $lines = @('rustdows-manifest 1', "version $Version", "$(& $sha $exe) Rustdows.exe")

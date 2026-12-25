@@ -361,8 +361,12 @@ pub fn request(hwnd: HWND, slot: u8) {
     }
     let p = global();
     let s = &p.slots[idx];
-    s.hwnd.store(hwnd as isize, Ordering::Release);
+    let prev = s.hwnd.swap(hwnd as isize, Ordering::AcqRel);
     let was_active = s.active.swap(true, Ordering::AcqRel);
+    if !was_active || prev != hwnd as isize {
+        // Keep the fallback timer aligned with the target display (RDP or DWM without composition).
+        unsafe { update_refresh_hz(hwnd) };
+    }
     p.ensure_thread();
     if !was_active {
         p.wake();

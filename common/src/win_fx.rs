@@ -9,9 +9,9 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
         DestroyWindow, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, LWA_ALPHA, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, WS_CAPTION, WS_EX_LAYERED,
+        GetWindowThreadProcessId, LWA_ALPHA, SW_HIDE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, WS_CAPTION, WS_EX_LAYERED,
     },
 };
 
@@ -85,6 +85,27 @@ unsafe fn is_framed_toplevel(hwnd: HWND) -> bool {
     (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32) & WS_CAPTION != 0
 }
 
+/// Sets or clears `WS_EX_LAYERED` and sends `SWP_FRAMECHANGED`: Windows applies a style change only after that.
+unsafe fn set_layered_style(hwnd: HWND, on: bool) {
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let want = if on { ex | WS_EX_LAYERED as isize } else { ex & !(WS_EX_LAYERED as isize) };
+    if want == ex {
+        return;
+    }
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// Cancels any active transition on `hwnd`, restores opaque alpha, and removes any temporary `WS_EX_LAYERED` style.
 ///
 /// # Safety
@@ -100,15 +121,17 @@ pub unsafe fn ensure_unlayered_visible(hwnd: HWND) {
         })
     });
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let strip = had_layered == Some(false)
-        || (had_layered.is_none()
-            && unsafe { is_framed_toplevel(hwnd) }
-            && (ex & WS_EX_LAYERED as isize) != 0);
+    let layered = (ex & WS_EX_LAYERED as isize) != 0;
+    let strip = match had_layered {
+        Some(true) => false, // layered before the transition: keep the style, only restore full opacity
+        Some(false) => true,
+        None => layered && unsafe { is_framed_toplevel(hwnd) },
+    };
+    if layered {
+        unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
+    }
     if strip {
-        unsafe {
-            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-        }
+        unsafe { set_layered_style(hwnd, false) };
     }
 }
 
@@ -136,7 +159,7 @@ pub unsafe fn animate_open(hwnd: HWND, final_x: i32, final_y: i32, slide_y: i32,
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let had_layered = ex & WS_EX_LAYERED as isize != 0;
     if !had_layered {
-        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize) };
+        unsafe { set_layered_style(hwnd, true) };
     }
     unsafe {
         SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
@@ -194,8 +217,10 @@ pub unsafe fn animate_close(hwnd: HWND, slide_y: i32, action: CloseAction, slot:
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let had_layered = ex & WS_EX_LAYERED as isize != 0;
     if !had_layered {
-        unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize) };
-        unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
+        unsafe {
+            set_layered_style(hwnd, true);
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
     }
     let start_alpha = ACTIVE.with_borrow(|m| m.get(&(hwnd as isize)).map_or(1.0, |t| t.alpha.value.clamp(0.05, 1.0)));
     let mut alpha = Spring::new(start_alpha);
@@ -232,6 +257,8 @@ pub fn cancel(hwnd: HWND) {
 /// # Safety
 /// `hwnd` must be a valid window handle owned by the calling UI thread.
 pub unsafe fn on_vsync(hwnd: HWND, slot: u8) -> bool {
+    // Acknowledge first: a stale tick without an active transition must never leave the slot pending.
+    vsync::ack(slot);
     let key = hwnd as isize;
     let step = ACTIVE.with_borrow_mut(|m| {
         let t = m.get_mut(&key)?;
@@ -255,7 +282,6 @@ pub unsafe fn on_vsync(hwnd: HWND, slot: u8) -> bool {
     let Some((moving, alpha, x, y, final_y, closing, had_layered)) = step else {
         return false;
     };
-    vsync::ack(slot);
     unsafe {
         SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
         SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -269,15 +295,11 @@ pub unsafe fn on_vsync(hwnd: HWND, slot: u8) -> bool {
                 SetWindowPos(hwnd, std::ptr::null_mut(), x, final_y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
                 if !had_layered {
-                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+                    set_layered_style(hwnd, false);
                 }
             },
             Some(CloseAction::Destroy) => unsafe { finish_action(hwnd, CloseAction::Destroy) },
-            None if !had_layered => {
-                let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-                unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize)) };
-            }
+            None if !had_layered => unsafe { set_layered_style(hwnd, false) },
             None => {}
         }
     }

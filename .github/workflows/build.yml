@@ -42,4 +42,4 @@ jobs:
         if: github.event_name == 'push'
         with:
           name: ${{ matrix.artifact }}
-          path: target/release/plugin-launcher.exe
+          path: target/release/rustdows.exe

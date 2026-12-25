@@ -20,12 +20,32 @@ jobs:
             plugins/rust-search
       - name: Build all plugins and installer
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
-      - name: Package Rustdows-Setup.exe & SHA-256
+      - name: Package Rustdows-Setup.exe, SHA-256 & signed manifest
+        env:
+          RUSTDOWS_SIGNING_KEY: ${{ secrets.RUSTDOWS_SIGNING_KEY }}
         run: |
-          Copy-Item -Force target\release\plugin-launcher.exe Rustdows-Setup.exe
-          Copy-Item -Force target\release\plugin-launcher.exe Rustdows.exe
+          $ErrorActionPreference = 'Stop'
+          Copy-Item -Force target\release\rustdows.exe Rustdows-Setup.exe
+          Copy-Item -Force target\release\rustdows.exe Rustdows.exe
           $h = (Get-FileHash Rustdows-Setup.exe -Algorithm SHA256).Hash.ToLower()
           "$h  Rustdows-Setup.exe" | Set-Content -Encoding ASCII Rustdows-Setup.exe.sha256
+          $lines = @('rustdows-manifest 1', "version ${{ github.ref_name }}", "$h Rustdows.exe")
+          [IO.File]::WriteAllText((Join-Path $PWD 'manifest.txt'), ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+          if ($env:RUSTDOWS_SIGNING_KEY) {
+            $keyPath = Join-Path $env:RUNNER_TEMP 'rustdows-update-signing.key'
+            [IO.File]::WriteAllText($keyPath, $env:RUSTDOWS_SIGNING_KEY.Trim(), (New-Object Text.UTF8Encoding $false))
+            try {
+              $env:RUSTDOWS_SIGNING_KEY = $keyPath
+              cargo build --release -p rustdows-sign
+              if ($LASTEXITCODE) { throw 'rustdows-sign build failed' }
+              .\target\release\rustdows-sign.exe sign manifest.txt manifest.sig
+              if ($LASTEXITCODE) { throw 'manifest signing failed' }
+            } finally {
+              Remove-Item -Force $keyPath -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Warning 'RUSTDOWS_SIGNING_KEY secret is not set; publishing without manifest.sig (auto-update stays disabled for unsigned releases).'
+          }
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -34,3 +54,5 @@ jobs:
             Rustdows-Setup.exe
             Rustdows.exe
             Rustdows-Setup.exe.sha256
+            manifest.txt
+            manifest.sig

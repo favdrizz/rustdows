@@ -1,4 +1,4 @@
-# Puts topbar, reshell, rust-explorer and rs-shell into %LOCALAPPDATA%\plugin-launcher\bin (a folder you own: updates never need
+# Puts topbar, reshell, rust-explorer and rs-shell into %LOCALAPPDATA%\rustdows\bin (a folder you own: updates never need
 # admin) and starts them at sign-in from your Run key as an OVERLAY on top of explorer.exe, which stays the real shell.
 # (Replacing the shell itself stopped working: Windows no longer started our rs-shell at logon.) Run from a NORMAL PowerShell:
 #   powershell -ExecutionPolicy Bypass -File scripts\user-mode.ps1            install / refresh
@@ -8,7 +8,7 @@
 param([switch]$Undo)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$bin = "$env:LOCALAPPDATA\plugin-launcher\bin"
+$bin = "$env:LOCALAPPDATA\rustdows\bin"
 $winlogon = 'HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $run = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'
 

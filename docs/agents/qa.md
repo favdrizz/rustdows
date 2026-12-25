@@ -13,7 +13,7 @@ In a Windows 11 virtual machine. Make a checkpoint first and return to it afterw
 
 For each plugin in the release:
 
-- [ ] Install it. No `ERROR` in `%ProgramData%\plugin-launcher\install.log`.
+- [ ] Install it. No `ERROR` in `%ProgramData%\Rustdows\installer\install.log`.
 - [ ] Its main job works.
 - [ ] Switch the theme light → dark → light **while its windows are open**: icons, buttons and text stay correct.
 - [ ] Display scale 100%, 150%, 200%: nothing is cut off or overlaps.

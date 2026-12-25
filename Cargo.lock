@@ -2139,18 +2139,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "plugin-launcher"
-version = "0.8.8"
-dependencies = [
- "ed25519-dalek",
- "embed-resource",
- "rustdows-common",
- "sha2",
- "windows",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2504,6 +2492,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustdows"
+version = "0.8.11"
+dependencies = [
+ "ed25519-dalek",
+ "embed-resource",
+ "rustdows-common",
+ "sha2",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ All notable changes to **Rustdows** are documented in this file.
 
 ### Fixed
 - **Taskbar style/position shift & UIPI delivery (`topbar`):**
-  - Allowed `style::msg()` (`WinRustStyleChanged`) through UIPI via `ChangeWindowMessageFilterEx` so non-elevated `rust-settings` and `oxid-settings` broadcasts take effect immediately instead of being silently dropped (`ERROR_ACCESS_DENIED`).
+  - Allowed `style::msg()` (`RustdowsStyleChanged`) through UIPI via `ChangeWindowMessageFilterEx` so non-elevated `rust-settings` and `oxid-settings` broadcasts take effect immediately instead of being silently dropped (`ERROR_ACCESS_DENIED`).
   - Added atomic `BarChromeState` drift detection (`sync_style_if_changed()`) before `keep_in_place()` so TTL-expired style/edge/size/glass changes always trigger full `apply_style_reload()` + `relook(true)` instead of half-switching via `resize_bar_only()`.
   - Added a `paint()` surface/height sanity guard (deferred timer `45`) so `topbar` never calls `UpdateLayeredWindow` across a stale layer mode or mismatched height during `win7` / `win11` / `Oxid` transitions, and guarded `mac::width_step()` when leaving Oxid.
 

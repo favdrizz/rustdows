@@ -3,7 +3,7 @@
 What each plugin changes in Windows and how that is undone. Used by the window and the command line, so both do the same thing.
 **Changing this code changes real systems**: read `docs/agents/gotchas.md` first and do not run `install`, `uninstall`, `update` or
 `rollback` unless a person asked. To see what a plugin touches: `scripts\install-touches.ps1 <plugin>` or
-`plugin-launcher install <plugin> --dry-run --json`.
+`rustdows install <plugin> --dry-run --json`.
 
 | File | What |
 |---|---|

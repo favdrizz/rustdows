@@ -2,7 +2,8 @@
 use crate::*;
 
 /// Where launchers before the change journal kept the originals; turned into the journal's first lines, then deleted.
-pub(crate) const STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-search";
+pub(crate) const STATE: &str = r"HKLM\SOFTWARE\Rustdows\rust-search";
+const LEGACY_STATE: &str = r"HKLM\SOFTWARE\plugin-launcher\rust-search";
 pub(crate) const SB_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search";
 
 pub(crate) const SH_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe";
@@ -15,11 +16,12 @@ pub(crate) fn prog_dir() -> PathBuf {
 /// defaults where it saved nothing.
 pub(crate) fn journal() -> Result<Journal, String> {
     let j = Journal::open("rust-search", || {
-        if run("reg", &["query", STATE]).is_err() && !prog_dir().join("rs.exe").is_file() {
+        let key = if run("reg", &["query", STATE]).is_ok() { STATE } else { LEGACY_STATE };
+        if run("reg", &["query", key]).is_err() && !prog_dir().join("rs.exe").is_file() {
             return vec![]; // never installed
         }
-        let ws = svc_mode(reg_dword(STATE, "WSearchStart"), reg_dword(STATE, "WSearchDelayed")).unwrap_or("delayed-auto");
-        let sb = reg_dword(STATE, "SearchboxMode").unwrap_or(2);
+        let ws = svc_mode(reg_dword(key, "WSearchStart"), reg_dword(key, "WSearchDelayed")).unwrap_or("delayed-auto");
+        let sb = reg_dword(key, "SearchboxMode").unwrap_or(2);
         vec![
             Entry::Svc { name: "WSearch".into(), mode: ws.into() },
             Entry::Reg { key: SH_KEY.into(), name: "Debugger".into(), old: None },
@@ -27,6 +29,7 @@ pub(crate) fn journal() -> Result<Journal, String> {
         ]
     })?;
     let _ = run("reg", &["delete", STATE, "/f"]);
+    let _ = run("reg", &["delete", LEGACY_STATE, "/f"]);
     Ok(j)
 }
 
