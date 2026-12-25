@@ -256,6 +256,9 @@ pub(crate) unsafe fn follow_width(hwnd: HWND) {
 
 pub(crate) unsafe fn width_step(hwnd: HWND) {
     KillTimer(hwnd, 41);
+    if !mac_dock() {
+        return;
+    }
     let (x, w) = bar_x_w();
     let pad = headroom();
     SetWindowPos(hwnd, null_mut(), x, bar_y() - pad, w, bar_h() + pad, SWP_NOZORDER | SWP_NOACTIVATE);

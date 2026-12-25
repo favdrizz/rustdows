@@ -832,6 +832,15 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let alpha = bar_alpha();
     let glass_dock = mac_glass_mode();
     let fluent = style().fluent_acrylic();
+    let has_liquid = !GetPropW(hwnd, wide("liquid").as_ptr()).is_null();
+    let ex_layered = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED as isize != 0;
+    let expected_h = bar_h() + if glass_dock { mac::headroom() } else { 0 };
+    if glass_dock != has_liquid || (fluent && ex_layered) || (!vert() && h != expected_h) {
+        // Never paint or UpdateLayeredWindow across a stale layer mode or height (e.g. win7 -> oxid transition).
+        SetTimer(hwnd, 45, 1, None);
+        EndPaint(hwnd, &ps);
+        return;
+    }
     let dib = glass_dock || fluent || alpha < 255;
     let (dc, bits) = FRAME.with(|slot| frame_buffer(slot, wdc, cr.right, h, dib));
     if dc.is_null() {

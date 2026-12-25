@@ -568,8 +568,89 @@ thread_local! {
 const CHARGE_BARS: i32 = 4;
 const CHARGE_STEP_MS: u64 = 400; // one bar more per step
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BarChromeState {
+    style: Style,
+    side: i18n::style::Side,
+    autohide: i18n::style::AutoHide,
+    floating: bool,
+    bar_size: u8,
+    icon_size: u8,
+    bar_opacity: u8,
+    glass_fill: bool,
+    glass_liquid: bool,
+    glass_icon: u8,
+    glass_dock: u8,
+    glass_shelf: bool,
+    glass_search: u8,
+    glass_taskview: bool,
+    glass_bell: bool,
+    glass_round: u8,
+    glass_appearance: u8,
+    glass_tint: u8,
+    glass_clarity: u8,
+}
+
+fn current_chrome_state() -> BarChromeState {
+    let g = i18n::style::glass_cfg();
+    BarChromeState {
+        style: style(),
+        side: i18n::style::side(),
+        autohide: i18n::style::autohide_mode(),
+        floating: i18n::style::floating(),
+        bar_size: i18n::style::bar_size(),
+        icon_size: i18n::style::icon_size(),
+        bar_opacity: i18n::style::bar_opacity(),
+        glass_fill: g.fill,
+        glass_liquid: g.liquid,
+        glass_icon: g.icon,
+        glass_dock: g.dock,
+        glass_shelf: g.shelf,
+        glass_search: g.search,
+        glass_taskview: g.taskview,
+        glass_bell: g.bell,
+        glass_round: g.round,
+        glass_appearance: g.appearance,
+        glass_tint: g.tint,
+        glass_clarity: g.clarity,
+    }
+}
+
+fn chrome_state_changed(prev: Option<BarChromeState>, cur: BarChromeState) -> bool {
+    prev != Some(cur)
+}
+
 thread_local! {
     static WIN_DIRTY: Cell<bool> = const { Cell::new(false) }; // a window refresh is already scheduled (timer 8)
+    static LAST_CHROME: Cell<Option<BarChromeState>> = const { Cell::new(None) };
+    static LAST_ICONS: Cell<Option<(Style, u8, u8, u8)>> = const { Cell::new(None) };
+}
+
+unsafe fn apply_style_reload() {
+    let before = LAST_ICONS
+        .get()
+        .unwrap_or_else(|| (style(), i18n::style::bar_size(), i18n::style::icon_size(), i18n::icons::variant()));
+    i18n::style::reload();
+    let after = (style(), i18n::style::bar_size(), i18n::style::icon_size(), i18n::icons::variant());
+    LAST_ICONS.set(Some(after));
+    LAST_CHROME.set(Some(current_chrome_state()));
+    if before != after {
+        reload_icons();
+    }
+    relook(true);
+    second::invalidate();
+    fly::invalidate();
+}
+
+/// Detects config changes picked up by `common/src/style.rs`'s 1 s TTL cache when a broadcast was missed
+/// and runs the full chrome/layer transition instead of letting `resize_bar_only` half-switch the window.
+unsafe fn sync_style_if_changed() -> bool {
+    let cur = current_chrome_state();
+    if !chrome_state_changed(LAST_CHROME.get(), cur) {
+        return false;
+    }
+    apply_style_reload();
+    true
 }
 
 
@@ -977,7 +1058,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     if (msg == WM_THEMECHANGED || (msg == WM_SETTINGCHANGE && wp == 0)) && i18n::style::refresh_windows_look() {
         // A saved look can change the bar's shape and opacity too, not just its RGB palette.
-        if BAR.load(Relaxed) != 0 { relook(true); }
+        if BAR.load(Relaxed) != 0 {
+            LAST_CHROME.set(Some(current_chrome_state()));
+            relook(true);
+        }
         i18n::style::broadcast();
         fly::invalidate();
         for popup in [SWWND.get(), taskview::hwnd(), thumbs::PVWND.get(), TIPWND.get(), TRAYFLY.get()] {
@@ -986,15 +1070,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     // another program (Settings) changed the look: the bar moves, resizes and repaints at once
     if msg == i18n::style::msg() && BAR.load(Relaxed) == hwnd as isize {
-        let before = (style(), i18n::style::bar_size(), i18n::style::icon_size(), i18n::icons::variant());
-        i18n::style::reload();
-        let after = (style(), i18n::style::bar_size(), i18n::style::icon_size(), i18n::icons::variant());
-        if before != after {
-            reload_icons();
-        }
-        relook(true);
-        second::invalidate();
-        fly::invalidate();
+        apply_style_reload();
     }
     if msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
@@ -1050,6 +1126,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 41 => mac::width_step(hwnd),
+        WM_TIMER if wp == 45 => {
+            KillTimer(hwnd, 45);
+            if !sync_style_if_changed() {
+                relook(true);
+            }
+        }
         WM_TIMER if wp == 43 => {
             KillTimer(hwnd, 43);
             liquid::refresh(hwnd);
@@ -1694,6 +1776,7 @@ fn main() {
         ChangeWindowMessageFilterEx(hwnd, SH_MSG.get(), MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, TB_MSG.get(), MSGFLT_ALLOW, null_mut()); // explorer restarted (it runs unelevated)
+        ChangeWindowMessageFilterEx(hwnd, i18n::style::msg(), MSGFLT_ALLOW, null_mut()); // unelevated Settings style broadcasts
         drop_target::install(hwnd); // OLE drops: a file on an app's button opens with it; WM_DROPFILES stays as well
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
         let fc = wide("topbar_trayfly");
@@ -1725,6 +1808,8 @@ fn main() {
         lang::init(hwnd);
         refresh_lang();
         place(hwnd);
+        LAST_CHROME.set(Some(current_chrome_state()));
+        LAST_ICONS.set(Some((style(), i18n::style::bar_size(), i18n::style::icon_size(), i18n::icons::variant())));
         vsync::update_refresh_hz(hwnd);
         refresh();
         update_remote_fg(GetForegroundWindow());
@@ -2528,5 +2613,38 @@ mod announce_tests {
         assert_eq!(pack_min_rect(r), SmallRect { left: -1200, top: 1000, right: -1152, bottom: 1076 });
         let huge = super::RECT { left: -40_000, top: -50_000, right: 40_000, bottom: 50_000 };
         assert_eq!(pack_min_rect(huge), SmallRect { left: i16::MIN, top: i16::MIN, right: i16::MAX, bottom: i16::MAX });
+    }
+
+    #[test]
+    fn chrome_state_change_triggers_full_reload() {
+        let base = super::BarChromeState {
+            style: super::Style::Win7,
+            side: super::i18n::style::Side::Bottom,
+            autohide: super::i18n::style::AutoHide::Off,
+            floating: true,
+            bar_size: 1,
+            icon_size: 50,
+            bar_opacity: 100,
+            glass_fill: false,
+            glass_liquid: false,
+            glass_icon: 24,
+            glass_dock: 47,
+            glass_shelf: true,
+            glass_search: 1,
+            glass_taskview: true,
+            glass_bell: true,
+            glass_round: 60,
+            glass_appearance: 2,
+            glass_tint: 100,
+            glass_clarity: 100,
+        };
+        assert!(super::chrome_state_changed(None, base));
+        assert!(!super::chrome_state_changed(Some(base), base));
+        let mut switched = base;
+        switched.style = super::Style::Mac;
+        assert!(super::chrome_state_changed(Some(base), switched));
+        let mut resized = base;
+        resized.glass_dock = 54;
+        assert!(super::chrome_state_changed(Some(base), resized));
     }
 }
