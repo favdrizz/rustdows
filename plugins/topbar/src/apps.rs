@@ -54,7 +54,8 @@ pub(super) unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4);
     let mut cls = [0u16; 32];
     let n = GetClassNameW(h, cls.as_mut_ptr(), 32) as usize;
-    let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
+    let cls_s = String::from_utf16_lossy(&cls[..n]);
+    let ours = matches!(cls_s.as_str(), "topbar" | "topbar_taskview" | "topbar_alttab");
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
     if IsWindowVisible(h) != 0 && rustdows_common::window_list::owner_allows(!GetWindow(h, GW_OWNER).is_null(), ex) && cloaked == 0 && !ours && rustdows_common::window_list::listed(GetWindowTextLengthW(h) > 0, ex, GetWindowLongW(h, GWL_STYLE) as u32) && app_style(ex) && !skipped {
         (*(lp as *mut Vec<HWND>)).push(h);

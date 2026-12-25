@@ -75,6 +75,7 @@ mod geometry;
 mod options;
 mod popups;
 mod switcher;
+mod taskview;
 mod taskbar;
 mod placement;
 mod desk_icons;
@@ -652,12 +653,9 @@ unsafe fn click_after_press(h: i32, left: bool, mid: bool, press: Option<ToggleP
                 fly::toggle(fly::Kind::Start);
             }
         }
-        // virtual desktops (#83). Task View lives in explorer's shell: without it Win+Tab does nothing (#120), so the button
-        // opens our window grid instead (the Alt+Tab one: click a card, arrows + Enter, Esc or the button again closes)
-        TASKVIEW if left && !find_other("Shell_TrayWnd").is_null() => keys(&[VK_LWIN, VK_TAB]),
-        // right click: the virtual desktops (#367). Windows' own shortcuts for them need Explorer, like Win+Tab above
-        TASKVIEW if !left && !mid && !find_other("Shell_TrayWnd").is_null() => desktops_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), TASKVIEW)),
-        TASKVIEW if left => toggle_task_grid(),
+        // Themed Win+Tab Task View & virtual desktops (works with Explorer and under rs-shell).
+        TASKVIEW if left => taskview::toggle(),
+        TASKVIEW if !left && !mid => desktops_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), TASKVIEW)),
         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
@@ -982,7 +980,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if BAR.load(Relaxed) != 0 { relook(true); }
         i18n::style::broadcast();
         fly::invalidate();
-        for popup in [SWWND.get(), thumbs::PVWND.get(), TIPWND.get(), TRAYFLY.get()] {
+        for popup in [SWWND.get(), taskview::hwnd(), thumbs::PVWND.get(), TIPWND.get(), TRAYFLY.get()] {
             if !popup.is_null() && IsWindowVisible(popup) != 0 { InvalidateRect(popup, null(), 0); }
         }
     }
@@ -1162,6 +1160,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     vsync::Slot::WinAnim => winanim::tick(),
                     vsync::Slot::SnapView => snapview::on_vsync(),
                     vsync::Slot::Switcher => switcher::on_vsync(),
+                    vsync::Slot::TaskView => taskview::on_vsync(),
                     vsync::Slot::Preview => thumbs::on_vsync(),
                     vsync::Slot::LiquidFade => liquid::on_fade_vsync(),
                     vsync::Slot::ShotFade => shot::tick_vsync(hwnd),
@@ -1178,7 +1177,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WIN_START => fly::toggle(fly::Kind::Start),
         ALT_TAB => alt_tab(wp == 1),
-        WIN_TAB => toggle_task_grid(),
+        WIN_TAB => taskview::toggle(),
         WIN_NUM => win_num(wp),
         WIN_ARROW => win_arrow(wp, lp == 1),
         WIN_MIN => min_windows(wp),
@@ -1332,8 +1331,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             CURSOR_X.set(None);
             InvalidateRect(hwnd, null(), 0);
         }
-        // the wheel on the Task View button goes through the virtual desktops (#367), with Explorer's own shortcuts
-        WM_MOUSEWHEEL if HOT.get() == TASKVIEW && !find_other("Shell_TrayWnd").is_null() => step_desktops(if (wp >> 16) as i16 > 0 { -1 } else { 1 }),
+        // the wheel on the Task View button goes through the virtual desktops (both with Explorer and under rs-shell)
+        WM_MOUSEWHEEL if HOT.get() == TASKVIEW => step_desktops(if (wp >> 16) as i16 > 0 { -1 } else { 1 }),
         WM_MOUSEWHEEL => {
             add_volume(if (wp >> 16) as i16 > 0 { 2 } else { -2 }); // wheel anywhere on the bar = volume
             press(VOL_I); // the speaker flashes so it is clear what the wheel changed
@@ -1452,6 +1451,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
         }
         WM_DESTROY => {
+            taskview::restore_all_hidden();
             vsync::cancel(vsync::Slot::BarPaint);
             vsync::cancel(vsync::Slot::BarSlide);
             vsync::cancel(vsync::Slot::DockMag);
@@ -1460,6 +1460,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             vsync::cancel(vsync::Slot::ShotFade);
             vsync::cancel(vsync::Slot::Island);
             vsync::cancel(vsync::Slot::Shelf);
+            vsync::cancel(vsync::Slot::TaskView);
             winanim::cancel_all();
             lang::stop();
             drop_target::uninstall(hwnd);
@@ -1623,6 +1624,9 @@ fn main() {
                 fly::menu_closer(|_| {});
             } else if p == "month" {
                 fly::toggle_month(barmon::left() + barmon::width() / 2, barmon::top() + sc(40));
+            } else if p == "taskview" {
+                taskview::create_window(GetModuleHandleW(null()));
+                taskview::open_preview();
             } else if p == "start" {
                 fly::preview_start(catalog.and_then(|r| r.ok()));
                 if let Ok(q) = std::env::var("OXID_PREVIEW_TYPE") {
@@ -1644,6 +1648,7 @@ fn main() {
         if m.is_null() || GetLastError() == ERROR_ALREADY_EXISTS || !FindWindowW(wide("topbar").as_ptr(), null()).is_null() {
             return; // already running
         }
+        taskview::recover_hidden_on_startup();
         // our Shell_TrayWnd up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
         rustdows_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1696,6 +1701,7 @@ fn main() {
         let swc = wide("topbar_alttab");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(sw_proc), hInstance: hi, lpszClassName: swc.as_ptr(), ..zeroed() });
         SWWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, swc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));
+        taskview::create_window(hi);
         let pvc = wide("topbar_preview");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(thumbs::pv_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: pvc.as_ptr(), ..zeroed() });
         thumbs::PVWND.set(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, pvc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()));

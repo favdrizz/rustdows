@@ -29,6 +29,7 @@ pub(crate) enum Slot {
     LiquidFade = 16,
     ShelfFade = 17,
     ShotFade = 18,
+    TaskView = 19,
 }
 
 impl Slot {
@@ -53,6 +54,7 @@ impl Slot {
             16 => Some(Self::LiquidFade),
             17 => Some(Self::ShelfFade),
             18 => Some(Self::ShotFade),
+            19 => Some(Self::TaskView),
             _ => None,
         }
     }
@@ -96,9 +98,10 @@ mod tests {
             Slot::LiquidFade,
             Slot::ShelfFade,
             Slot::ShotFade,
+            Slot::TaskView,
         ] {
             assert_eq!(Slot::from_wparam(slot as usize), Some(slot));
         }
-        assert_eq!(Slot::from_wparam(19), None);
+        assert_eq!(Slot::from_wparam(20), None);
     }
 }

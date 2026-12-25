@@ -16,7 +16,7 @@ static CHORD_NEEDS_E8: AtomicBool = AtomicBool::new(false);
 static SENDINPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_STOCK_START_UNTIL: AtomicU64 = AtomicU64::new(0);
 static WIN_HELD: AtomicU32 = AtomicU32::new(0); // Win+key still down: auto-repeat must not re-fire the action
-static PREV_DESKTOP: AtomicUsize = AtomicUsize::new(usize::MAX);
+pub(super) static PREV_DESKTOP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 thread_local! {
     static SWALLOWED_KEYS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
@@ -247,6 +247,10 @@ fn index_in(ids: &[u8], cur: &[u8]) -> Option<(usize, usize)> {
 /// Switches to virtual desktop `target` using Win+Ctrl+Left/Right (if `with_win` is false, Win is already held by the user).
 /// shortcut: relies on Windows' own virtual desktop shortcuts being enabled.
 fn switch_desktop(target: usize, with_win: bool) {
+    if !EXPLORER_UP.load(Relaxed) {
+        taskview::post_cmd(0, target as isize);
+        return;
+    }
     let Some((cur, count)) = desktops() else { return };
     if target == cur || target >= count { return }
     PREV_DESKTOP.store(cur, Relaxed);
@@ -263,13 +267,16 @@ fn switch_desktop(target: usize, with_win: bool) {
     }
 }
 
-/// The Task View button's right-click menu while Explorer is the shell (#367, #294): one row per virtual desktop (the
-/// current one marked, a click goes there), then a new desktop, closing this one and Task View, through Windows' own
-/// shortcuts. Moving a window to another desktop is in Task View itself.
+/// The Task View button's right-click menu (works both with Explorer and under `rs-shell`): one row per desktop
+/// (current marked, click switches), new desktop, close this desktop, and themed Task View.
 pub(crate) unsafe fn desktops_menu(x: i32) {
-    let (cur, count) = desktops().map_or((0, 1), |(c, n)| (c, n.clamp(1, 9)));
+    let (cur, count, names) = taskview::desktop_summary();
+    let count = count.clamp(1, 9);
     let mut items: Vec<fly::MItem> = (0..count)
-        .map(|i| fly::MItem::new(tf!("Рабочий стол {}", "Desktop {}", ja: "デスクトップ {}", pt: "Área de trabalho {}", zh: "桌面 {}", es: "Escritorio {}", de: "Desktop {}", fr: "Bureau {}", tr: "Masaüstü {}", tw: "桌面 {}", ko: "데스크톱 {}", uk: "Робочий стіл {}", i + 1)).on(i == cur))
+        .map(|i| {
+            let lbl = names.get(i).cloned().unwrap_or_else(|| taskview::desktop_label(i));
+            fly::MItem::new(lbl).on(i == cur)
+        })
         .collect();
     items.push(fly::MItem::new(t!("Новый рабочий стол", "New desktop", ja: "新しいデスクトップ", pt: "Nova área de trabalho", zh: "新建桌面", es: "Nuevo escritorio", de: "Neuer Desktop", fr: "Nouveau bureau", tr: "Yeni masaüstü", tw: "新增桌面", ko: "새 데스크톱", uk: "Новий робочий стіл")).hint("Ctrl+Win+D").sep());
     if count > 1 {
@@ -279,15 +286,25 @@ pub(crate) unsafe fn desktops_menu(x: i32) {
     let title = t!("Рабочие столы", "Desktops", ja: "デスクトップ", pt: "Áreas de trabalho", zh: "桌面", es: "Escritorios", de: "Desktops", fr: "Bureaux", tr: "Masaüstleri", tw: "桌面", ko: "데스크톱", uk: "Робочі столи");
     let sub = t!("Колесо мыши на кнопке тоже переключает", "The mouse wheel on the button switches too", ja: "ボタン上のホイールでも切り替え", pt: "A roda do mouse no botão também alterna", zh: "在按钮上滚动滚轮也可切换", es: "La rueda del ratón en el botón también cambia", de: "Das Mausrad auf der Schaltfläche wechselt auch", fr: "La molette sur le bouton change aussi de bureau", tr: "Düğme üzerinde fare tekerleği de geçiş yapar", tw: "在按鈕上捲動滾輪也可切換", ko: "버튼 위에서 마우스 휠로도 전환", uk: "Коліщатко миші на кнопці також перемикає");
     fly::menu(x, Some((null_mut(), "\u{E7C4}", title.to_string(), sub.to_string())), items, move |i| match i {
-        i if i < count => step_desktops(i as isize - cur as isize),
-        i if i == count => keys(&[VK_CONTROL, VK_LWIN, b'D' as u16]),
-        i if i == count + 1 && count > 1 => keys(&[VK_CONTROL, VK_LWIN, VK_F4]),
-        _ => keys(&[VK_LWIN, VK_TAB]),
+        i if i < count => {
+            if EXPLORER_UP.load(Relaxed) {
+                step_desktops(i as isize - cur as isize);
+            } else {
+                taskview::post_cmd(0, i as isize);
+            }
+        }
+        i if i == count => taskview::post_cmd(2, 1),
+        i if i == count + 1 && count > 1 => taskview::post_cmd(3, cur as isize),
+        _ => taskview::post_cmd(4, 0),
     });
 }
 
-/// Moves `by` virtual desktops to the right (left when negative) with Ctrl+Win+arrow, which needs Explorer.
+/// Moves `by` virtual desktops to the right (left when negative).
 pub(crate) unsafe fn step_desktops(by: isize) {
+    if !EXPLORER_UP.load(Relaxed) {
+        taskview::post_cmd(1, by);
+        return;
+    }
     for _ in 0..by.unsigned_abs() {
         keys(&[VK_CONTROL, VK_LWIN, if by > 0 { VK_RIGHT } else { VK_LEFT }]);
     }
@@ -662,13 +679,40 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
-            // Win+Tab: Task View lives in Explorer; without it, our window grid, like the bar's button (#1424)
-            if !EXPLORER_UP.load(Relaxed) && k.vkCode == VK_TAB as u32 && held_win() && !held(VK_CONTROL) && !held(VK_MENU) {
+            // Win+Tab: our themed Task View overlay (works with Explorer AND under rs-shell).
+            if k.vkCode == VK_TAB as u32 && held_win() && !held(VK_CONTROL) && !held(VK_MENU) {
                 if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
                     eat_win();
                     PostMessageW(BAR.load(Relaxed) as HWND, WIN_TAB, 0, 0);
                 }
                 return 1;
+            }
+            // Native virtual desktop shortcuts when Explorer is absent (Ctrl+Win+Left/Right/D/F4).
+            if !EXPLORER_UP.load(Relaxed) && held_win() && held(VK_CONTROL) && !held(VK_MENU) {
+                let handled = match k.vkCode as u16 {
+                    VK_LEFT => Some((1usize, -1isize)),
+                    VK_RIGHT => Some((1, 1)),
+                    b if b == b'D' as u16 => Some((2, 1)),
+                    VK_F4 => Some((3, -1)),
+                    _ => None,
+                };
+                if let Some((cmd, arg)) = handled {
+                    if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
+                        eat_win();
+                        taskview::post_cmd(cmd, arg);
+                    }
+                    return 1;
+                }
+            }
+            // While our themed Task View overlay is open, route navigation & close keys cleanly without leaking them behind it.
+            if taskview::is_open() && !held_win() && !held(VK_CONTROL) && !held(VK_MENU) {
+                let down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
+                if matches!(k.vkCode as u16, VK_ESCAPE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_TAB | VK_RETURN | VK_SPACE | VK_DELETE) {
+                    if down {
+                        taskview::post_cmd(5, k.vkCode as isize);
+                    }
+                    return 1;
+                }
             }
             // Win+X: our power-user menu (the one Start's right click opens); Explorer's needs its own taskbar, which is hidden
             if is(Action::BarPowerMenu) {
