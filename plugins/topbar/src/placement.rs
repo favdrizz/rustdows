@@ -16,7 +16,6 @@ thread_local! {
 
 /// Reserves a strip on the bar's screen edge so maximized windows stay clear of it.
 pub(super) unsafe fn place(hwnd: HWND) {
-    apply_opacity(hwnd);
     let [mx, my, mr, mb] = barmon::rect();
     let (cx, cy) = (mr - mx, mb - my);
     // the bar has left another monitor: that monitor gets its whole work area back before the new one is reserved
@@ -68,10 +67,10 @@ pub(super) unsafe fn place(hwnd: HWND) {
     // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
     // The glass style cuts its own corners into the picture (liquid.rs), so Windows must not round the window as well:
     // its smaller rounding and the shadow that comes with it showed as a faint second outline around the dock's ends.
-    let corner: i32 = if mac() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: square / round / default
+    let corner: i32 = if mac_glass_mode() || (dock() && style().square()) { 1 } else if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: square / round / default
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
     mac_glass(hwnd);
-    SetWindowRgn(hwnd, if dock() && !style().square() && !style().fluent_acrylic() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    SetWindowRgn(hwnd, if dock() && !mac_glass_mode() && !style().square() && !style().fluent_acrylic() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), my, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
     } else {
@@ -100,47 +99,75 @@ pub(super) unsafe fn resize_bar_only(hwnd: HWND) {
     }
 }
 
-/// Applies Oxid Liquid Glass, Windows 11 Fluent+ hardware DWM Acrylic, or plain window chrome.
-pub(crate) unsafe fn mac_glass(hwnd: HWND) {
-    // the macOS style: a layered window with per-pixel alpha, its glass drawn by rust-glass (liquid.rs)
-    if mac() {
-        let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::None, false);
-        // square for Windows (DWMWCP_DONOTROUND): the corners are in the picture, and a window Windows rounds gets a
-        // shadow and a clip of its own radius, which showed around the glass
-        let square: i32 = 1;
-        DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
-        liquid::adopt(hwnd);
-        if i18n::style::glass_cfg().liquid {
-            liquid::warm();
-        }
-    } else if !GetPropW(hwnd, wide("liquid").as_ptr()).is_null() {
-        liquid::release(hwnd);
-        settings::apply_opacity(hwnd);
-    }
-    if mac() {
-        i18n::style::set_glass(hwnd, 0, None);
-        let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
-        DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
-    } else if style().fluent_acrylic() && i18n::style::bar_opacity() == 100 {
-        // Non-layered DWM window: hardware-composited Acrylic at full monitor refresh rate (e.g. 180 Hz).
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if ex & WS_EX_LAYERED as isize != 0 {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-        }
-        let corner: i32 = if dock() { 2 } else { 1 }; // DWMWCP_ROUND when floating, DONOTROUND edge-to-edge
-        DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
-        let border = if dock() {
-            let l = i18n::style::pal().line;
-            l & 0x00FF_FFFF
-        } else {
-            0xFFFF_FFFEu32 // DWMWA_COLOR_NONE: we draw our own 1 px top specular hairline
-        };
-        DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
-        let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::Acrylic, !style().light());
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChromeMode {
+    OxidGlass,
+    FluentAcrylic,
+    Standard { layered: bool },
+}
+
+fn chrome_plan(is_main: bool, s: Style, side: i18n::style::Side, opacity: u8) -> (ChromeMode, bool) {
+    let oxid_glass = is_main && mac_glass_mode_for(s, side);
+    if oxid_glass {
+        (ChromeMode::OxidGlass, false)
+    } else if s.fluent_acrylic() {
+        (ChromeMode::FluentAcrylic, is_main)
     } else {
-        let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::None, false);
-        let none = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT
-        DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
+        (ChromeMode::Standard { layered: opacity < 100 }, is_main)
+    }
+}
+
+/// Applies Oxid Liquid Glass, Windows 11 Fluent+ hardware DWM Acrylic, or plain window chrome in one atomic pass.
+pub(crate) unsafe fn mac_glass(hwnd: HWND) {
+    apply_chrome(hwnd, true);
+}
+
+/// Single-pass chrome & layer mode transition (avoids toggling `WS_EX_LAYERED` twice or leaving stale `topbar-corner`).
+pub(crate) unsafe fn apply_chrome(hwnd: HWND, is_main: bool) {
+    let (mode, hide_corner) = chrome_plan(is_main, style(), i18n::style::side(), i18n::style::bar_opacity());
+    if hide_corner {
+        if !GetPropW(hwnd, wide("liquid").as_ptr()).is_null() {
+            liquid::release(hwnd);
+        }
+        mac::corner_hide();
+    }
+    match mode {
+        ChromeMode::OxidGlass => {
+            let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::None, false);
+            // square for Windows (DWMWCP_DONOTROUND): the corners are in the picture, and a window Windows rounds gets a
+            // shadow and a clip of its own radius, which showed around the glass
+            let square: i32 = 1;
+            DwmSetWindowAttribute(hwnd, 33, &square as *const i32 as _, 4);
+            liquid::adopt(hwnd);
+            if i18n::style::glass_cfg().liquid {
+                liquid::warm();
+            }
+            i18n::style::set_glass(hwnd, 0, None);
+            let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
+            DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
+        }
+        ChromeMode::FluentAcrylic => {
+            // Non-layered DWM window: hardware-composited Acrylic at full monitor refresh rate regardless of opacity.
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ex & WS_EX_LAYERED as isize != 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            }
+            let corner: i32 = if is_main && dock() { 2 } else { 1 }; // DWMWCP_ROUND when floating, DONOTROUND edge-to-edge
+            DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4);
+            let border = if is_main && dock() {
+                i18n::style::pal().line & 0x00FF_FFFF
+            } else {
+                0xFFFF_FFFEu32 // DWMWA_COLOR_NONE: we draw our own 1 px top specular hairline
+            };
+            DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
+            let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::Acrylic, !style().light());
+        }
+        ChromeMode::Standard { layered } => {
+            let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::None, false);
+            let none = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT
+            DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
+            layer(hwnd, layered);
+        }
     }
 }
 
@@ -412,8 +439,24 @@ pub(super) unsafe fn fit_restored(w: HWND) {
 }
 
 #[cfg(test)]
-#[test]
-fn negative_monitor_coordinates_are_not_an_empty_reservation() {
-    assert!(cached_work((-1920, 40, 0, 1080)).is_some());
-    assert!(cached_work((-1, -1, -1, -1)).is_none());
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_monitor_coordinates_are_not_an_empty_reservation() {
+        assert!(cached_work((-1920, 40, 0, 1080)).is_some());
+        assert!(cached_work((-1, -1, -1, -1)).is_none());
+    }
+
+    #[test]
+    fn chrome_transition_plan_hides_corner_and_picks_single_layer_mode() {
+        use i18n::style::{Side, Style};
+        assert_eq!(chrome_plan(true, Style::Mac, Side::Bottom, 100), (ChromeMode::OxidGlass, false));
+        assert_eq!(chrome_plan(true, Style::Mac, Side::Top, 100), (ChromeMode::Standard { layered: false }, true));
+        assert_eq!(chrome_plan(true, Style::Mac, Side::Left, 70), (ChromeMode::Standard { layered: true }, true));
+        assert_eq!(chrome_plan(true, Style::Win11Dark, Side::Bottom, 60), (ChromeMode::FluentAcrylic, true));
+        assert_eq!(chrome_plan(false, Style::Win11Light, Side::Bottom, 100), (ChromeMode::FluentAcrylic, false));
+        assert_eq!(chrome_plan(true, Style::Normal, Side::Bottom, 85), (ChromeMode::Standard { layered: true }, true));
+        assert_eq!(chrome_plan(false, Style::Normal, Side::Bottom, 100), (ChromeMode::Standard { layered: false }, false));
+    }
 }

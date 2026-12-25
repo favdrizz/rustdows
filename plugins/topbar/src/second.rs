@@ -318,7 +318,7 @@ pub(crate) unsafe fn sync() {
         }
     }
     for (w, m) in bars() {
-        apply_opacity(w);
+        apply_chrome(w, false);
         let b = real_bar(m);
         let ctx = SetThreadDpiAwarenessContext(PER_MONITOR_V2 as _);
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);

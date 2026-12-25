@@ -556,37 +556,22 @@ pub(crate) fn size_name(n: u8) -> &'static str {
     }
 }
 
-/// Repaints the bar in the new look; `moved` = its place or size may have changed too.
+/// Repaints the bar in the new look; `moved` = its place, edge, or size may have changed too.
 pub(crate) unsafe fn relook(moved: bool) {
     let bar = BAR.load(Relaxed) as HWND;
     if bar.is_null() {
         return; // `--preview settings`: no bar to move, and no work area of anyone else's to reserve
     }
+    if moved {
+        BAR_SLIDE.set(None);
+        vsync::cancel(vsync::Slot::BarSlide);
+    }
     place(bar);
+    fs_update(bar);
     if moved {
         bar_anim(bar);
     }
-    apply_opacity(bar);
     InvalidateRect(bar, null(), 0);
-}
-
-/// Bar transparency. Below 100 % only the background fades: the bar is then drawn with per-pixel alpha (see `present`).
-pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
-    // a window of Liquid Glass shows its frames with UpdateLayeredWindow itself (liquid.rs)
-    if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
-        return;
-    }
-    // Fluent+ Acrylic keeps the window non-layered so DWM composites blur natively at monitor refresh rate.
-    if style().fluent_acrylic() && i18n::style::bar_opacity() == 100 {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if ex & WS_EX_LAYERED as isize != 0 {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-        }
-        InvalidateRect(hwnd, null(), 0);
-        return;
-    }
-    let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::None, false);
-    layer(hwnd, i18n::style::bar_opacity() < 100);
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
@@ -1008,6 +993,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 head(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置", es: "Posición", tr: "Konum", tw: "位置", ko: "위치", uk: "Положення")),
                 choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置", es: "Dónde está la barra", de: "Wo die Leiste ist", fr: "Position de la barre", tr: "Çubuk nerede dursun?", tw: "工作列所在位置", ko: "작업 표시줄 위치", uk: "Де панель"), &sides, st::side(), |s| {
                     st::set_side(s);
+                    shared::ensure_file_acl("side.txt");
                     relook(true);
                 }),
                 choice(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏", es: "Ocultar la barra hasta que haga falta", de: "Leiste ausblenden, bis sie gebraucht wird", fr: "Masquer la barre jusqu’à ce qu’elle soit nécessaire", tr: "Gerekene kadar çubuğu gizle", tw: "不使用時自動隱藏工作列", ko: "필요할 때까지 작업 표시줄 숨기기", uk: "Ховати панель, доки вона не потрібна"), &[
@@ -1016,6 +1002,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     (st::AutoHide::Always, t!("Всегда", "Always", ja: "常に", pt: "Sempre", zh: "始终", es: "Siempre", de: "Immer", fr: "Toujours", tr: "Her zaman", tw: "一律", ko: "항상", uk: "Завжди").to_string()),
                 ], st::autohide_mode(), |m| {
                     st::set_autohide_mode(m); // the reserved strip comes or goes with it
+                    shared::ensure_file_acl("autohide.txt");
                     relook(true);
                 }),
                 choice(t!("Прятать, если включено, через", "When hiding is on, hide after", ja: "自動的に隠すまでの時間", pt: "Com ocultação ativa, esconder após", zh: "启用隐藏时，延迟", es: "Con la ocultación activa, ocultar tras", de: "Wenn Ausblenden aktiv ist, ausblenden nach", fr: "Délai avant masquage automatique", tr: "Gizleme açıkken şu süre sonra gizle", tw: "啟用自動隱藏時，延遲隱藏", ko: "자동 숨김 대기 시간", uk: "Ховати, якщо ввімкнено, через"), &delays, match crate::opt(Opt::HideDelay) { 0 => 2000, v => v }, |ms| {

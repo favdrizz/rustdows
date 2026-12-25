@@ -145,7 +145,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     if style().glass() {
         crate::liquid::base(hw, bits, cr.right, cr.bottom, glass_radius(k), crate::liquid::Mat::Panel, false);
     } else if fluent && !bits.is_null() {
-        let base_px = crate::paint::fluent_base_pixel(style().light());
+        let base_px = crate::paint::fluent_base_pixel(style().light(), 100);
         std::slice::from_raw_parts_mut(bits, (cr.right * cr.bottom) as usize).fill(base_px);
         let rim = if style().light() { crate::paint::argb_of(rgb(0, 0, 0), 22) } else { crate::paint::argb_of(rgb(255, 255, 255), 28) };
         crate::paint::stroke_argb(dc, cr, rim, sc(16), 1.0);

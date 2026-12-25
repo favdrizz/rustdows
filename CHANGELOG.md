@@ -2,6 +2,18 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.8.10
+
+### Fixed
+- **Personalization & taskbar settings reliability (`rust-settings`, `topbar`, `rustdows-common`):**
+  - Changing **Bar size** or **Icon size** in Settings now clears fixed `icon=`/`dock=` pixel overrides in Oxid's `glass.txt`, so changes apply immediately under Oxid.
+  - Added full **Bar opacity** support to Oxid's `Liquid Glass` dock (scaling only the background while keeping icons opaque) and preserved hardware **DWM Acrylic** on Windows 11 Dark/Light at all opacities.
+  - Fixed hybrid glass/GDI corruption when **Oxid** is placed on **Top / Left / Right** edges (`mac_glass_mode()`).
+  - Replaced dual `WS_EX_LAYERED` toggling with single-pass `apply_chrome()` transitions, ensured `topbar-corner` hides when leaving Oxid, canceled stale `BAR_SLIDE` animations on edge/size changes, and called `fs_update()` immediately so auto-hide updates without lag.
+  - Secondary monitor bars (`second.rs`) now share `apply_chrome()` for consistent Acrylic/opacity state.
+  - Upgraded shared file ACL grants from write-only `(W)` to modify `(M)` (`shared.rs`) so non-elevated atomic `ReplaceFileW` writes succeed cleanly, and ensured newly created `side.txt`/`autohide.txt` receive ACLs immediately.
+  - Clarified `Window icons` vs taskbar icons, added Turkish/Traditional Chinese labels, added `Oxid settings…` shortcut under Oxid, annotated style-managed alignment rows (`Oxid` / `Win7`), fixed stuck dropdown hover highlight, and refreshed Personalization rows synchronously on style changes.
+
 ## v0.8.9
 
 ### Added

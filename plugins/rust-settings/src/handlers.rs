@@ -36,7 +36,7 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
             let it = pick_item(a, rc.right, rc.bottom, x, y);
             let pk = a.pick.as_mut()?;
             let old = pk.hover;
-            pk.hover = it.or(old);
+            pk.hover = it;
             Some(old != pk.hover)
         });
         if over.is_some() {
@@ -134,7 +134,9 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
             Some(Act::Gallery(x, slot)) => {
                 let (l, r) = col(rc.right, APP.with_borrow(|a| a.dpi));
                 look::pick_style(x, l, r, slot);
-                InvalidateRect(hwnd, null(), 0);
+                frame(hwnd);
+                rustdows_common::icons::apply(hwnd, 1);
+                refresh_page(hwnd);
             }
             Some(Act::Swatch(x)) => {
                 let (l, r) = col(rc.right, APP.with_borrow(|a| a.dpi));

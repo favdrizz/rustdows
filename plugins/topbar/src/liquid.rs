@@ -182,6 +182,7 @@ struct Key {
     mat: u8,
     tint: u8,
     clarity: u8,
+    opacity: u8,
     light: bool,
     gpu: bool,
 }
@@ -650,7 +651,8 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
     CACHE.with_borrow_mut(|c| {
         let e = c.entry(id).or_default();
         e.live = live;
-        let key = Key { serial: if use_gpu { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, light, gpu: use_gpu };
+        let bar_op = if mat == Mat::Bar { rustdows_common::style::bar_opacity().clamp(1, 100) } else { 100 };
+        let key = Key { serial: if use_gpu { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, opacity: bar_op, light, gpu: use_gpu };
         if e.key != key || e.baked.len() != frame.len() {
             let t0 = std::time::Instant::now();
             let (sw, sh) = (w + 2 * m, h + 2 * m);
@@ -743,6 +745,16 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
             }
             apply_top_rim(&mut baked, w, h, radius, light);
             e.spans = cut(&mut baked, w, h, radius);
+            if bar_op < 100 {
+                let mul = (bar_op as u32 * 255 + 50) / 100;
+                for p in &mut baked {
+                    let a = (*p >> 24) * mul / 255;
+                    let r = ((*p >> 16) & 255) * mul / 255;
+                    let g = ((*p >> 8) & 255) * mul / 255;
+                    let b = (*p & 255) * mul / 255;
+                    *p = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
             e.top_pad = pad;
             // on screen with glass of this size: the frame goes over to the new glass (see `fade_frame`)
             let old = std::mem::replace(&mut e.baked, baked);
@@ -777,8 +789,10 @@ pub(crate) unsafe fn finish(hwnd: HWND, bits: *mut u32, w: i32, h: i32) {
                 let cut = &e.baked[y * w as usize..(y + 1) * w as usize];
                 row[..a as usize].copy_from_slice(&cut[..a as usize]);
                 row[b as usize..].copy_from_slice(&cut[b as usize..]);
-                for p in &mut row[a as usize..b as usize] {
-                    *p |= 0xFF00_0000;
+                for x in a as usize..b as usize {
+                    if row[x] != cut[x] && row[x] >> 24 == 0 {
+                        row[x] |= 0xFF00_0000;
+                    }
                 }
             }
         } else {

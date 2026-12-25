@@ -197,6 +197,7 @@ enum Cmd {
     Wallpaper,
     StaticWallpaper(&'static str),
     FrameRust,
+    OxidSettings,
     OpenShortcuts(Option<&'static str>),
     /// A live wallpaper (a video of the user's own, or one of Wallpaper Engine's): a click plays it.
     Video(live::Video),
@@ -431,6 +432,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             frame(hwnd);
             rustdows_common::icons::apply(hwnd, 1);
             sync_ui_font_row(hwnd);
+            if APP.with_borrow(|a| a.page == 8 && a.pick.is_none()) {
+                refresh_page(hwnd);
+            }
             return 0;
         }
         if msg == rustdows_common::shortcuts::msg() {

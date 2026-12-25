@@ -41,6 +41,13 @@ pub(super) fn mac() -> bool {
 pub(super) fn mac_dock() -> bool {
     mac() && dock()
 }
+/// True only when Oxid renders as a bottom Liquid Glass dock (prevents hybrid glass/GDI corruption on top/left/right edges).
+pub(super) fn mac_glass_mode_for(s: Style, side: i18n::style::Side) -> bool {
+    s == Style::Mac && floats(s, side, false, false, false)
+}
+pub(super) fn mac_glass_mode() -> bool {
+    mac() && mac_dock()
+}
 
 /// Screen x of a side bar's current left edge, slid away by the show/hide animation.
 pub(super) unsafe fn bar_x() -> i32 {
@@ -230,5 +237,15 @@ mod scale_tests {
         assert_eq!(super::pick_scale(1.0, 1.5), 1.0);
         assert_eq!(super::pick_scale(2.0, 1.5), 2.0);
         assert_eq!(super::pick_scale(0.0, 1.5), 1.5);
+    }
+
+    #[test]
+    fn oxid_on_non_bottom_edge_never_enters_hybrid_glass_mode() {
+        use crate::i18n::style::{Side, Style};
+        assert!(super::mac_glass_mode_for(Style::Mac, Side::Bottom));
+        assert!(!super::mac_glass_mode_for(Style::Mac, Side::Top));
+        assert!(!super::mac_glass_mode_for(Style::Mac, Side::Left));
+        assert!(!super::mac_glass_mode_for(Style::Mac, Side::Right));
+        assert!(!super::mac_glass_mode_for(Style::Win11Dark, Side::Bottom));
     }
 }

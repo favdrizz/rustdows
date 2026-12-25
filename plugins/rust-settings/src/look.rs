@@ -13,27 +13,48 @@ fn write_denied_note() {
     note(t!("Этот параметр пока закрыт для записи: обновите и перезапустите панель задач Rustdows.", "This setting cannot be written yet: update and restart the Rustdows taskbar.", ja: "この設定はまだ書き込めません。Rustdows タスクバーを更新して再起動してください。", pt: "Ainda não é possível gravar: atualize e reinicie a barra Rustdows.", zh: "暂时无法写入：请更新并重启 Rustdows 任务栏。", es: "Aún no se puede guardar: actualiza y reinicia la barra de Rustdows.", de: "Noch nicht beschreibbar: Rustdows-Taskleiste aktualisieren und neu starten.", fr: "Écriture impossible : mettez à jour et relancez la barre Rustdows.", tr: "Henüz yazılamıyor: Rustdows çubuğunu güncelleyip yeniden başlatın.", tw: "暫時無法寫入：請更新並重新啟動 Rustdows 工作列。", ko: "아직 쓸 수 없습니다. Rustdows 작업 표시줄을 업데이트하고 다시 시작하세요.", uk: "Цей параметр поки закритий для запису: оновіть і перезапустіть панель завдань Rustdows.").to_string());
 }
 
-/// The icons' variant and the rows of the bar's settings, `Op::Look(N)`.
+pub(super) fn oxid_settings_exe() -> Option<std::path::PathBuf> {
+    let pf = std::env::var_os("ProgramFiles")?;
+    let p = std::path::PathBuf::from(pf).join(r"topbar\oxid-settings.exe");
+    p.is_file().then_some(p)
+}
+
+/// The window icons' variant and the rows of the bar's settings, `Op::Look(N)`.
 pub(super) fn bar_rows() -> Vec<Row> {
     fn row(label: &str, value: fn() -> String, id: u8) -> Row {
         Row::Cycle(label.into(), value, Op::Look(id))
     }
-    vec![
-        row(t!("Значки программ", "App icons", ja: "アプリのアイコン", pt: "Ícones dos aplicativos", zh: "应用图标", es: "Iconos de las apps", de: "App-Symbole", fr: "Icônes des applications", tr: "Uygulama simgeleri", tw: "應用程式圖示", ko: "앱 아이콘", uk: "Значки програм"), value::<7>, 7),
+    let mut rows = vec![
+        row(t!("Значки окон", "Window icons", ja: "ウィンドウ アイコン", pt: "Ícones das janelas", zh: "窗口图标", es: "Iconos de ventana", de: "Fenstersymbole", fr: "Icônes des fenêtres", tr: "Pencere simgeleri", tw: "視窗圖示", ko: "창 아이콘", uk: "Значки вікон"), value::<7>, 7),
         Row::Header(t!("Панель задач Rustdows", "Rustdows taskbar", ja: "Rustdows タスクバー", pt: "Barra de tarefas Rustdows", zh: "Rustdows 任务栏", es: "Barra de Rustdows", de: "Rustdows-Taskleiste", fr: "Barre Rustdows", tr: "Rustdows görev çubuğu", tw: "Rustdows 工作列", ko: "Rustdows 작업 표시줄", uk: "Панель завдань Rustdows").into()),
-        row(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置", es: "Posición", tr: "Konum", tw: "位置", ko: "위치", uk: "Положення"), value::<0>, 0),
+        row(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置", es: "Posición", de: "Position", fr: "Position", tr: "Konum", tw: "位置", ko: "위치", uk: "Положення"), value::<0>, 0),
         row(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏", es: "Ocultar la barra hasta que haga falta", de: "Leiste ausblenden, bis sie gebraucht wird", fr: "Masquer la barre jusqu’à ce qu’elle soit nécessaire", tr: "Gerekene kadar çubuğu gizle", tw: "不使用時自動隱藏工作列", ko: "필요할 때까지 작업 표시줄 숨기기", uk: "Ховати панель, доки вона не потрібна"), value::<1>, 1),
         row(t!("Размер панели", "Bar size", ja: "バーのサイズ", pt: "Tamanho da barra", zh: "任务栏大小", es: "Tamaño de la barra", de: "Größe der Leiste", fr: "Taille de la barre", tr: "Çubuk boyutu", tw: "工作列大小", ko: "작업 표시줄 크기", uk: "Розмір панелі"), value::<2>, 2),
         row(t!("Размер значков", "Icon size", ja: "アイコンのサイズ", pt: "Tamanho dos ícones", zh: "图标大小", es: "Tamaño de los iconos", de: "Symbolgröße", fr: "Taille des icônes", tr: "Simge boyutu", tw: "圖示大小", ko: "아이콘 크기", uk: "Розмір значків"), value::<3>, 3),
         row(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度", es: "Opacidad de la barra", de: "Deckkraft der Leiste", fr: "Opacité de la barre", tr: "Çubuk opaklığı", tw: "工作列不透明度", ko: "작업 표시줄 불투명도", uk: "Непрозорість панелі"), value::<4>, 4),
         row(t!("Кнопки программ", "App buttons", ja: "アプリのボタン", pt: "Botões dos aplicativos", zh: "应用按钮", es: "Botones de las apps", de: "App-Schaltflächen", fr: "Boutons des applications", tr: "Uygulama düğmeleri", tw: "應用程式按鈕", ko: "앱 버튼", uk: "Кнопки програм"), value::<5>, 5),
         row(t!("Кнопка Пуск", "Start button", ja: "スタート ボタン", pt: "Botão Iniciar", zh: "开始按钮", es: "Botón Inicio", de: "Start-Schaltfläche", fr: "Bouton Démarrer", tr: "Başlat düğmesi", tw: "「開始」按鈕", ko: "시작 버튼", uk: "Кнопка «Пуск»"), value::<6>, 6),
-    ]
+    ];
+    if st::style() == st::Style::Mac && oxid_settings_exe().is_some() {
+        rows.push(Row::Item(
+            t!("Настройки Oxid…", "Oxid settings…", tr: "Oxid ayarları…", tw: "Oxid 設定…").into(),
+            t!("Стекло и док", "Glass and dock", tr: "Cam ve dock", tw: "玻璃與 Dock").into(),
+            Cmd::OxidSettings,
+        ));
+    }
+    rows
 }
 
 fn value<const N: u8>() -> String {
     let (mut list, cur) = choices(N);
-    cur.filter(|&i| i < list.len()).map(|i| list.swap_remove(i)).unwrap_or_default()
+    let base = cur.filter(|&i| i < list.len()).map(|i| list.swap_remove(i)).unwrap_or_default();
+    let caps = st::style_caps(st::style());
+    match (N, st::style()) {
+        (0, st::Style::Mac) if !caps.allows_side_edges => format!("{base} · Oxid"),
+        (5, st::Style::Mac) | (6, st::Style::Mac) => t!("Авто (Oxid)", "Auto (Oxid)", tr: "Otomatik (Oxid)", tw: "自動 (Oxid)").into(),
+        (5, st::Style::Win7) | (6, st::Style::Win7) => t!("Слева (Win7)", "Left (Win7)", tr: "Solda (Win7)", tw: "靠左 (Win7)").into(),
+        _ => base,
+    }
 }
 
 /// The values of bar setting `id` and the current one.
@@ -52,7 +73,7 @@ pub(super) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
         2 => (vec![
             t!("Очень маленькая", "Very small", ja: "極小", pt: "Muito pequena", zh: "极小", es: "Muy pequeña", de: "Sehr klein", fr: "Très petit", tr: "Çok küçük", tw: "極小", ko: "아주 작게", uk: "Дуже мала").into(),
             t!("Маленькая", "Small", ja: "小", pt: "Pequena", zh: "小", es: "Pequeña", de: "Klein", fr: "Petit", tr: "Küçük", tw: "小", ko: "작게", uk: "Мала").into(),
-            t!("Обычная", "Normal", ja: "通常", pt: "Normal", zh: "正常", tw: "標準", ko: "보통", uk: "Звичайна").into(),
+            t!("Обычная", "Normal", ja: "通常", pt: "Normal", zh: "正常", tr: "Normal", tw: "標準", ko: "보통", uk: "Звичайна").into(),
             t!("Большая", "Large", ja: "大", pt: "Grande", zh: "大", es: "Grande", de: "Groß", fr: "Grand", tr: "Büyük", tw: "大", ko: "크게", uk: "Велика").into(),
         ], st::BAR_SIZES.iter().position(|&v| v == st::bar_size())),
         3 => (pct(&ICON_SIZES), ICON_SIZES.iter().position(|&v| v == st::icon_size())),
@@ -68,11 +89,38 @@ pub(super) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
 }
 
 pub(super) fn choose(id: u8, i: usize) {
+    let caps = st::style_caps(st::style());
+    if (id == 5 && !caps.allows_align_left) || (id == 6 && !caps.allows_start_left) {
+        note(t!(
+            "Текущий стиль сам управляет этим положением.",
+            "The active style controls this layout automatically.",
+            tr: "Etkin stil bu düzeni otomatik yönetiyor.",
+            tw: "目前風格會自動控制此配置。"
+        ).to_string());
+        return;
+    }
     let res = match id {
-        0 => SIDES.get(i).copied().map_or(Ok(()), st::try_set_side),
+        0 => SIDES.get(i).copied().map_or(Ok(()), |s| {
+            let r = st::try_set_side(s);
+            if r.is_ok() && !caps.allows_side_edges && s != st::Side::Bottom {
+                note(t!(
+                    "В стиле Oxid стеклянный док работает только снизу — сбоку и сверху используется обычная панель.",
+                    "Oxid glass dock is bottom-only; top/left/right uses the standard bar.",
+                    tr: "Oxid cam dock yalnızca altta çalışır; üst/sol/sağ için standart çubuk kullanılır.",
+                    tw: "Oxid 玻璃 Dock 僅支援底部；頂端與左右側將使用標準工作列。"
+                ).to_string());
+            }
+            r
+        }),
         1 => AUTOHIDES.get(i).copied().map_or(Ok(()), st::try_set_autohide_mode),
-        2 => st::BAR_SIZES.get(i).copied().map_or(Ok(()), st::try_set_bar_size),
-        3 => ICON_SIZES.get(i).copied().map_or(Ok(()), st::try_set_icon_size),
+        2 => st::BAR_SIZES.get(i).copied().map_or(Ok(()), |v| {
+            st::try_set_bar_size(v)?;
+            st::try_clear_glass_sizes()
+        }),
+        3 => ICON_SIZES.get(i).copied().map_or(Ok(()), |v| {
+            st::try_set_icon_size(v)?;
+            st::try_clear_glass_sizes()
+        }),
         4 => OPACITIES.get(i).copied().map_or(Ok(()), st::try_set_bar_opacity),
         5 => st::try_set_align_left(i == 1),
         6 => st::try_set_start_left(i == 1),

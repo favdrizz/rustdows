@@ -986,8 +986,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     // another program (Settings) changed the look: the bar moves, resizes and repaints at once
     if msg == i18n::style::msg() && BAR.load(Relaxed) == hwnd as isize {
+        let before = (style(), i18n::style::bar_size(), i18n::style::icon_size(), i18n::icons::variant());
         i18n::style::reload();
-        reload_icons();
+        let after = (style(), i18n::style::bar_size(), i18n::style::icon_size(), i18n::icons::variant());
+        if before != after {
+            reload_icons();
+        }
         relook(true);
         second::invalidate();
         fly::invalidate();

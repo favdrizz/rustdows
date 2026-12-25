@@ -16,9 +16,11 @@ pub(super) const fn argb_of(c: u32, a: u8) -> u32 {
     ((a as u32) << 24) | ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
-/// Premultiplied `BGRA` tint for the hardware-composited Windows 11 Fluent+ DWM Acrylic backdrop.
-pub(super) const fn fluent_base_pixel(light: bool) -> u32 {
-    let (c, a) = if light { (rgb(243, 244, 248), 196u32) } else { (rgb(24, 24, 28), 178u32) };
+/// Premultiplied `BGRA` tint for the hardware-composited Windows 11 Fluent+ DWM Acrylic backdrop, scaled by `opacity` (0..=100).
+pub(super) const fn fluent_base_pixel(light: bool, opacity: u8) -> u32 {
+    let op = if opacity > 100 { 100 } else { opacity } as u32;
+    let (c, base_a) = if light { (rgb(243, 244, 248), 196u32) } else { (rgb(24, 24, 28), 178u32) };
+    let a = (base_a * op + 50) / 100;
     let r = ((c & 0xFF) * a + 127) / 255;
     let g = (((c >> 8) & 0xFF) * a + 127) / 255;
     let b = (((c >> 16) & 0xFF) * a + 127) / 255;
@@ -828,18 +830,19 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     BUSY.set(false);
     let alpha = bar_alpha();
-    let fluent = style().fluent_acrylic() && alpha == 255;
-    let dib = style().glass() || fluent || alpha < 255;
+    let glass_dock = mac_glass_mode();
+    let fluent = style().fluent_acrylic();
+    let dib = glass_dock || fluent || alpha < 255;
     let (dc, bits) = FRAME.with(|slot| frame_buffer(slot, wdc, cr.right, h, dib));
     if dc.is_null() {
         EndPaint(hwnd, &ps);
         return;
     }
-    if style().glass() && !bits.is_null() {
+    if glass_dock && !bits.is_null() {
         std::slice::from_raw_parts_mut(bits, (cr.right * h) as usize).fill(0);
     }
-    let _frame = style().glass().then(|| liquid::frame(dc, bits, cr.right, h));
-    let has_layered_bg = if style().glass() {
+    let _frame = glass_dock.then(|| liquid::frame(dc, bits, cr.right, h));
+    let has_layered_bg = if glass_dock {
         let _b = liquid::Span::new("  bar-base");
         // the glass is made for where the bar stands, also while it slides in or out
         let pad = mac::headroom();
@@ -850,7 +853,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         liquid::top_pad(0);
         false
     } else if fluent && !bits.is_null() {
-        let base_px = fluent_base_pixel(style().light());
+        let base_px = fluent_base_pixel(style().light(), i18n::style::bar_opacity());
         std::slice::from_raw_parts_mut(bits, (cr.right * h) as usize).fill(base_px);
         let edge_y = if at_top() { h - 1 } else { 0 };
         let rim = if style().light() { argb_of(rgb(0, 0, 0), 22) } else { argb_of(rgb(255, 255, 255), 26) };
@@ -871,7 +874,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             false
         }
     };
-    let _pm = rustdows_common::dwrite::premultiplied_scope(fluent || (!style().glass() && alpha < 255));
+    let _pm = rustdows_common::dwrite::premultiplied_scope(fluent || (!glass_dock && alpha < 255));
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -1199,7 +1202,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     }
     }
 
-    if style().glass() {
+    if glass_dock {
         liquid::present(hwnd, dc, bits, cr.right, h);
     } else if fluent && !bits.is_null() {
         GdiFlush();
@@ -1355,10 +1358,19 @@ mod tests {
 
     #[test]
     fn fix_gdi_alpha_repairs_only_zero_alpha_pixels() {
-        let glass = fluent_base_pixel(false);
+        let glass = fluent_base_pixel(false, 100);
         let mut px = [glass, 0x0012_3456, 0x0000_0000, 0xFFAA_BBCC, 0x8040_2010];
         super::fix_gdi_alpha(&mut px);
         assert_eq!(px, [glass, 0xFF12_3456, 0xFF00_0000, 0xFFAA_BBCC, 0x8040_2010]);
+    }
+
+    #[test]
+    fn fluent_base_pixel_scales_alpha_with_opacity() {
+        assert_eq!(fluent_base_pixel(false, 100) >> 24, 178);
+        assert_eq!(fluent_base_pixel(false, 50) >> 24, 89);
+        assert_eq!(fluent_base_pixel(false, 0) >> 24, 0);
+        assert_eq!(fluent_base_pixel(true, 100) >> 24, 196);
+        assert_eq!(fluent_base_pixel(true, 50) >> 24, 98);
     }
 
     #[test]

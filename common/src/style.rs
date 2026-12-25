@@ -167,8 +167,8 @@ fn write_file_in(dir: Option<&Path>, name: &str, text: &str) -> io::Result<()> {
     });
     match res {
         Ok(()) => Ok(()),
-        // Non-elevated settings apps may have ACL write access to an existing shared file without directory-create permission.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => std::fs::write(&target, text),
+        // Non-elevated settings apps may have ACL write access without ReplaceFileW delete/DAC rights, or race a reader.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => std::fs::write(&target, text),
         Err(e) => Err(e),
     }
 }
@@ -249,6 +249,23 @@ impl Style {
     /// Dark text on a light background.
     pub fn light(self) -> bool {
         matches!(self, Style::Road | Style::Win98 | Style::Win11Light) || (self == Style::Mac && mac_light())
+    }
+}
+
+/// Which shared taskbar settings the given style honors directly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StyleCaps {
+    pub allows_side_edges: bool,
+    pub allows_align_left: bool,
+    pub allows_start_left: bool,
+    pub allows_bar_opacity: bool,
+}
+
+pub const fn style_caps(s: Style) -> StyleCaps {
+    match s {
+        Style::Mac => StyleCaps { allows_side_edges: false, allows_align_left: false, allows_start_left: false, allows_bar_opacity: true },
+        Style::Win7 => StyleCaps { allows_side_edges: true, allows_align_left: false, allows_start_left: false, allows_bar_opacity: true },
+        _ => StyleCaps { allows_side_edges: true, allows_align_left: true, allows_start_left: true, allows_bar_opacity: true },
     }
 }
 
@@ -924,6 +941,27 @@ pub fn save_glass(cfg: &GlassCfg) -> io::Result<()> {
     write_file("glass.txt", &glass_text(cfg))?;
     GLASS.store(*cfg);
     Ok(())
+}
+
+fn clear_glass_sizes_in(dir: Option<&Path>, cache: &Cached<GlassCfg>) -> io::Result<()> {
+    let Some(path) = dir.map(|d| d.join("glass.txt")) else { return Ok(()) };
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut cfg = cache.get_in(dir, |t| parse_glass(t.unwrap_or_default()));
+    if cfg.icon == 0 && cfg.dock == 0 {
+        return Ok(());
+    }
+    cfg.icon = 0;
+    cfg.dock = 0;
+    write_file_in(dir, "glass.txt", &glass_text(&cfg))?;
+    cache.store(cfg);
+    Ok(())
+}
+
+/// Clears fixed `icon=` / `dock=` px overrides in `glass.txt` so shared Bar/Icon size controls take effect immediately under Oxid.
+pub fn try_clear_glass_sizes() -> io::Result<()> {
+    clear_glass_sizes_in(data_dir().as_deref(), &GLASS)
 }
 
 pub const COLOR_NAMES: [&str; 7] = ["bg", "line", "hover", "active", "accent", "text", "dim"];
@@ -1908,5 +1946,34 @@ mod tests {
         assert_ne!(dark_border, win_blue);
         assert_ne!(light_border, win_blue);
         assert_eq!(window_border_color_for(Style::Normal, false, rgb(46, 46, 50)), rgb(46, 46, 50));
+    }
+
+    #[test]
+    fn style_caps_reports_oxid_and_win7_overrides() {
+        let oxid = style_caps(Style::Mac);
+        assert!(!oxid.allows_side_edges && !oxid.allows_align_left && !oxid.allows_start_left && oxid.allows_bar_opacity);
+        let w7 = style_caps(Style::Win7);
+        assert!(w7.allows_side_edges && !w7.allows_align_left && !w7.allows_start_left && w7.allows_bar_opacity);
+        for s in [Style::Normal, Style::Dock, Style::Win11Dark, Style::Win11Light, Style::Terminal, Style::Tiling, Style::Road, Style::Ruby, Style::Win98] {
+            let c = style_caps(s);
+            assert!(c.allows_side_edges && c.allows_align_left && c.allows_start_left && c.allows_bar_opacity, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn clear_glass_sizes_resets_only_icon_and_dock_keys() {
+        let dir = std::env::temp_dir().join(format!("rustdows-style-glass-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cached::new("glass.txt", GLASS_DEFAULT);
+        // Missing file is a harmless no-op.
+        clear_glass_sizes_in(Some(&dir), &cache).unwrap();
+        let initial = GlassCfg { liquid: false, tint: 100, clarity: 100, icon: 24, dock: 47, ..GLASS_DEFAULT };
+        write_file_in(Some(&dir), "glass.txt", &glass_text(&initial)).unwrap();
+        cache.invalidate();
+        clear_glass_sizes_in(Some(&dir), &cache).unwrap();
+        let after = parse_glass(&std::fs::read_to_string(dir.join("glass.txt")).unwrap());
+        assert_eq!((after.icon, after.dock), (0, 0));
+        assert_eq!((after.liquid, after.tint, after.clarity, after.search, after.taskview), (false, 100, 100, initial.search, initial.taskview));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

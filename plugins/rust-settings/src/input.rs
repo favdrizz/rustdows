@@ -440,6 +440,11 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                         }
                     }
                     Cmd::FrameRust => live::open_frame_engine(),
+                    Cmd::OxidSettings => {
+                        if let Some(exe) = look::oxid_settings_exe() {
+                            let _ = std::process::Command::new(exe).spawn();
+                        }
+                    }
                     Cmd::Video(v) => {
                         if let Err(e) = live::play(Some(&v.path)) {
                             say(e);
