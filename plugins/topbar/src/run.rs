@@ -405,6 +405,19 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
             }
         }
+        // Injected Win+Tab (Precision Touchpad 3-finger swipe up, macro keys, automation): route to our themed Task View too.
+        if k.vkCode == VK_TAB as u32 && k.flags & LLKHF_INJECTED != 0 {
+            let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
+            if (held(VK_LWIN) || held(VK_RWIN) || WIN_DOWN.load(Relaxed) != 0) && !held(VK_CONTROL) && !held(VK_MENU) {
+                if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
+                    queue_mask(0);
+                    PostMessageW(BAR.load(Relaxed) as HWND, WIN_TAB, 0, 0);
+                } else if !down0 && WIN_HELD.load(Relaxed) == k.vkCode {
+                    WIN_HELD.store(0, Relaxed);
+                }
+                return 1;
+            }
+        }
         // Ignore our own SendInput capability probe so it never clears WIN_ALONE.
         if k.vkCode == 0xE8 && k.dwExtraInfo == PROBE_TAG {
             return CallNextHookEx(null_mut(), n, w, l);

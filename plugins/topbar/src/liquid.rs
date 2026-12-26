@@ -279,6 +279,8 @@ pub(crate) unsafe fn on_fade_vsync() {
     );
     for (hwnd, dc, w, h, done) in todo {
         let size = SIZE { cx: w, cy: h };
+        let sca = if hwnd as isize == crate::BAR.load(Relaxed) && crate::mac_dock() { crate::dock_slide_alpha() } else { 255 };
+        let blend = BLENDFUNCTION { SourceConstantAlpha: sca, ..blend };
         UpdateLayeredWindow(hwnd, null_mut(), std::ptr::null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
         if done {
             CACHE.with_borrow_mut(|c| {
@@ -836,9 +838,22 @@ pub(crate) unsafe fn present(hwnd: HWND, dc: HDC, bits: *mut u32, w: i32, h: i32
     let size = SIZE { cx: w, cy: h };
     let src = POINT { x: 0, y: 0 };
     let dst = POINT { x: wr.left, y: wr.top };
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let sca = if hwnd as isize == crate::BAR.load(Relaxed) && crate::mac_dock() { crate::dock_slide_alpha() } else { 255 };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: sca, AlphaFormat: AC_SRC_ALPHA as u8 };
     UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
     trace("present", t0, w, h);
+}
+
+/// Atomically updates an already-presented Liquid Glass window's position and global alpha (`SourceConstantAlpha`)
+/// on DWM without repainting a single pixel (drives the soft Apple slide+fade reveal at native display VSync).
+pub(crate) unsafe fn set_slide_transform(hwnd: HWND, x: i32, y: i32, alpha: u8) -> bool {
+    let shown = CACHE.with_borrow(|c| c.get(&(hwnd as isize)).is_some_and(|e| e.shown));
+    if !shown {
+        return false;
+    }
+    let dst = POINT { x, y };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+    UpdateLayeredWindow(hwnd, null_mut(), &dst, std::ptr::null(), null_mut(), std::ptr::null(), 0, &blend, ULW_ALPHA) != 0
 }
 
 /// `topbar --preview <panel>` with OXID_PREVIEW_SHOT=<file.bmp>: every frame is written to that file instead of

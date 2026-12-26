@@ -3,10 +3,10 @@
 
 use super::*;
 
-// the dock answers the pointer: in in a fifth of a second, out in a seventh (Rustdows's bar keeps its calmer pace).
-// The wall-clock slide keeps these per style: same curve, the durations the two styles always had.
-const DOCK_SHOW_MS: f32 = 200.0;
-const DOCK_HIDE_MS: f32 = 150.0;
+// Apple-like soft emergence for the Oxid dock (280 ms smooth glide up, 220 ms gentle recede);
+// standard taskbar keeps its calm pace.
+const DOCK_SHOW_MS: f32 = 280.0;
+const DOCK_HIDE_MS: f32 = 220.0;
 const BAR_SHOW_MS: f32 = 340.0;
 const BAR_HIDE_MS: f32 = 220.0;
 
@@ -17,7 +17,7 @@ pub(super) struct BarSlide {
     target: f32,
     show_ms: f32,
     hide_ms: f32,
-    last_pos: Option<(i32, i32)>,
+    last_pos: Option<(i32, i32, u8)>,
 }
 
 impl BarSlide {
@@ -54,9 +54,30 @@ pub(super) fn ease_cubic_out(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
+pub(super) fn ease_apple_out(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u * u
+}
+
 pub(super) fn ease_out_quint(t: f32) -> f32 {
     let u = 1.0 - t.clamp(0.0, 1.0);
     1.0 - u * u * u * u * u
+}
+
+/// Hardware `SourceConstantAlpha` (0..=255) paired with the Oxid dock's vertical glide:
+/// gently fades in across the first 72% of the rise while the final 28% settles softly into place.
+pub(super) fn dock_slide_alpha_for(p: f32, leaning: bool, motion_enabled: bool) -> u8 {
+    if leaning || !motion_enabled || p >= 0.72 {
+        return 255;
+    }
+    if p <= 0.0 {
+        return 0;
+    }
+    ((smooth(0.0, 0.72, p) * 255.0).round() as i32).clamp(1, 255) as u8
+}
+
+pub(crate) fn dock_slide_alpha() -> u8 {
+    dock_slide_alpha_for(BAR_P.get(), leans(), rustdows_common::motion::enabled())
 }
 
 /// Monotonic millisecond clock derived from the system-wide hardware QPC clock (`rustdows_common::vsync`).
@@ -126,13 +147,18 @@ pub(super) unsafe fn press_t(key: i32) -> f32 {
 /// How far the bar sits below its place: it rises in at start and drops out of the way (and back) when a fullscreen
 /// window takes the screen.
 pub(super) fn bar_off() -> i32 {
-    // the dock decelerates into place and accelerates away (a pointer at the edge sees it move at once)
+    // the dock decelerates softly into place and glides smoothly away
     if leans() {
         return 0; // it lies down where it stands
     }
     let p = BAR_P.get();
-    let e = if mac_dock() { 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p) } else { ease_out_quint(p) };
-    ((1.0 - e) * (bar_h() + dock_gap()) as f32) as i32
+    if mac_dock() {
+        let e = ease_apple_out(p);
+        ((1.0 - e) * (bar_h() + dock_gap() + sc(10)) as f32).round() as i32
+    } else {
+        let e = ease_out_quint(p);
+        ((1.0 - e) * (bar_h() + dock_gap()) as f32) as i32
+    }
 }
 
 /// The dock gets out of an app's way by lying down into its notch instead of sliding off the screen (the setting).
@@ -157,9 +183,46 @@ thread_local! {
     pub(super) static EDGE: Cell<(bool, u64)> = const { Cell::new((false, 0)) }; // (the dock hides where it is now, after this many ms): for edge_watch
 }
 
-/// The pointer at the screen's edge brings a hidden dock back, and a pointer gone from it sends it away: looked at
-/// 50 times a second while either can happen. fs_update's own look, four times a second, made the dock answer up to a
-/// quarter of a second late. It only reads the pointer; what lies under the dock is fs_update's to find out.
+/// Apple-style bottom-center reveal trigger & active hover box for the Oxid dock:
+/// - Hidden (`bar_p <= 0.01`): only reveals when the cursor touches the bottom-center band (never bottom-left/right corners).
+/// - Visible (`bar_p > 0.01`): stays open across the dock's actual horizontal width plus magnified headroom.
+pub(super) fn dock_pointer_over(
+    pt: (i32, i32),
+    mon: [i32; 4],
+    dock_x: i32,
+    dock_w: i32,
+    dock_h: i32,
+    headroom: i32,
+    bar_p: f32,
+    scale: f32,
+) -> bool {
+    let [ml, mt, mr, mb] = mon;
+    let sw = mr - ml;
+    if pt.0 < ml || pt.0 > mr || pt.1 < mt || pt.1 > mb {
+        return false;
+    }
+    if bar_p <= 0.01 {
+        let edge_px = (3.0 * scale).round().max(1.0) as i32;
+        if pt.1 < mb - edge_px {
+            return false;
+        }
+        let cx = ml + sw / 2;
+        let min_half = (220.0 * scale).round() as i32;
+        let max_half = (sw / 4).max(min_half).min(sw / 2);
+        let half = (dock_w / 2).clamp(min_half, max_half);
+        pt.0 >= cx - half && pt.0 <= cx + half
+    } else {
+        let pad_x = (24.0 * scale).round() as i32;
+        let pad_y = (8.0 * scale).round() as i32;
+        let left = (dock_x - pad_x).max(ml);
+        let right = (dock_x + dock_w + pad_x).min(mr);
+        let top = mb - dock_h - headroom - pad_y;
+        pt.0 >= left && pt.0 <= right && pt.1 >= top
+    }
+}
+
+/// The pointer at the screen's bottom-center brings a hidden dock back, and a pointer gone from it sends it away:
+/// looked at every 10 ms while either can happen.
 pub(super) unsafe fn edge_watch(hwnd: HWND) {
     let (hides, delay) = EDGE.get();
     if !hides || FULLSCREEN.load(Relaxed) {
@@ -169,11 +232,10 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
     }
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    let (ml, mt, mr, mb) = (crate::barmon::left(), crate::barmon::top(), crate::barmon::left() + crate::barmon::width(), crate::barmon::top() + crate::barmon::height());
+    let mon = crate::barmon::rect();
+    let (dx, dw) = bar_x_w();
     let now = now_ms();
-    let on_main = pt.x >= ml && pt.x < mr && pt.y >= mt && pt.y < mb;
-    // hidden: the last rows of the screen; shown: anywhere over the dock's strip
-    let over = (on_main && (pt.y >= mb - sc(2).max(1) || (pt.y >= mb - bar_h() - dock_gap() && BAR_P.get() > 0.0))) || shelf::under(pt);
+    let over = dock_pointer_over((pt.x, pt.y), mon, dx, dw, bar_h() + dock_gap(), mac::headroom(), BAR_P.get(), display_scale()) || shelf::under(pt);
     if over || fly::any_open() || tray_in_use() || thumbs::preview_of() != NONE {
         DESK_T.set(now); // (previews close by themselves once the pointer has left them)
     }
@@ -248,12 +310,20 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
     }
     let (px, py) = bar_pos();
     let pad = mac::headroom();
-    if shown || p == target || slide.last_pos != Some((px, py)) {
+    let alpha = if mac_dock() && !leans() { dock_slide_alpha() } else { 255 };
+    if shown || p == target || slide.last_pos != Some((px, py, alpha)) {
         // on top of the other topmost windows only when it comes back, and never while a fullscreen window is up:
         // raising the bar there knocks it out of fullscreen, which then tries again — the bar flapping in and out
         // for no reason (the flicker reports). Sliding away never raises it.
-        SetWindowPos(hwnd, HWND_TOPMOST, px, py - pad, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown && !FULLSCREEN.load(Relaxed) { 0 } else { SWP_NOZORDER });
-        slide.last_pos = Some((px, py));
+        let moved_via_ulw = mac_dock() && !leans() && liquid::set_slide_transform(hwnd, px, py - pad, alpha);
+        if moved_via_ulw {
+            if shown && !FULLSCREEN.load(Relaxed) {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        } else {
+            SetWindowPos(hwnd, HWND_TOPMOST, px, py - pad, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | if shown && !FULLSCREEN.load(Relaxed) { 0 } else { SWP_NOZORDER });
+        }
+        slide.last_pos = Some((px, py, alpha));
     }
     if shown && mac_dock() && !SLID_ONCE.replace(true) {
         // the first time it has no frame to slide in with: drawn before it moves
@@ -317,5 +387,32 @@ mod tests {
         assert!(b >= a);
         assert!(u1 >= 1);
         assert!(u2 >= u1);
+    }
+
+    #[test]
+    fn dock_center_trigger_ignores_corners_and_opens_on_center() {
+        let mon = [0, 0, 1920, 1080];
+        // Hidden dock: bottom-center reveals, bottom-left & bottom-right corners do NOT.
+        assert!(dock_pointer_over((960, 1079), mon, 360, 1200, 51, 29, 0.0, 1.0));
+        assert!(dock_pointer_over((520, 1078), mon, 360, 1200, 51, 29, 0.0, 1.0));
+        assert!(!dock_pointer_over((50, 1079), mon, 360, 1200, 51, 29, 0.0, 1.0));
+        assert!(!dock_pointer_over((1890, 1079), mon, 360, 1200, 51, 29, 0.0, 1.0));
+        assert!(!dock_pointer_over((960, 1050), mon, 360, 1200, 51, 29, 0.0, 1.0));
+        // Visible dock: full dock span + headroom keeps it open; corners & upper app area dismiss it.
+        assert!(dock_pointer_over((380, 1030), mon, 360, 1200, 51, 29, 1.0, 1.0));
+        assert!(dock_pointer_over((960, 1005), mon, 360, 1200, 51, 29, 1.0, 1.0));
+        assert!(!dock_pointer_over((100, 1050), mon, 360, 1200, 51, 29, 1.0, 1.0));
+        assert!(!dock_pointer_over((960, 900), mon, 360, 1200, 51, 29, 1.0, 1.0));
+    }
+
+    #[test]
+    fn apple_slide_alpha_ramps_smoothly_to_opaque() {
+        assert_eq!(dock_slide_alpha_for(0.0, false, true), 0);
+        let mid = dock_slide_alpha_for(0.36, false, true);
+        assert!((110..=145).contains(&mid), "mid alpha={mid}");
+        assert_eq!(dock_slide_alpha_for(0.75, false, true), 255);
+        assert_eq!(dock_slide_alpha_for(1.0, false, true), 255);
+        assert_eq!(dock_slide_alpha_for(0.2, false, false), 255);
+        assert_eq!(dock_slide_alpha_for(0.2, true, true), 255);
     }
 }

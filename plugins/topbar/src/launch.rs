@@ -86,7 +86,7 @@ pub(super) unsafe fn start_menu(cx: i32) {
             "!term" => open_terminal(),
             "!run" => run_box(),
             "!desktop" => rustdows_common::desktop::toggle(),
-            "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
+            "!taskview" => crate::taskview::toggle(), // themed Task View & virtual desktops (#83)
             "!lock" => if ask_power(0) { quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])) },
             "!sleep" => if ask_power(1) { fly::sleep_now() },
             "!hibernate" => if ask_power(4) { quiet(Command::new("shutdown").arg("/h")) },

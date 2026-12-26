@@ -300,13 +300,19 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     GetCursorPos(&mut pt);
     // auto-hide: the bar leaves 2 s after the pointer does and comes back at the bottom edge (an open flyout keeps it)
     let now = now_ms();
-    let [ml, mt, mr, mb] = crate::barmon::rect();
+    let mon = crate::barmon::rect();
+    let [ml, mt, mr, mb] = mon;
     let (sw, sh) = (mr - ml, mb - mt);
     let (left, top) = (ml, mt);
     let on_main = on_primary(pt.x - ml, pt.y - mt, sw, sh);
-    let over = (on_main && if vert() {
-        if i18n::style::side() == i18n::style::Side::Left { pt.x <= left || (pt.x < left + bar_h() && BAR_P.get() > 0.0) } else { pt.x >= left + sw - 1 || (pt.x >= left + sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= top || (pt.y < top + bar_h() && BAR_P.get() > 0.0) } else { pt.y >= top + sh - 1 || (pt.y >= top + sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) }) || shelf::under(pt);
+    let over = if mac_dock() && !vert() && !at_top() {
+        let (dx, dw) = bar_x_w();
+        dock_pointer_over((pt.x, pt.y), mon, dx, dw, bar_h() + dock_gap(), mac::headroom(), BAR_P.get(), display_scale()) || shelf::under(pt)
+    } else {
+        (on_main && if vert() {
+            if i18n::style::side() == i18n::style::Side::Left { pt.x <= left || (pt.x < left + bar_h() && BAR_P.get() > 0.0) } else { pt.x >= left + sw - 1 || (pt.x >= left + sw - bar_h() && BAR_P.get() > 0.0) }
+        } else if at_top() { pt.y <= top || (pt.y < top + bar_h() && BAR_P.get() > 0.0) } else { pt.y >= top + sh - 1 || (pt.y >= top + sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) }) || shelf::under(pt)
+    };
     if mac_dock() {
         mac::fit_app(GetForegroundWindow()); // a window just maximized gets its app's height without waiting for the 1 s tick
     }
@@ -319,12 +325,12 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     if fs || !hides || fly::any_open() || over || tray_in_use() {
         DESK_T.set(now);
     }
-    // out of a full-screen app's way at once; auto-hide waits for the pointer to be gone a while
-    let delay = if mac_cov { 250 } else { match opt(Opt::HideDelay) { 0 if mac_dock() => 500, 0 => 2000, ms => ms as u64 } }; // #321
+    // out of a full-screen app's way at once; auto-hide waits gracefully after the pointer leaves
+    let delay = if mac_cov { 320 } else { match opt(Opt::HideDelay) { 0 if mac_dock() => 500, 0 => 2000, ms => ms as u64 } }; // #321
     if mac_dock() && !vert() && !at_top() {
         let watch = !fs && hides;
         if watch && !EDGE.get().0 {
-            SetTimer(hwnd, 44, 20, None);
+            SetTimer(hwnd, 44, 10, None);
         } else if !watch && EDGE.get().0 {
             KillTimer(hwnd, 44);
         }
@@ -396,7 +402,7 @@ pub(super) unsafe fn keep_in_place(hwnd: HWND) {
     // A content-fit bar has to take its new width even while it is slid away: with auto-hide "always" the bar is off
     // screen most of the time and no window event would re-place it, so it kept the width of an earlier content and
     // the row ran over the tray and the widget pills (#540). Never touch it over a fullscreen game.
-    let wrong_height = vert() && r.bottom - r.top != crate::barmon::height();
+    let wrong_height = if vert() { r.bottom - r.top != crate::barmon::height() } else { r.bottom - r.top != bar_h() + mac::headroom() };
     let wrong_width = !vert() && r.right - r.left != bar_x_w().1;
     if !FULLSCREEN.load(Relaxed) && (wrong_height || wrong_width) {
         if !wrong_height && wrong_width && IsWindowVisible(hwnd) != 0 {

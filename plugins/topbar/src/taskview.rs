@@ -503,6 +503,7 @@ struct TvState {
     anim_last_us: u64,
     closing: bool,
     origin_fg: isize,
+    opened_us: u64,
     preview_mode: bool,
 }
 
@@ -528,6 +529,7 @@ thread_local! {
         anim_last_us: 0,
         closing: false,
         origin_fg: 0,
+        opened_us: 0,
         preview_mode: false,
     });
 }
@@ -1236,6 +1238,7 @@ unsafe fn open(preview: bool) {
         st.mon = mon;
         st.backdrop = backdrop;
         st.origin_fg = origin;
+        st.opened_us = vsync::now_us();
         st.closing = false;
         st.hover = None;
         st.drag = None;
@@ -1250,6 +1253,7 @@ unsafe fn open(preview: bool) {
     let (mw, mh) = (mon.right - mon.left, mon.bottom - mon.top);
     SetWindowPos(hw, HWND_TOPMOST, mon.left, mon.top, mw, mh, SWP_SHOWWINDOW);
     force_fg(hw);
+    SetFocus(hw);
     relayout_and_repaint();
     SetTimer(hw, TASKVIEW_POLL_TIMER, 150, None);
     if !preview && rustdows_common::motion::enabled() {
@@ -2075,11 +2079,12 @@ pub(super) unsafe extern "system" fn tv_proc(hw: HWND, msg: u32, wp: WPARAM, lp:
             handle_key(wp as u16, GetAsyncKeyState(VK_SHIFT as i32) < 0);
         }
         WM_KILLFOCUS => {
-            let preview = TV.with_borrow(|st| st.preview_mode);
-            if !preview && is_open() {
-                // Keep open if we just spawned our own message box or lost briefly; otherwise close on external app focus.
+            let (preview, opened_us) = TV.with_borrow(|st| (st.preview_mode, st.opened_us));
+            if !preview && is_open() && vsync::now_us().saturating_sub(opened_us) >= 220_000 {
+                // Keep open during initial focus settle or when the taskbar button itself was clicked.
                 let fg = GetForegroundWindow();
-                if fg != hw && !fg.is_null() {
+                let bar = BAR.load(Relaxed) as HWND;
+                if fg != hw && fg != bar && !fg.is_null() {
                     close(true, None);
                 }
             }

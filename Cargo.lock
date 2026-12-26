@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "rustdows"
-version = "0.8.11"
+version = "0.8.12"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",

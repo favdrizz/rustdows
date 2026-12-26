@@ -2,6 +2,25 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.8.12
+
+### Added
+- **Apple macOS-style zero-gap full-screen & soft bottom-center Oxid dock reveal (`topbar`, `rustdows-common`):**
+  - Default Oxid glass layout now uses full-screen workarea (`fill=true, float=false, shelf=false`) so maximized windows occupy 100% of the monitor with zero bottom gap and zero notch.
+  - Added bottom-center hover trigger (`dock_pointer_over`) so the hidden dock reveals softly only when the cursor reaches the bottom-center band (ignoring bottom-left and bottom-right corners).
+  - Upgraded Oxid dock slide-in/out to atomic hardware DWM `UpdateLayeredWindow` position + smooth global opacity ramp (`DOCK_SHOW_MS=280ms` quartic ease-out, `DOCK_HIDE_MS=220ms`, `10ms` edge polling) with zero repaint jitter.
+  - Improved `mac::app_under` to detect maximized `RustExplorer` windows, asymmetric maximized window frames, and normal overlapping windows cleanly across monitors.
+
+### Fixed
+- **Small `.exe` icon grey square frame ("çentik") (`topbar`):**
+  - Extracted native embedded `.exe` icons directly via `PrivateExtractIconsW` ahead of `IShellItemImageFactory`, eliminating Windows Explorer's Jumbo hollow grey square border around small legacy app icons (such as `goodbyedpi.exe`).
+  - Added defense-in-depth `has_shell_jumbo_frame()` rejection for shell-returned icons while keeping solid square app logos intact.
+- **`Win+Tab` Task View focus stability (`topbar`):**
+  - Added `SetFocus(hw)` on open and a `220 ms` transient `WM_KILLFOCUS` guard (plus `BAR` focus tolerance) so `Win+Tab` Task View stays open reliably without bouncing closed on activation.
+- **Oxid settings live sync & layer hygiene (`oxid-settings`, `topbar`):**
+  - `oxid-settings` now broadcasts `style::broadcast()` on every `glass.txt` change (`fill`, `float`, `shelf`, `dock`, `icon`, `round`, `tint`, `clarity`, `liquid`, `search`, `taskview`, `bell`).
+  - `fullscreen::keep_in_place` now validates non-vertical bar height (`bar_h() + mac::headroom()`) and `placement::apply_chrome` resets `liquid::tilt` when leaving Oxid or disabling the notch shelf.
+
 ## v0.8.11
 
 ### Fixed

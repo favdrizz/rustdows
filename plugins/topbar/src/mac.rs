@@ -394,14 +394,37 @@ pub(crate) unsafe fn covered(bar: HWND) -> bool {
     app_under(bar)
 }
 
-/// The topmost window that reaches under the dock is an app that fills the screen (maximized and set to, or snapped
-/// to a side): what shows around the dock is the app, not the desktop.
+/// Pure classification helper for `app_under`: decides whether a visible, uncloaked top-level window
+/// reaching into the dock strip should cause the Oxid dock to step aside.
+fn window_overlaps_dock(class: &str, zoomed: bool, on_bar_mon: bool, r: [i32; 4], dock_top: i32, dock_x: i32, dock_w: i32, scale: f32) -> bool {
+    if matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustdowsClip") {
+        return false;
+    }
+    // Under rs-shell the desktop host shares the "RustExplorer" class (never maximized);
+    // a maximized Rust Explorer file manager window DOES fill the screen and covers the dock.
+    if class == "RustExplorer" && !zoomed {
+        return false;
+    }
+    let sc_px = |v: f32| (v * scale).round() as i32;
+    if zoomed {
+        return on_bar_mon;
+    }
+    let w = r[2] - r[0];
+    let h = r[3] - r[1];
+    r[3] > dock_top + sc_px(4.0) && r[2] > dock_x && r[0] < dock_x + dock_w && w >= sc_px(160.0) && h >= sc_px(120.0)
+}
+
+/// The topmost window that reaches under the dock is an app that fills the screen (maximized, snapped, or
+/// overlapping the dock): what shows around the dock is the app, not the desktop.
 pub(crate) unsafe fn app_under(bar: HWND) -> bool {
     use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
     let (ml, mw, mt, mh) = (crate::barmon::left(), crate::barmon::width(), crate::barmon::top(), crate::barmon::height());
     let (sw, sh) = (ml + mw, mt + mh);
+    let bar_mon = crate::barmon::hmon();
     let top = mt + mh - bar_h() - dock_gap();
     let (x, bw) = bar_x_w();
+    let mut own_pid = 0u32;
+    GetWindowThreadProcessId(bar, &mut own_pid);
     let mut w = GetTopWindow(null_mut());
     let mut left = 400; // never the whole list: the answer is near the top
     while !w.is_null() && left > 0 {
@@ -410,18 +433,25 @@ pub(crate) unsafe fn app_under(bar: HWND) -> bool {
         let mut r: RECT = zeroed();
         let mut cloak = 0u32;
         if w != bar && IsWindowVisible(w) != 0 && IsIconic(w) == 0 && ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) == 0 && GetWindowRect(w, &mut r) != 0 && r.bottom > top + sc(4) && r.right > x && r.left < x + bw && r.top < sh && r.left < sw {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(w, &mut pid);
+            if pid == own_pid {
+                w = GetWindow(w, GW_HWNDNEXT);
+                continue;
+            }
             DwmGetWindowAttribute(w, 14, &mut cloak as *mut u32 as _, 4); // DWMWA_CLOAKED: another desktop's, or a sleeping store app's
             if cloak == 0 {
                 let mut cls = [0u16; 32];
                 let n = GetClassNameW(w, cls.as_mut_ptr(), 32).max(0) as usize;
-                if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "RustExplorer") {
-                    return false; // the desktop
+                let class = String::from_utf16_lossy(&cls[..n]);
+                let zoomed = IsZoomed(w) != 0;
+                let on_bar_mon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == bar_mon;
+                if matches!(class.as_str(), "Progman" | "WorkerW") || (class == "RustExplorer" && !zoomed) {
+                    return false; // reached the desktop behind everything
                 }
-                // a maximized app that fills the screen, or a window snapped to a side (it runs the screen's whole height)
-                return match zoomed_here(w) {
-                    Some(_) => fills(w),
-                    None => IsZoomed(w) == 0 && r.top >= -sc(16) && r.top <= sc(2) && r.bottom >= sh && r.bottom <= sh + sc(16),
-                };
+                if window_overlaps_dock(&class, zoomed, on_bar_mon, [r.left, r.top, r.right, r.bottom], top, x, bw, display_scale()) {
+                    return fills(w);
+                }
             }
         }
         w = GetWindow(w, GW_HWNDNEXT);
@@ -1379,7 +1409,22 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod icon_mask_tests {
-    use super::apply_legacy_mask;
+    use super::{apply_legacy_mask, window_overlaps_dock};
+
+    #[test]
+    fn app_under_dock_classifies_desktop_and_maximized_apps() {
+        // Desktop hosts never hide the dock.
+        assert!(!window_overlaps_dock("Progman", false, true, [0, 0, 1920, 1080], 1029, 360, 1200, 1.0));
+        assert!(!window_overlaps_dock("WorkerW", false, true, [0, 0, 1920, 1080], 1029, 360, 1200, 1.0));
+        assert!(!window_overlaps_dock("RustExplorer", false, true, [0, 0, 1920, 1080], 1029, 360, 1200, 1.0));
+        // Maximized RustExplorer file manager and asymmetric-frame maximized apps DO hide the dock.
+        assert!(window_overlaps_dock("RustExplorer", true, true, [-8, 0, 1928, 1088], 1029, 360, 1200, 1.0));
+        assert!(window_overlaps_dock("Chrome_WidgetWin_1", true, true, [-7, 0, 1927, 1080], 1029, 360, 1200, 1.0));
+        assert!(!window_overlaps_dock("Chrome_WidgetWin_1", true, false, [-7, 0, 1927, 1080], 1029, 360, 1200, 1.0));
+        // Normal overlapping app hides the dock; tiny floating pill does not.
+        assert!(window_overlaps_dock("CASCADIA_HOSTING_WINDOW_CLASS", false, true, [200, 100, 1500, 1060], 1029, 360, 1200, 1.0));
+        assert!(!window_overlaps_dock("TinyWidget", false, true, [900, 1010, 980, 1070], 1029, 360, 1200, 1.0));
+    }
 
     #[test]
     fn transparent_icon_with_zero_mask_does_not_become_black_square() {

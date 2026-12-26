@@ -163,20 +163,18 @@ impl Glass {
     fn save(&mut self) {
         self.cfg.tint = (self.tint * 100.0).round() as u8;
         self.cfg.clarity = (self.clarity * 100.0).round() as u8;
-        let appearance_changed = self.cfg.appearance != self.appearance as u8;
         self.cfg.appearance = self.appearance as u8;
         self.cfg.search = [0, 2, 1][self.search.min(2)];
         self.cfg.fill = self.fill == 1;
         self.cfg.float = self.float == 2;
         self.cfg.shelf = self.float != 1;
         self.cfg.round = (self.round * 100.0).round() as u8;
-        let font_changed = self.cfg.font != self.font.min(3) as u8;
         self.cfg.font = self.font.min(3) as u8;
         self.cfg.icon = st::DOCK_ICONS[self.icon];
         let _ = st::save_glass(&self.cfg);
         if self.font < 3 && st::custom_ui_font().is_some() {
             let _ = st::set_custom_ui_font("");
-        } else if font_changed || appearance_changed {
+        } else {
             st::broadcast();
         }
     }

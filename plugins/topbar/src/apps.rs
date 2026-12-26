@@ -198,6 +198,106 @@ pub(super) unsafe fn lnk_icon_at(lnk: &[u16], px: i32) -> HICON {
     icon
 }
 
+/// Extracts an executable's own icon directly from its PE resource table (`PrivateExtractIconsW`) at `px×px`,
+/// bypassing `IShellItemImageFactory` so small-icon apps (e.g. `goodbyedpi.exe`) never receive Windows Explorer's
+/// hollow 1 px grey Jumbo border frame.
+pub(super) unsafe fn extract_exe_icon(exe: &str, px: i32) -> HICON {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrivateExtractIconsW(
+            sz_file_name: *const u16,
+            n_icon_index: i32,
+            cx_icon: i32,
+            cy_icon: i32,
+            phicon: *mut HICON,
+            piconid: *mut u32,
+            n_icons: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    if px <= 0 || exe.is_empty() || !exe.to_ascii_lowercase().ends_with(".exe") || exe.to_ascii_lowercase().contains(r"\windowsapps\") {
+        return null_mut();
+    }
+    let wpath = wide(exe);
+    let mut icon: HICON = null_mut();
+    let mut id: u32 = 0;
+    let got = PrivateExtractIconsW(wpath.as_ptr(), 0, px, px, &mut icon, &mut id, 1, 0);
+    if got > 0 && got != u32::MAX && !icon.is_null() {
+        icon
+    } else {
+        null_mut()
+    }
+}
+
+/// Detects Windows Shell's Jumbo small-icon container frame: a hollow 1 px neutral grey rectangle along the
+/// outer perimeter surrounding an empty transparent padding band (while solid square app tiles stay opaque inside).
+pub(super) fn has_shell_jumbo_frame(argb: &[u8], w: usize, h: usize) -> bool {
+    if w < 48 || h < 48 || argb.len() < w * h * 4 {
+        return false;
+    }
+    let px = |x: usize, y: usize| -> (u8, u8, u8, u8) {
+        let i = (y * w + x) * 4;
+        (argb[i], argb[i + 1], argb[i + 2], argb[i + 3])
+    };
+    let is_grey_border = |(b, g, r, a): (u8, u8, u8, u8)| -> bool {
+        if a < 40 {
+            return false;
+        }
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        mx - mn <= 24
+    };
+    let (x0, x1) = (w / 5, w - w / 5);
+    let (y0, y1) = (h / 5, h - h / 5);
+    let mut border_hits = 0usize;
+    let mut border_total = 0usize;
+    for x in x0..x1 {
+        border_total += 2;
+        if is_grey_border(px(x, 0)) || is_grey_border(px(x, 1)) {
+            border_hits += 1;
+        }
+        if is_grey_border(px(x, h - 1)) || is_grey_border(px(x, h - 2)) {
+            border_hits += 1;
+        }
+    }
+    for y in y0..y1 {
+        border_total += 2;
+        if is_grey_border(px(0, y)) || is_grey_border(px(1, y)) {
+            border_hits += 1;
+        }
+        if is_grey_border(px(w - 1, y)) || is_grey_border(px(w - 2, y)) {
+            border_hits += 1;
+        }
+    }
+    if border_total == 0 || border_hits * 100 < border_total * 85 {
+        return false;
+    }
+    // Check inset ring 4 px inside the frame: Explorer's Jumbo frame is hollow (transparent) inside the border,
+    // whereas genuine square app logos have solid content right up to their edge.
+    let d = 4usize;
+    let mut clear_hits = 0usize;
+    let mut clear_total = 0usize;
+    for x in x0..x1 {
+        clear_total += 2;
+        if px(x, d).3 <= 16 {
+            clear_hits += 1;
+        }
+        if px(x, h - 1 - d).3 <= 16 {
+            clear_hits += 1;
+        }
+    }
+    for y in y0..y1 {
+        clear_total += 2;
+        if px(d, y).3 <= 16 {
+            clear_hits += 1;
+        }
+        if px(w - 1 - d, y).3 <= 16 {
+            clear_hits += 1;
+        }
+    }
+    clear_total > 0 && clear_hits * 100 >= clear_total * 85
+}
+
 /// The target's own icon: SHGetFileInfo on the .lnk adds the shortcut arrow, so that is only the fallback.
 pub(super) unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
     let ic = msix_exe_icon(target);
@@ -205,6 +305,12 @@ pub(super) unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
         return ic;
     }
     let load_px = crate::icon_hq::source_load_px(icon_px());
+    if !target.is_empty() {
+        let ic = extract_exe_icon(target, load_px);
+        if !ic.is_null() {
+            return ic;
+        }
+    }
     let ic = item_icon(&resolve_cmd(&wstr_of(lnk)), load_px);
     if !ic.is_null() {
         return ic;
@@ -293,7 +399,7 @@ pub(super) unsafe fn item_icon(path: &str, px: i32) -> HICON {
         } else {
             0
         };
-        if got > 0 && argb.iter().all(|&b| b == 0) {
+        if got > 0 && (argb.iter().all(|&b| b == 0) || has_shell_jumbo_frame(&argb, mw as usize, mh as usize)) {
             DeleteObject(color);
             return null_mut();
         }
@@ -573,8 +679,16 @@ pub(super) unsafe fn win_icon(w: HWND, aumid: &str) -> HICON {
         }
     }
     let ic = cached_exe_icon(&exe, || {
+        let load_px = crate::icon_hq::source_load_px(icon_px());
         let ic = msix_exe_icon(&exe);
-        if ic.is_null() { item_icon(&exe, crate::icon_hq::source_load_px(icon_px())) } else { ic }
+        if !ic.is_null() {
+            return ic;
+        }
+        let ic = extract_exe_icon(&exe, load_px);
+        if !ic.is_null() {
+            return ic;
+        }
+        item_icon(&exe, load_px)
     });
     if ic.is_null() { own(w) } else { ic }
 }
@@ -975,5 +1089,51 @@ mod tests {
         assert_eq!(*destroyed.borrow(), vec![11]);
         assert_eq!(cache.borrow().get("a.exe").copied(), Some(10));
         assert_eq!(cache.borrow().get("b.exe").copied(), Some(20));
+    }
+
+    #[test]
+    fn shell_jumbo_frame_detector_rejects_hollow_grey_box_and_keeps_solid_logos() {
+        let (w, h) = (64usize, 64usize);
+        // Synthetic Windows Explorer Jumbo frame: 1 px grey border around a transparent interior + tiny center icon.
+        let mut framed = vec![0u8; w * h * 4];
+        for x in 0..w {
+            for y in [0, h - 1] {
+                let i = (y * w + x) * 4;
+                framed[i..i + 4].copy_from_slice(&[110, 110, 110, 220]);
+            }
+        }
+        for y in 0..h {
+            for x in [0, w - 1] {
+                let i = (y * w + x) * 4;
+                framed[i..i + 4].copy_from_slice(&[110, 110, 110, 220]);
+            }
+        }
+        for y in 24..40 {
+            for x in 24..40 {
+                let i = (y * w + x) * 4;
+                framed[i..i + 4].copy_from_slice(&[220, 160, 40, 255]);
+            }
+        }
+        assert!(has_shell_jumbo_frame(&framed, w, h));
+
+        // Solid square logo with a neutral border must NOT be rejected.
+        let mut solid = framed.clone();
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = (y * w + x) * 4;
+                solid[i..i + 4].copy_from_slice(&[35, 35, 45, 255]);
+            }
+        }
+        assert!(!has_shell_jumbo_frame(&solid, w, h));
+
+        // Normal transparent icon without outer box must NOT be rejected.
+        let mut clean = vec![0u8; w * h * 4];
+        for y in 12..52 {
+            for x in 12..52 {
+                let i = (y * w + x) * 4;
+                clean[i..i + 4].copy_from_slice(&[220, 160, 40, 255]);
+            }
+        }
+        assert!(!has_shell_jumbo_frame(&clean, w, h));
     }
 }

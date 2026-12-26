@@ -126,6 +126,7 @@ pub(crate) unsafe fn mac_glass(hwnd: HWND) {
 pub(crate) unsafe fn apply_chrome(hwnd: HWND, is_main: bool) {
     let (mode, hide_corner) = chrome_plan(is_main, style(), i18n::style::side(), i18n::style::bar_opacity());
     if hide_corner {
+        liquid::tilt(hwnd, 0.0);
         if !GetPropW(hwnd, wide("liquid").as_ptr()).is_null() {
             liquid::release(hwnd);
         }
@@ -133,6 +134,9 @@ pub(crate) unsafe fn apply_chrome(hwnd: HWND, is_main: bool) {
     }
     match mode {
         ChromeMode::OxidGlass => {
+            if !shelf::on() {
+                liquid::tilt(hwnd, 0.0);
+            }
             let _ = i18n::style::set_dwm_backdrop(hwnd, i18n::style::BackdropMode::None, false);
             // square for Windows (DWMWCP_DONOTROUND): the corners are in the picture, and a window Windows rounds gets a
             // shadow and a clip of its own radius, which showed around the glass
