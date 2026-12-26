@@ -426,6 +426,15 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
         if k.vkCode == 0xE8 && down0 {
             WIN_ALONE.store(false, Relaxed);
         }
+        // Typing in a full-screen chat/app immediately dismisses a revealed Oxid dock so it never blocks message inputs.
+        if down0 && !SWITCHING.load(Relaxed) && !taskview::is_open() && !crate::hist::is_open() {
+            let win_held = GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0 || WIN_DOWN.load(Relaxed) != 0;
+            let ctrl_held = GetAsyncKeyState(VK_CONTROL as i32) < 0;
+            let alt_held = GetAsyncKeyState(VK_MENU as i32) < 0 || (k.flags & LLKHF_ALTDOWN != 0);
+            if is_typing_dismiss_key(k.vkCode, win_held, ctrl_held, alt_held) {
+                note_typing_dismiss();
+            }
+        }
         let prev_win = WIN_DOWN.load(Relaxed);
         let next_win = win_down_after(prev_win, k.vkCode, down0);
         if next_win != prev_win {

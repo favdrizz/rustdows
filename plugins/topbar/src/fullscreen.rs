@@ -305,14 +305,6 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
     let (sw, sh) = (mr - ml, mb - mt);
     let (left, top) = (ml, mt);
     let on_main = on_primary(pt.x - ml, pt.y - mt, sw, sh);
-    let over = if mac_dock() && !vert() && !at_top() {
-        let (dx, dw) = bar_x_w();
-        dock_pointer_over((pt.x, pt.y), mon, dx, dw, bar_h() + dock_gap(), mac::headroom(), BAR_P.get(), display_scale()) || shelf::under(pt)
-    } else {
-        (on_main && if vert() {
-            if i18n::style::side() == i18n::style::Side::Left { pt.x <= left || (pt.x < left + bar_h() && BAR_P.get() > 0.0) } else { pt.x >= left + sw - 1 || (pt.x >= left + sw - bar_h() && BAR_P.get() > 0.0) }
-        } else if at_top() { pt.y <= top || (pt.y < top + bar_h() && BAR_P.get() > 0.0) } else { pt.y >= top + sh - 1 || (pt.y >= top + sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) }) || shelf::under(pt)
-    };
     if mac_dock() {
         mac::fit_app(GetForegroundWindow()); // a window just maximized gets its app's height without waiting for the 1 s tick
     }
@@ -322,22 +314,39 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
         i18n::style::AutoHide::Smart => !fly::any_open() && front_covers(hwnd, bar_area()),
         i18n::style::AutoHide::Off => dock_covered(),
     };
-    if fs || !hides || fly::any_open() || over || tray_in_use() {
-        DESK_T.set(now);
-    }
     // out of a full-screen app's way at once; auto-hide waits gracefully after the pointer leaves
-    let delay = if mac_cov { 320 } else { match opt(Opt::HideDelay) { 0 if mac_dock() => 500, 0 => 2000, ms => ms as u64 } }; // #321
+    let delay = if mac_cov { 180 } else { match opt(Opt::HideDelay) { 0 if mac_dock() => 500, 0 => 2000, ms => ms as u64 } }; // #321
     if mac_dock() && !vert() && !at_top() {
         let watch = !fs && hides;
-        if watch && !EDGE.get().0 {
-            SetTimer(hwnd, 44, 10, None);
-        } else if !watch && EDGE.get().0 {
-            KillTimer(hwnd, 44);
+        if watch {
+            let pinned = fly::any_open() || tray_in_use() || thumbs::preview_of() != NONE;
+            match eval_dock_gate(pt, now, pinned) {
+                DockGateOutcome::KeepOpen => DESK_T.set(now),
+                DockGateOutcome::DismissNow => DESK_T.set(now.saturating_sub(delay)),
+                DockGateOutcome::Idle => {}
+            }
+            if !EDGE.get().0 {
+                SetTimer(hwnd, 44, 10, None);
+            }
+        } else {
+            DOCK_DISMISS_TYPING.store(false, Relaxed);
+            DESK_T.set(now);
+            if EDGE.get().0 {
+                KillTimer(hwnd, 44);
+            }
         }
         EDGE.set((watch, delay));
-    } else if EDGE.get().0 {
-        KillTimer(hwnd, 44);
-        EDGE.set((false, 0));
+    } else {
+        let over = (on_main && if vert() {
+            if i18n::style::side() == i18n::style::Side::Left { pt.x <= left || (pt.x < left + bar_h() && BAR_P.get() > 0.0) } else { pt.x >= left + sw - 1 || (pt.x >= left + sw - bar_h() && BAR_P.get() > 0.0) }
+        } else if at_top() { pt.y <= top || (pt.y < top + bar_h() && BAR_P.get() > 0.0) } else { pt.y >= top + sh - 1 || (pt.y >= top + sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) }) || shelf::under(pt);
+        if fs || !hides || fly::any_open() || over || tray_in_use() {
+            DESK_T.set(now);
+        }
+        if EDGE.get().0 {
+            KillTimer(hwnd, 44);
+            EDGE.set((false, 0));
+        }
     }
     let desk = !fs && hides && now.saturating_sub(DESK_T.get()) >= delay;
     if DESK_HIDE.swap(desk, Relaxed) != desk {

@@ -2,6 +2,14 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.8.13
+
+### Improved
+- **macOS-grade intent-reveal & instant-dismiss for Oxid dock (`topbar`):**
+  - Replaced instant bottom-edge pop-up with a unified `DockRevealGate` state machine (`anim.rs`, `fullscreen.rs`, `run.rs`): hidden dock now requires a deliberate **`220 ms`** dwell inside a narrow **`300 px` × `2 px`** bottom-center band (suppressed during mouse drags/selections), preventing accidental pop-ups when clicking bottom chat inputs (Discord, WhatsApp, editors).
+  - Tightened visible keep-open hitbox to the actual dock body (`+4 px` vertical margin) instead of including invisible upward magnification headroom, only keeping headroom active when hovering a magnified icon (`mac::headroom_hit`), and reduced leave hide delay over covered apps from `320 ms` to **`180 ms`**.
+  - Added **0 ms instant dismiss** when typing in an app (`650 ms` cooldown) or clicking outside the dock body (`450 ms` cooldown) while keeping Start menu / tray flyouts / Task View protected.
+
 ## v0.8.12
 
 ### Added

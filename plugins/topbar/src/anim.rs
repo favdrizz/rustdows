@@ -9,6 +9,16 @@ const DOCK_SHOW_MS: f32 = 280.0;
 const DOCK_HIDE_MS: f32 = 220.0;
 const BAR_SHOW_MS: f32 = 340.0;
 const BAR_HIDE_MS: f32 = 220.0;
+// Intentional macOS-like reveal dwell and post-dismiss cooldowns so bottom chat inputs never collide with the dock.
+const DOCK_DWELL_MS: u64 = 220;
+const DOCK_TYPING_COOLDOWN_MS: u64 = 650;
+const DOCK_CLICK_COOLDOWN_MS: u64 = 450;
+
+pub(super) static DOCK_DISMISS_TYPING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn note_typing_dismiss() {
+    DOCK_DISMISS_TYPING.store(true, Relaxed);
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct BarSlide {
@@ -181,48 +191,172 @@ pub(crate) fn smooth(a: f32, b: f32, x: f32) -> f32 {
 thread_local! {
     static SLID_ONCE: Cell<bool> = const { Cell::new(false) }; // the dock has slid in before (it has a frame to show)
     pub(super) static EDGE: Cell<(bool, u64)> = const { Cell::new((false, 0)) }; // (the dock hides where it is now, after this many ms): for edge_watch
+    static DOCK_GATE: RefCell<DockRevealGate> = const { RefCell::new(DockRevealGate::new()) };
 }
 
-/// Apple-style bottom-center reveal trigger & active hover box for the Oxid dock:
-/// - Hidden (`bar_p <= 0.01`): only reveals when the cursor touches the bottom-center band (never bottom-left/right corners).
-/// - Visible (`bar_p > 0.01`): stays open across the dock's actual horizontal width plus magnified headroom.
-pub(super) fn dock_pointer_over(
-    pt: (i32, i32),
-    mon: [i32; 4],
-    dock_x: i32,
-    dock_w: i32,
-    dock_h: i32,
-    headroom: i32,
-    bar_p: f32,
-    scale: f32,
-) -> bool {
-    let [ml, mt, mr, mb] = mon;
-    let sw = mr - ml;
-    if pt.0 < ml || pt.0 > mr || pt.1 < mt || pt.1 > mb {
+/// Outcome of evaluating the Apple Oxid dock reveal & dismiss gate for one tick.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DockGateOutcome {
+    Idle,
+    KeepOpen,
+    DismissNow,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DockGateInput {
+    pub pt: (i32, i32),
+    pub mon: [i32; 4],
+    pub dock_x: i32,
+    pub dock_w: i32,
+    pub dock_h: i32,
+    pub headroom_hit: bool,
+    pub bar_p: f32,
+    pub scale: f32,
+    pub now_ms: u64,
+    pub lbtn_down: bool,
+    pub typing_dismiss: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct DockRevealGate {
+    edge_since: Option<u64>,
+    cooldown_until: u64,
+}
+
+impl DockRevealGate {
+    pub(super) const fn new() -> Self {
+        Self { edge_since: None, cooldown_until: 0 }
+    }
+
+    pub(super) fn reset_dwell(&mut self) {
+        self.edge_since = None;
+    }
+
+    /// Evaluates one poll tick of the Apple Oxid dock gate:
+    /// - Hidden (`bar_p <= 0.01`): requires continuous 220 ms dwell inside the narrow bottom-center band
+    ///   (`300 px` × `2 px`, scaled) with left mouse button released and outside cooldown.
+    /// - Visible (`bar_p > 0.01`): stays open only over the actual dock body (or an actively magnified icon
+    ///   in headroom), dismissing immediately on typing or clicking outside the dock.
+    pub(super) fn step(&mut self, inp: DockGateInput) -> DockGateOutcome {
+        let [ml, mt, mr, mb] = inp.mon;
+        let sw = mr - ml;
+        let on_mon = inp.pt.0 >= ml && inp.pt.0 <= mr && inp.pt.1 >= mt && inp.pt.1 <= mb;
+
+        if inp.typing_dismiss {
+            self.edge_since = None;
+            self.cooldown_until = self.cooldown_until.max(inp.now_ms.saturating_add(DOCK_TYPING_COOLDOWN_MS));
+            return if inp.bar_p > 0.01 { DockGateOutcome::DismissNow } else { DockGateOutcome::Idle };
+        }
+
+        // While a dismiss cooldown is active (just typed or clicked outside), never let a cursor
+        // resting over the receding dock cancel the hide animation.
+        if inp.now_ms < self.cooldown_until {
+            self.edge_since = None;
+            return if inp.bar_p > 0.01 { DockGateOutcome::DismissNow } else { DockGateOutcome::Idle };
+        }
+
+        if inp.bar_p > 0.01 {
+            self.edge_since = None;
+            let pad_x = (12.0 * inp.scale).round() as i32;
+            let pad_y = (4.0 * inp.scale).round() as i32;
+            let left = (inp.dock_x - pad_x).max(ml);
+            let right = (inp.dock_x + inp.dock_w + pad_x).min(mr);
+            let top = mb - inp.dock_h - pad_y;
+            let in_body = on_mon && inp.pt.0 >= left && inp.pt.0 <= right && inp.pt.1 >= top;
+            if in_body || inp.headroom_hit {
+                DockGateOutcome::KeepOpen
+            } else if inp.lbtn_down {
+                self.cooldown_until = self.cooldown_until.max(inp.now_ms.saturating_add(DOCK_CLICK_COOLDOWN_MS));
+                DockGateOutcome::DismissNow
+            } else {
+                DockGateOutcome::Idle
+            }
+        } else {
+            if !on_mon || inp.lbtn_down || inp.now_ms < self.cooldown_until {
+                self.edge_since = None;
+                return DockGateOutcome::Idle;
+            }
+            let edge_px = (2.0 * inp.scale).round().max(1.0) as i32;
+            let cx = ml + sw / 2;
+            let half = ((150.0 * inp.scale).round() as i32).min(sw / 2);
+            let in_strip = inp.pt.1 >= mb - edge_px && inp.pt.0 >= cx - half && inp.pt.0 <= cx + half;
+            if in_strip {
+                let since = *self.edge_since.get_or_insert(inp.now_ms);
+                if inp.now_ms.saturating_sub(since) >= DOCK_DWELL_MS {
+                    DockGateOutcome::KeepOpen
+                } else {
+                    DockGateOutcome::Idle
+                }
+            } else {
+                self.edge_since = None;
+                DockGateOutcome::Idle
+            }
+        }
+    }
+}
+
+/// Returns `true` for keys that represent active typing/editing in an app (including Ctrl+V paste and
+/// Turkish OEM keys), while ignoring pure modifiers, Win/Alt shortcuts, and function/media keys.
+pub(super) fn is_typing_dismiss_key(vk: u32, win: bool, _ctrl: bool, alt: bool) -> bool {
+    if win || alt {
         return false;
     }
-    if bar_p <= 0.01 {
-        let edge_px = (3.0 * scale).round().max(1.0) as i32;
-        if pt.1 < mb - edge_px {
-            return false;
-        }
-        let cx = ml + sw / 2;
-        let min_half = (220.0 * scale).round() as i32;
-        let max_half = (sw / 4).max(min_half).min(sw / 2);
-        let half = (dock_w / 2).clamp(min_half, max_half);
-        pt.0 >= cx - half && pt.0 <= cx + half
-    } else {
-        let pad_x = (24.0 * scale).round() as i32;
-        let pad_y = (8.0 * scale).round() as i32;
-        let left = (dock_x - pad_x).max(ml);
-        let right = (dock_x + dock_w + pad_x).min(mr);
-        let top = mb - dock_h - headroom - pad_y;
-        pt.0 >= left && pt.0 <= right && pt.1 >= top
-    }
+    matches!(
+        vk as u16,
+        0x30..=0x39
+            | 0x41..=0x5A
+            | 0x60..=0x6F
+            | 0xBA..=0xC0
+            | 0xDB..=0xDF
+            | 0xE2
+            | VK_SPACE
+            | VK_RETURN
+            | VK_BACK
+            | VK_TAB
+            | VK_DELETE
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_HOME
+            | VK_END
+    )
 }
 
-/// The pointer at the screen's bottom-center brings a hidden dock back, and a pointer gone from it sends it away:
-/// looked at every 10 ms while either can happen.
+/// Evaluates the shared Oxid dock gate against current pointer/button/typing state.
+pub(super) unsafe fn eval_dock_gate(pt: POINT, now: u64, pinned: bool) -> DockGateOutcome {
+    let typing = DOCK_DISMISS_TYPING.swap(false, Relaxed);
+    if pinned || shelf::under(pt) {
+        DOCK_GATE.with_borrow_mut(DockRevealGate::reset_dwell);
+        return DockGateOutcome::KeepOpen;
+    }
+    let mon = crate::barmon::rect();
+    let (dx, dw) = bar_x_w();
+    let pad = mac::headroom();
+    let bar_p = BAR_P.get();
+    let lx = pt.x - dx;
+    let ly = pt.y - (bar_y() - pad);
+    let headroom_hit = bar_p > 0.01 && pad > 0 && lx >= 0 && lx < dw && ly >= pad / 2 && ly < pad && mac::headroom_hit(lx, ly);
+    let lbtn_down = GetAsyncKeyState(VK_LBUTTON as i32) < 0;
+    DOCK_GATE.with_borrow_mut(|g| {
+        g.step(DockGateInput {
+            pt: (pt.x, pt.y),
+            mon,
+            dock_x: dx,
+            dock_w: dw,
+            dock_h: bar_h() + dock_gap(),
+            headroom_hit,
+            bar_p,
+            scale: display_scale(),
+            now_ms: now,
+            lbtn_down,
+            typing_dismiss: typing,
+        })
+    })
+}
+
+/// The pointer at the screen's bottom-center brings a hidden dock back after an intentional dwell,
+/// and typing or clicking outside dismisses it immediately: polled every 10 ms while hiding is active.
 pub(super) unsafe fn edge_watch(hwnd: HWND) {
     let (hides, delay) = EDGE.get();
     if !hides || FULLSCREEN.load(Relaxed) {
@@ -232,12 +366,12 @@ pub(super) unsafe fn edge_watch(hwnd: HWND) {
     }
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    let mon = crate::barmon::rect();
-    let (dx, dw) = bar_x_w();
     let now = now_ms();
-    let over = dock_pointer_over((pt.x, pt.y), mon, dx, dw, bar_h() + dock_gap(), mac::headroom(), BAR_P.get(), display_scale()) || shelf::under(pt);
-    if over || fly::any_open() || tray_in_use() || thumbs::preview_of() != NONE {
-        DESK_T.set(now); // (previews close by themselves once the pointer has left them)
+    let pinned = fly::any_open() || tray_in_use() || thumbs::preview_of() != NONE;
+    match eval_dock_gate(pt, now, pinned) {
+        DockGateOutcome::KeepOpen => DESK_T.set(now),
+        DockGateOutcome::DismissNow => DESK_T.set(now.saturating_sub(delay)),
+        DockGateOutcome::Idle => {}
     }
     let desk = now.saturating_sub(DESK_T.get()) >= delay;
     if DESK_HIDE.swap(desk, Relaxed) != desk {
@@ -391,18 +525,19 @@ mod tests {
 
     #[test]
     fn dock_center_trigger_ignores_corners_and_opens_on_center() {
-        let mon = [0, 0, 1920, 1080];
-        // Hidden dock: bottom-center reveals, bottom-left & bottom-right corners do NOT.
-        assert!(dock_pointer_over((960, 1079), mon, 360, 1200, 51, 29, 0.0, 1.0));
-        assert!(dock_pointer_over((520, 1078), mon, 360, 1200, 51, 29, 0.0, 1.0));
-        assert!(!dock_pointer_over((50, 1079), mon, 360, 1200, 51, 29, 0.0, 1.0));
-        assert!(!dock_pointer_over((1890, 1079), mon, 360, 1200, 51, 29, 0.0, 1.0));
-        assert!(!dock_pointer_over((960, 1050), mon, 360, 1200, 51, 29, 0.0, 1.0));
-        // Visible dock: full dock span + headroom keeps it open; corners & upper app area dismiss it.
-        assert!(dock_pointer_over((380, 1030), mon, 360, 1200, 51, 29, 1.0, 1.0));
-        assert!(dock_pointer_over((960, 1005), mon, 360, 1200, 51, 29, 1.0, 1.0));
-        assert!(!dock_pointer_over((100, 1050), mon, 360, 1200, 51, 29, 1.0, 1.0));
-        assert!(!dock_pointer_over((960, 900), mon, 360, 1200, 51, 29, 1.0, 1.0));
+        let mut gate = DockRevealGate::new();
+        // Bottom-left & bottom-right corners never trigger, even after 500 ms.
+        assert_eq!(gate.step(sample_input((50, 1079), 0.0, 1000)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((50, 1079), 0.0, 1500)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((1890, 1079), 0.0, 2000)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((1890, 1079), 0.0, 2500)), DockGateOutcome::Idle);
+        // Bottom-center reveals cleanly after intentional 220 ms dwell.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 3000)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 3220)), DockGateOutcome::KeepOpen);
+        // Visible dock stays open across dock body; corners & upper app area dismiss it.
+        assert_eq!(gate.step(sample_input((380, 1050), 1.0, 3300)), DockGateOutcome::KeepOpen);
+        assert_eq!(gate.step(sample_input((100, 1050), 1.0, 3350)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 900), 1.0, 3400)), DockGateOutcome::Idle);
     }
 
     #[test]
@@ -414,5 +549,117 @@ mod tests {
         assert_eq!(dock_slide_alpha_for(1.0, false, true), 255);
         assert_eq!(dock_slide_alpha_for(0.2, false, false), 255);
         assert_eq!(dock_slide_alpha_for(0.2, true, true), 255);
+    }
+
+    fn sample_input(pt: (i32, i32), bar_p: f32, now_ms: u64) -> DockGateInput {
+        DockGateInput {
+            pt,
+            mon: [0, 0, 1920, 1080],
+            dock_x: 360,
+            dock_w: 1200,
+            dock_h: 51,
+            headroom_hit: false,
+            bar_p,
+            scale: 1.0,
+            now_ms,
+            lbtn_down: false,
+            typing_dismiss: false,
+        }
+    }
+
+    #[test]
+    fn dock_reveal_gate_rejects_brief_overshoot_and_requires_220ms_center_dwell() {
+        let mut gate = DockRevealGate::new();
+        // Touching bottom-center briefly (overshooting while clicking Discord input) must NOT open.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1000)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1180)), DockGateOutcome::Idle);
+        // Pulling back up to chat box resets dwell completely.
+        assert_eq!(gate.step(sample_input((960, 1045), 0.0, 1200)), DockGateOutcome::Idle);
+        // Returning needs a fresh 220 ms dwell.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1300)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1510)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1520)), DockGateOutcome::KeepOpen);
+    }
+
+    #[test]
+    fn dock_reveal_gate_narrows_center_band_and_ignores_drag_selection() {
+        let mut gate = DockRevealGate::new();
+        // Outside narrow 300px center band (|x - 960| > 150) must never reveal even after 500 ms.
+        assert_eq!(gate.step(sample_input((700, 1079), 0.0, 1000)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((700, 1079), 0.0, 1600)), DockGateOutcome::Idle);
+        // Inside narrow center band while dragging (left button held) must NOT reveal.
+        let mut drag = sample_input((960, 1079), 0.0, 2000);
+        drag.lbtn_down = true;
+        assert_eq!(gate.step(drag), DockGateOutcome::Idle);
+        drag.now_ms = 2400;
+        assert_eq!(gate.step(drag), DockGateOutcome::Idle);
+    }
+
+    #[test]
+    fn dock_reveal_gate_keeps_visible_hitbox_tight_and_dismisses_on_outside_click() {
+        let mut gate = DockRevealGate::new();
+        // Message input area above actual dock body (y=1010, headroom_hit=false) must NOT trap dock open.
+        assert_eq!(gate.step(sample_input((960, 1010), 1.0, 1000)), DockGateOutcome::Idle);
+        // Hovering an actively magnified icon in headroom DOES keep dock open.
+        let mut mag = sample_input((960, 1010), 1.0, 1010);
+        mag.headroom_hit = true;
+        assert_eq!(gate.step(mag), DockGateOutcome::KeepOpen);
+        // Clicking inside the dock body keeps it open (clicking a dock app icon).
+        let mut click_in = sample_input((960, 1055), 1.0, 1020);
+        click_in.lbtn_down = true;
+        assert_eq!(gate.step(click_in), DockGateOutcome::KeepOpen);
+        // Clicking outside the dock body (e.g. Discord message input) dismisses immediately with 450 ms cooldown.
+        let mut click_out = sample_input((960, 1010), 1.0, 1030);
+        click_out.lbtn_down = true;
+        assert_eq!(gate.step(click_out), DockGateOutcome::DismissNow);
+        // During 450 ms cooldown, resting at bottom-center cannot re-open.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1100)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1470)), DockGateOutcome::Idle);
+        // After cooldown (1030 + 450 = 1480) + 220 ms fresh dwell -> opens cleanly.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1480)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 1700)), DockGateOutcome::KeepOpen);
+    }
+
+    #[test]
+    fn dock_reveal_gate_dismisses_immediately_on_typing_with_650ms_cooldown() {
+        let mut gate = DockRevealGate::new();
+        // Typing while dock is visible over a chat app dismisses immediately, even if cursor is on the dock.
+        let mut typing = sample_input((960, 1060), 1.0, 2000);
+        typing.typing_dismiss = true;
+        assert_eq!(gate.step(typing), DockGateOutcome::DismissNow);
+        // Cooldown lasts 650 ms (until 2650 ms), suppressing re-reveal at bottom-center.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 2200)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 2640)), DockGateOutcome::Idle);
+        // After cooldown expires (2650 ms), a fresh 220 ms dwell reveals again.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 2650)), DockGateOutcome::Idle);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 2870)), DockGateOutcome::KeepOpen);
+    }
+
+    #[test]
+    fn dock_reveal_gate_finishes_hide_during_cooldown_even_when_cursor_stays_on_dock() {
+        let mut gate = DockRevealGate::new();
+        let mut typing = sample_input((960, 1079), 1.0, 2000);
+        typing.typing_dismiss = true;
+        assert_eq!(gate.step(typing), DockGateOutcome::DismissNow);
+        // 10 ms later, dock is mid-slide (bar_p = 0.95) and cursor NEVER moved off the dock:
+        // cooldown MUST keep returning DismissNow instead of reversing into KeepOpen!
+        assert_eq!(gate.step(sample_input((960, 1079), 0.95, 2010)), DockGateOutcome::DismissNow);
+        assert_eq!(gate.step(sample_input((960, 1079), 0.40, 2120)), DockGateOutcome::DismissNow);
+        // Once fully hidden (bar_p = 0.0), cooldown holds Idle until 2650 ms.
+        assert_eq!(gate.step(sample_input((960, 1079), 0.0, 2230)), DockGateOutcome::Idle);
+    }
+
+    #[test]
+    fn typing_dismiss_key_matches_text_editing_and_ignores_modifiers_or_win_shortcuts() {
+        assert!(is_typing_dismiss_key(b'A' as u32, false, false, false));
+        assert!(is_typing_dismiss_key(VK_SPACE as u32, false, false, false));
+        assert!(is_typing_dismiss_key(VK_RETURN as u32, false, false, false));
+        assert!(is_typing_dismiss_key(VK_BACK as u32, false, false, false));
+        assert!(is_typing_dismiss_key(b'V' as u32, false, true, false)); // Ctrl+V paste in chat
+        assert!(!is_typing_dismiss_key(VK_LWIN as u32, true, false, false));
+        assert!(!is_typing_dismiss_key(VK_TAB as u32, true, false, false)); // Win+Tab
+        assert!(!is_typing_dismiss_key(VK_TAB as u32, false, false, true)); // Alt+Tab
+        assert!(!is_typing_dismiss_key(VK_SHIFT as u32, false, false, false));
+        assert!(!is_typing_dismiss_key(VK_F5 as u32, false, false, false));
     }
 }
