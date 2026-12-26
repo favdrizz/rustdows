@@ -30,9 +30,13 @@ pub(super) fn reload_wall() {
 pub(super) fn follow_wallpaper(h: HWND) {
     let now = rustdows_common::wallpaper::stamp_with_len();
     if WALL_STAMP.replace(Some(now.clone())).is_some_and(|old| old != now) {
-        rustdows_common::wallpaper::bmp(true);
+        // Use fingerprint-checked bmp(false) so wallpaper::set() + WM_SETTINGCHANGE never double-writes wallpaper.bmp.
+        rustdows_common::wallpaper::bmp(false);
         reload_wall();
-        unsafe { InvalidateRect(h, ptr::null(), 1) };
+        unsafe {
+            desk::invalidate_workerw();
+            InvalidateRect(h, ptr::null(), 1);
+        }
         let list = ST.with_borrow(|st| st.list);
         unsafe { desk_alpha::invalidate_wallpaper(list); InvalidateRect(list, ptr::null(), 1); }
     }

@@ -54,6 +54,14 @@ pub unsafe fn size_workerw(cw: i32, ch: i32) {
     }
 }
 
+/// Repaints our child `WorkerW` host when the static wallpaper changes so no stale strip lingers behind the icon list.
+pub unsafe fn invalidate_workerw() {
+    let ww = WORKERW.get() as HWND;
+    if !ww.is_null() && IsWindow(ww) != 0 {
+        InvalidateRect(ww, ptr::null(), 1);
+    }
+}
+
 pub fn pos_file() -> PathBuf {
     PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\desktop-icons.txt")
 }

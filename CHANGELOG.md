@@ -2,6 +2,15 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.8.15
+
+### Fixed
+- **Restored clean centered floating Oxid Liquid Glass dock (`topbar`):**
+  - Reverted full-width Oxid bar back to the balanced, centered floating rounded Liquid Glass capsule dock (`fill=false`, always visible above/below maximized windows without colliding with bottom app inputs).
+- **Fixed desktop wallpaper randomly reverting/flashing back and forth (`rustdows-common`, `rust-explorer`, `rust-settings`):**
+  - `wallpaper::pick_newest_source()` now strictly trusts an explicit valid `Control Panel\Desktop\WallPaper` file instead of overriding it with an older/frozen `TranscodedWallpaper` whose mtime looked newer than user-chosen photos under `rs-shell`.
+  - Switched BMP wallpaper caching to atomic byte writes (fresh mtime), routed `rust-settings` `pick_wallpaper` and `rust-explorer` "Set as desktop background" through `wallpaper::set()`, eliminated redundant `bmp(true)` double-writes in `follow_wallpaper()`, and invalidated `rs-desktop`'s child `WorkerW` on wallpaper updates so no stale background strip remains.
+
 ## v0.8.14
 
 ### Added

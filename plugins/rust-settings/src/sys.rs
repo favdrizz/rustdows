@@ -110,12 +110,11 @@ fn native_file(owner: HWND, filter: &str) -> Option<String> {
     (unsafe { GetOpenFileNameW(&mut ofn) } != 0).then(|| String::from_utf16_lossy(&file[..file.iter().position(|&c| c == 0).unwrap_or(0)]))
 }
 
-/// Lets the user pick a picture and sets it as the wallpaper. Err(()) when cancelled or refused.
+/// Lets the user pick a picture and sets it as the wallpaper via `rustdows_common::wallpaper::set`
+/// (WIC conversion + atomic `wallpaper.bmp` + `IDesktopWallpaper`/SPI sync). Err(()) when cancelled or refused.
 pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
-    let mut file = wide(&pick_file(owner, "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp").ok_or(())?);
-    // SPI_SETDESKWALLPAPER writes the registry value and tells the desktop (rust-explorer follows it like explorer)
-    let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
-    if ok != 0 { Ok(()) } else { Err(()) }
+    let picked = pick_file(owner, "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp").ok_or(())?;
+    if rustdows_common::wallpaper::set(&picked) { Ok(()) } else { Err(()) }
 }
 
 /// Windows' folder dialog. None when cancelled or what was picked is not a folder on disk.

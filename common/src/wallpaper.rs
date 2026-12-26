@@ -204,13 +204,24 @@ fn is_meaningfully_newer(a: SystemTime, b: SystemTime) -> bool {
     a.duration_since(b).is_ok_and(|d| d > Duration::from_secs(2))
 }
 
-/// Pure selector preferring `transcoded` / `cached` when strictly newer (> 2 s) than the registry path
-/// (handles `IDesktopWallpaper`, Store, and browser wallpaper setters that leave `WallPaper` stale).
+/// Pure source selector: always trusts an explicit valid `Control Panel\Desktop\WallPaper` file when present!
+/// Under `rs-shell` (Explorer stopped), Windows leaves `TranscodedWallpaper` frozen with an old image while
+/// user-chosen photos often carry older file timestamps — comparing mtimes against `TranscodedWallpaper`
+/// caused the wallpaper to silently flip back 1 second after changing it. Only fall back to `TranscodedWallpaper`
+/// or `CachedFiles` when `reg_path` is missing/empty (or already points at `TranscodedWallpaper`).
 pub fn pick_newest_source(
     reg_path: Option<(PathBuf, SystemTime)>,
     transcoded: Option<(PathBuf, SystemTime)>,
     cached: Option<(PathBuf, SystemTime)>,
 ) -> Option<PathBuf> {
+    if let Some((ref p, _)) = reg_path {
+        let is_transcoded = transcoded
+            .as_ref()
+            .is_some_and(|(tp, _)| tp.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()));
+        if !is_transcoded {
+            return Some(p.clone());
+        }
+    }
     let mut best = reg_path;
     for cand in [transcoded, cached].into_iter().flatten() {
         best = match best {
@@ -440,16 +451,8 @@ pub fn set_for_monitor(monitor_rect: Option<(i32, i32, i32, i32)>, path: &str) -
 fn convert_to_bmp(src: &Path, dst: &Path) -> bool {
     let s = src.to_string_lossy();
     if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("bmp")) {
-        let tmp = dst.with_extension("bmp.tmp");
-        if std::fs::copy(src, &tmp).is_ok() {
-            if std::fs::rename(&tmp, dst).is_ok() {
-                return true;
-            }
-            let ok = std::fs::copy(&tmp, dst).is_ok();
-            let _ = std::fs::remove_file(&tmp);
-            return ok;
-        }
-        return false;
+        // Write bytes atomically (instead of std::fs::copy) so dst always gets a fresh mtime and never fails on locks.
+        return std::fs::read(src).ok().is_some_and(|bytes| crate::style::write_atomic_bytes(dst, &bytes).is_ok());
     }
     #[cfg(feature = "wic")]
     if to_bmp_wic(&s, dst) {
@@ -533,17 +536,21 @@ mod tests {
     }
 
     #[test]
-    fn pick_newest_source_prefers_fresher_transcoded_wallpaper() {
+    fn pick_newest_source_trusts_explicit_registry_wallpaper_and_falls_back_when_absent() {
         let t0 = UNIX_EPOCH + Duration::from_secs(1000);
         let t1 = t0 + Duration::from_secs(10);
         let t2 = t0 + Duration::from_secs(20);
-        let reg = PathBuf::from(r"C:\Windows\img19.jpg");
+        let reg = PathBuf::from(r"C:\Users\u\Downloads\my_2023_photo.png");
         let tr = PathBuf::from(r"C:\Users\u\TranscodedWallpaper");
         let ca = PathBuf::from(r"C:\Users\u\CachedImage_1920_1080.jpg");
 
-        assert_eq!(pick_newest_source(Some((reg.clone(), t0)), Some((tr.clone(), t0 + Duration::from_secs(1))), None), Some(reg.clone()));
-        assert_eq!(pick_newest_source(Some((reg.clone(), t0)), Some((tr.clone(), t1)), None), Some(tr.clone()));
-        assert_eq!(pick_newest_source(Some((reg, t0)), Some((tr, t1)), Some((ca.clone(), t2))), Some(ca));
+        // Explicit registry wallpaper ALWAYS wins even when TranscodedWallpaper/CachedImage has a newer mtime.
+        assert_eq!(pick_newest_source(Some((reg.clone(), t0)), Some((tr.clone(), t1)), Some((ca.clone(), t2))), Some(reg));
+        // When registry points to TranscodedWallpaper itself, newer CachedImage wins.
+        assert_eq!(pick_newest_source(Some((tr.clone(), t1)), Some((tr.clone(), t1)), Some((ca.clone(), t2))), Some(ca.clone()));
+        // When registry is absent/missing on disk, fall back to newest transcoded/cached file.
+        assert_eq!(pick_newest_source(None, Some((tr.clone(), t1)), None), Some(tr));
+        assert_eq!(pick_newest_source(None, None, Some((ca.clone(), t2))), Some(ca));
         assert_eq!(pick_newest_source(None, None, None), None);
     }
 
