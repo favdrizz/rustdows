@@ -761,6 +761,9 @@ fn register_watch_task() -> Result<(), String> {
 }
 
 fn enable() -> Result<(), String> {
+    // Retire any legacy upstream WinRust updater task so it can never overwrite Rustdows binaries.
+    let _ = crate::task::stop("WinRust-update");
+    let _ = crate::task::delete("WinRust-update");
     let me = env::current_exe().map_err(|e| e.to_string())?;
     fs::create_dir_all(home()).map_err(|e| e.to_string())?;
     let same = me.canonicalize().ok().zip(self_exe().canonicalize().ok()).is_some_and(|(a, b)| a == b);

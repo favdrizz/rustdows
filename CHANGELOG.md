@@ -2,6 +2,19 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.8.14
+
+### Added
+- **Full-width edge-to-edge Oxid Liquid Glass taskbar (`topbar`, `rustdows-common`):**
+  - Default Oxid mode (`fill=false`) now renders a **100% monitor-width, edge-to-edge Liquid Glass bar** (`dock_gap = 0`, `radius = 0`) with centered Start, Search, Task View, and App icons (respecting `align_left` and clamping cleanly before the right tray group) and full right-edge Show Desktop support.
+  - Maximized windows sit flush right above the bar with **zero side gaps, zero bottom gap, and zero overlap** with bottom app inputs (Discord, WhatsApp, editors), while keeping the bar always visible during normal work (and still auto-hiding for fullscreen games/videos).
+  - Clamped `liquid.rs` backdrop sampling to monitor bounds so full-width glass has zero dark vignette along screen edges.
+  - Enabling `fill=true` in Oxid settings remains available for users who prefer the floating pill dock.
+
+### Fixed
+- **Prevent upstream `WinRust-update` hijacking (`rustdows`):**
+  - `src/update/mod.rs` now automatically stops and removes any legacy `WinRust-update` scheduled task so upstream `HuhDept/WinRust` releases can never silently overwrite installed `Rustdows` binaries.
+
 ## v0.8.13
 
 ### Improved

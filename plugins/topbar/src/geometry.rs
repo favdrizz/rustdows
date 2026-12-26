@@ -70,9 +70,9 @@ pub(super) unsafe fn axis_len() -> i32 {
     if vert() { barmon::height() } else { barmon::width() }
 }
 
-/// Gap under the floating dock.
+/// Gap under the floating dock (0 when Oxid spans full monitor width edge-to-edge).
 pub(super) fn dock_gap() -> i32 {
-    if mac_dock() { sc(4) } else if dock() { sc(8) } else { 0 }
+    if mac_dock() { if mac::full_width() { 0 } else { sc(4) } } else if dock() { sc(8) } else { 0 }
 }
 
 /// Screen x and width of the bar: the whole screen, the dock, or a centered bar sized to its contents.

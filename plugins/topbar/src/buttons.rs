@@ -552,7 +552,7 @@ pub(super) unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButto
     let limit = if mac_dock() { layout.apps.0 - mac::divider_room() } else { layout.apps.0 };
     let slot = if layout.btn_x.is_empty() {
         drag_slot(axis, layout.x0, layout.bw, layout.gap, count, limit, lead)
-    } else if count <= 1 || axis < if mac_dock() { mac::apps_x0() } else { layout.x0 } || axis >= limit {
+    } else if count <= 1 || axis < if mac_dock() { mac::apps_x0_at(layout.start_x) } else { layout.x0 } || axis >= limit {
         None
     } else {
         let n = (count as usize).min(layout.btn_x.len());
@@ -580,12 +580,13 @@ pub(super) fn layout(w: i32) -> Layout {
         let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
         let start_w = mac::cell();
         let n = primary_n() as i32;
-        let a0 = mac::apps_x0();
+        let start_x = mac::lead_x_for(w, apps.0, n);
+        let a0 = mac::apps_x0_at(start_x);
         let room = (apps.0 - mac::divider_room() - a0).max(0);
         let bw = fit::dock_cell(n - 1, room, start_w, sc(16));
-        let btn_x = (0..n).map(|i| if i == 0 { pad } else { a0 + (i - 1) * bw }).collect();
+        let btn_x = (0..n).map(|i| if i == 0 { start_x } else { a0 + (i - 1) * bw }).collect();
         let btn_w = (0..n).map(|i| if i == 0 { start_w } else { bw }).collect();
-        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, edge: false };
+        return Layout { lead: 0, gear_x: -100_000, start_x, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, edge: start_x == pad };
     }
     let gap = bar_gap();
     // Win7 keeps the show-desktop strip's room to the right of the clock, so the strip does not eat the clock's cell
@@ -671,10 +672,10 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     let (sl, gear) = (i18n::style::start_left(), gear_on_bar());
     if mac_dock() {
         let n = primary_n() as i32;
-        let (sx, sw, _) = mac::search();
-        let (tx, tw) = mac::taskview();
-        if x < l.start_x + l.btn_width(0) {
-            return 0; // Start reaches to the bar's left end
+        let (sx, sw, _) = mac::search_at(l.start_x);
+        let (tx, tw) = mac::taskview_at(l.start_x);
+        if x >= (if mac::full_width() { l.start_x } else { 0 }) && x < l.start_x + l.btn_width(0) {
+            return 0; // Start button (reaches left edge in floating mode, tight to Start slot in centered full-width mode)
         }
         if sw > 0 && x >= sx && x < sx + sw {
             return SEARCH;
@@ -686,13 +687,13 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         if mac::bell_w() > 0 && x >= bx && x < bx + mac::bell_w() {
             return BELL;
         }
-        let a0 = mac::apps_x0();
+        let a0 = mac::apps_x0_at(l.start_x);
         let apps_end = (a0 + (n - 1) * l.bw).min(l.apps.0 - mac::divider_room());
         if n > 1 && l.bw > 0 && x >= a0 && x < apps_end {
             return 1 + (x - a0) / l.bw;
         }
         if x < l.apps.0 {
-            return NONE; // a divider's air
+            return NONE; // empty bar space / divider air
         }
     } else if sl {
         if x < l.start_x + l.bw {
@@ -713,7 +714,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     let first = || slot_key(0, lead_keys(), opt(Opt::StartFirst) != 0, sl);
     if x >= l.clock.1 {
         // in Win7 the clock's right padding is the show-desktop strip itself (layout() left room for it)
-        return if mac_dock() { NONE } else { SHOWDESK };
+        return if mac_dock() && !mac::full_width() { NONE } else { SHOWDESK };
     }
     if x >= l.clock.0 {
         return CLOCK;

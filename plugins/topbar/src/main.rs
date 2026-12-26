@@ -948,7 +948,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         GEAR => l.gear_x + sc(GEAR_X.1 / 2),
         TRASH => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         TOOLS => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
-        SEARCH | TASKVIEW if mac_dock() => mac::lead_cx(h),
+        SEARCH | TASKVIEW if mac_dock() => mac::lead_cx_at(l.start_x, h),
         BELL => mac::bell_x(l) + mac::bell_w() / 2,
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
@@ -1147,7 +1147,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == 2 && mac_dock() => {
             KillTimer(hwnd, 2);
             let h = HOT.get();
-            if h != NONE && !(h == SEARCH && mac::search().2) && !fly::any_open() {
+            if h != NONE && !(h == SEARCH && mac::search_at(0).2) && !fly::any_open() {
                 if thumbs::preview_of() == h {
                     return 0; // back on the app whose previews are open: they say more than its name
                 }

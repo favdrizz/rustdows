@@ -673,21 +673,17 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
                 for ly in 0..lh {
                     for lx in 0..lw {
                         let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
-                        for dy in 0..f {
-                            let sy = oy + ly * f + dy;
-                            if sy < 0 || sy >= ch {
-                                continue;
-                            }
-                            for dx in 0..f {
-                                let sx = ox + lx * f + dx;
-                                if sx < 0 || sx >= cw {
-                                    continue;
+                        if cw > 0 && ch > 0 {
+                            for dy in 0..f {
+                                let sy = (oy + ly * f + dy).clamp(0, ch - 1);
+                                for dx in 0..f {
+                                    let sx = (ox + lx * f + dx).clamp(0, cw - 1);
+                                    let p = e.cap_px[(sy * cw + sx) as usize];
+                                    r += p >> 16 & 255;
+                                    g += p >> 8 & 255;
+                                    b += p & 255;
+                                    n += 1;
                                 }
-                                let p = e.cap_px[(sy * cw + sx) as usize];
-                                r += p >> 16 & 255;
-                                g += p >> 8 & 255;
-                                b += p & 255;
-                                n += 1;
                             }
                         }
                         let o = ((ly * lw + lx) * 4) as usize;

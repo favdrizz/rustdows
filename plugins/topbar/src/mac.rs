@@ -185,9 +185,26 @@ fn small() -> i32 {
     sc(40)
 }
 
+/// Full-width edge-to-edge Liquid Glass bar when Oxid reserves its strip (`fill == false`):
+/// spans 100% of the monitor width with zero side/bottom gaps while maximized windows sit flush above it.
+/// When `fill == true`, Oxid switches to the floating centered pill dock.
+pub(crate) fn full_width() -> bool {
+    crate::mac_dock() && !i18n::style::glass_cfg().fill
+}
+
+/// Pure horizontal layout for the full-width Oxid bar: centers Start + Search + TaskView + Apps
+/// cleanly across `bar_w`, clamps left before the right-hand tray group (`right_start`), and respects `align_left`.
+pub(crate) fn full_width_lead_x(bar_w: i32, right_start: i32, lead_w: i32, pad: i32, divider_room: i32, align_left: bool) -> i32 {
+    if align_left {
+        return pad;
+    }
+    let max_x = (right_start - divider_room - lead_w).max(pad);
+    ((bar_w - lead_w) / 2).min(max_x).max(pad)
+}
+
 /// Search: its left edge and width (width 0 when it is switched off), and whether it is the pill (else an icon).
-pub(crate) fn search() -> (i32, i32, bool) {
-    let x = pad() + cell();
+pub(crate) fn search_at(origin: i32) -> (i32, i32, bool) {
+    let x = origin + cell();
     match i18n::style::glass_cfg().search {
         1 => (x + sc(8), sc(190), true),
         2 => (x, small(), false),
@@ -196,20 +213,32 @@ pub(crate) fn search() -> (i32, i32, bool) {
 }
 
 /// The Task View button: its left edge and width (0 when it is switched off). It follows search.
-pub(crate) fn taskview() -> (i32, i32) {
-    let (sx, sw, pill) = search();
+pub(crate) fn taskview_at(origin: i32) -> (i32, i32) {
+    let (sx, sw, pill) = search_at(origin);
     (sx + sw + if pill { sc(6) } else { 0 }, if i18n::style::glass_cfg().taskview { small() } else { 0 })
 }
 
 /// Where the first app's cell starts: after Start, search, Task View and a divider.
-pub(crate) fn apps_x0() -> i32 {
-    let (tx, tw) = taskview();
+pub(crate) fn apps_x0_at(origin: i32) -> i32 {
+    let (tx, tw) = taskview_at(origin);
     tx + tw + divider_room()
 }
 
+/// Horizontal origin (`start_x`) of the Start + Search + TaskView + Apps cluster.
+/// Floating pill dock starts at `pad()`; full-width glass bar centers the cluster cleanly.
+pub(crate) fn lead_x_for(w: i32, right_start: i32, n: i32) -> i32 {
+    let p = pad();
+    if !full_width() {
+        return p;
+    }
+    let before_apps = apps_x0_at(0);
+    let cluster_w = if n > 1 { before_apps + (n - 1) * cell() } else { before_apps - divider_room() };
+    full_width_lead_x(w, right_start, cluster_w, p, divider_room(), i18n::style::align_left())
+}
+
 /// The middle of search or Task View, along the bar (for their labels).
-pub(crate) fn lead_cx(h: i32) -> i32 {
-    let (x, w) = if h == SEARCH { let s = search(); (s.0, s.1) } else { taskview() };
+pub(crate) fn lead_cx_at(origin: i32, h: i32) -> i32 {
+    let (x, w) = if h == SEARCH { let s = search_at(origin); (s.0, s.1) } else { taskview_at(origin) };
     x + w / 2
 }
 
@@ -227,13 +256,17 @@ pub(crate) fn bell_x(l: &Layout) -> i32 {
     l.clock.0 - group_gap() - bell_w()
 }
 
-/// Where the apps end (`n`: buttons on the bar, Start included).
+/// Where the apps end (`n`: buttons on the bar, Start included) in floating content-fit mode.
 fn apps_end(n: i32) -> i32 {
-    if n > 1 { apps_x0() + (n - 1) * cell() } else { apps_x0() - divider_room() }
+    let a0 = apps_x0_at(pad());
+    if n > 1 { a0 + (n - 1) * cell() } else { a0 - divider_room() }
 }
 
-/// The width the bar wants: everything on it, and no more.
+/// The width the bar wants: full monitor width in edge-to-edge glass mode, or content-fit in floating mode.
 pub(crate) unsafe fn target_w() -> i32 {
+    if full_width() {
+        return crate::barmon::width();
+    }
     let big = 100_000;
     let l = layout(big);
     let w = apps_end(primary_n() as i32) + divider_room() + (big - l.apps.0);
@@ -328,7 +361,7 @@ pub(crate) unsafe fn corner_place(bar: HWND) {
     GetWindowRect(bar, &mut b);
     // Not while a region of the screen is being picked either: the corner was raised over the dimmed screen again
     // every second, so a selection begun in it (the dock's right end, say) showed the desktop instead.
-    if !corner_wanted(full, IsWindowVisible(bar) != 0, crate::mac_dock(), crate::clip::running()) {
+    if !corner_wanted(full, IsWindowVisible(bar) != 0, crate::mac_dock() && !full_width(), crate::clip::running()) {
         ShowWindow(c, SW_HIDE);
         return;
     }
@@ -999,13 +1032,13 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     start_mark(dc, l.start_x as f32 + start_w as f32 / 2.0, mid as f32, (rest * 0.68).round(), ink, 0.9 - 0.3 * press_t(0));
 
     // search: a pill, or just the magnifier
-    let (sx, sw, pill) = search();
+    let (sx, sw, pill) = search_at(l.start_x);
     if sw > 0 && !pill {
         wash(dc, tile(sx - sc(2), sw + sc(4)), lit(SEARCH, hot == SEARCH), sc(9));
         magnifier(dc, (sx + sw / 2) as f32, mid as f32, (rest * 0.6).round(), ink, 0.9 - 0.3 * press_t(SEARCH));
     }
     // Task View: two windows, one behind the other
-    let (tx, tw) = taskview();
+    let (tx, tw) = taskview_at(l.start_x);
     if tw > 0 {
         wash(dc, tile(tx - sc(2), tw + sc(4)), lit(TASKVIEW, hot == TASKVIEW || taskview::is_open() || IsWindowVisible(SWWND.get()) != 0), sc(9));
         windows_mark(dc, (tx + tw / 2) as f32, mid as f32, (rest * 0.62).round(), ink, 0.9 - 0.3 * press_t(TASKVIEW));
@@ -1017,13 +1050,13 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         SelectObject(dc, f_txt);
         text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", tw: "搜尋", uk: "Пошук"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
     }
+    let a0 = apps_x0_at(l.start_x);
     if n > 1 {
-        divider(dc, apps_x0() - divider_room() / 2, pad, h);
+        divider(dc, a0 - divider_room() / 2, pad, h);
     }
     let _a = liquid::Span::new("    apps");
 
     // the apps: continuous Gaussian wave magnification + spring lift + gliding active indicator pill
-    let a0 = apps_x0();
     let apps_limit = (l.apps.0 - divider_room()).max(a0);
     let app_rest = if l.bw >= cell() {
         rest
@@ -1144,8 +1177,13 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     });
     RestoreDC(dc, saved);
     HEADROOM_BOXES.set(boxes);
-    let apps_right = if n > 1 { (a0 + (n - 1) * l.bw).min(apps_limit) } else { a0 - divider_room() };
-    divider(dc, apps_right + divider_room() / 2, pad, h);
+    let right_div = if full_width() {
+        l.apps.0 - divider_room() / 2
+    } else {
+        let apps_right = if n > 1 { (a0 + (n - 1) * l.bw).min(apps_limit) } else { a0 - divider_room() };
+        apps_right + divider_room() / 2
+    };
+    divider(dc, right_div, pad, h);
 
     drop(_a);
     let _r = liquid::Span::new("    right");
@@ -1252,9 +1290,9 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     text(dc, &clock_line(), cb, ink, DT_CENTER);
 }
 
-/// The bar's corner radius for a bar `h` px tall (the roundness setting: nearly square .. capsule).
+/// The bar's corner radius for a bar `h` px tall (0 in full-width edge-to-edge mode; otherwise nearly square .. capsule).
 pub(crate) fn radius(h: i32) -> i32 {
-    if !crate::mac_dock() {
+    if !crate::mac_dock() || full_width() {
         return 0;
     }
     let k = i18n::style::glass_cfg().round as f32 / 100.0;
@@ -1409,7 +1447,19 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod icon_mask_tests {
-    use super::{apply_legacy_mask, window_overlaps_dock};
+    use super::{apply_legacy_mask, full_width_lead_x, window_overlaps_dock};
+
+    #[test]
+    fn full_width_lead_x_centers_cluster_clamps_before_tray_and_respects_align_left() {
+        // Plenty of room on 1920px bar -> centered at (1920 - 600) / 2 = 660.
+        assert_eq!(full_width_lead_x(1920, 1520, 600, 12, 29, false), 660);
+        // Crowded bar where centered cluster would collide with right tray -> shifts left cleanly.
+        assert_eq!(full_width_lead_x(1920, 1520, 1300, 12, 29, false), 191);
+        // Extremely crowded bar -> clamps to left padding without going negative.
+        assert_eq!(full_width_lead_x(1920, 1520, 1600, 12, 29, false), 12);
+        // Align-left preference pins cluster cleanly to left padding.
+        assert_eq!(full_width_lead_x(1920, 1520, 600, 12, 29, true), 12);
+    }
 
     #[test]
     fn app_under_dock_classifies_desktop_and_maximized_apps() {
