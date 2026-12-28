@@ -1,4 +1,4 @@
-//! Screen recording: D3D11 zero-copy capture (Desktop Duplication + 6-surface ring pool + BT.709 VideoProcessor).
+//! Screen recording: D3D11 zero-copy capture (Desktop Duplication + 16-surface ring pool + BT.709 VideoProcessor).
 use super::{mp4::Mf, plan::Rt};
 use std::time::{Duration, Instant};
 use windows::{
@@ -17,7 +17,7 @@ use windows::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
 const PATCH: i32 = 256;
-const RING_LEN: usize = 6;
+const RING_LEN: usize = 16;
 
 pub(super) struct RingPool {
     textures: Vec<ID3D11Texture2D>,
@@ -128,8 +128,89 @@ pub(super) struct Gpu {
     size: (i32, i32),
     last: ID3D11Texture2D,
     ring: RingPool,
+    blitter: Option<VideoBlitter>,
     patch: ID3D11Texture2D,
     pub(super) manager: IMFDXGIDeviceManager,
+}
+
+/// Lightweight DXGI Desktop Duplication monitor capture bound to an existing `ID3D11Device`
+/// (used by `Wgc` as a zero-interruption fallback when an Exclusive Fullscreen / Direct-Flip game stalls WGC window capture).
+pub(super) struct DxgiMonitorDup {
+    output: IDXGIOutput1,
+    dupl: Option<IDXGIOutputDuplication>,
+    tried: Instant,
+}
+
+impl DxgiMonitorDup {
+    pub(super) unsafe fn new(device: &ID3D11Device, mon_rect: Rt) -> Option<Self> {
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        let adapter = dxgi.GetAdapter().ok()?;
+        let cx = (mon_rect.0 + mon_rect.2) / 2;
+        let cy = (mon_rect.1 + mon_rect.3) / 2;
+        let mut fallback_out = None;
+        for o in 0.. {
+            let Ok(output) = adapter.EnumOutputs(o) else { break };
+            let Ok(d) = output.GetDesc() else { continue };
+            let m = d.DesktopCoordinates;
+            if let Ok(out1) = output.cast::<IDXGIOutput1>() {
+                if fallback_out.is_none() {
+                    fallback_out = Some(out1.clone());
+                }
+                if cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom {
+                    return Some(Self { output: out1, dupl: None, tried: Instant::now() - Duration::from_secs(1) });
+                }
+            }
+        }
+        fallback_out.map(|output| Self { output, dupl: None, tried: Instant::now() - Duration::from_secs(1) })
+    }
+
+    pub(super) unsafe fn copy_latest(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        last: &ID3D11Texture2D,
+        size: (i32, i32),
+        blitter: &mut Option<VideoBlitter>,
+    ) -> bool {
+        let Some(dupl) = self.dupl.clone() else {
+            if self.tried.elapsed() > Duration::from_millis(250) {
+                self.tried = Instant::now();
+                self.dupl = self.output.DuplicateOutput(device).ok();
+            }
+            return false;
+        };
+        let (mut info, mut res) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
+        if let Err(e) = dupl.AcquireNextFrame(0, &mut info, &mut res) {
+            if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
+                self.dupl = None;
+            }
+            return false;
+        }
+        let mut fresh = false;
+        if info.LastPresentTime != 0 {
+            if let Some(src) = res.and_then(|r: IDXGIResource| r.cast::<ID3D11Texture2D>().ok()) {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                src.GetDesc(&mut desc);
+                if desc.Width as i32 == size.0 && desc.Height as i32 == size.1 {
+                    ctx.CopyResource(last, &src);
+                    fresh = true;
+                } else {
+                    if blitter.is_none() {
+                        *blitter = VideoBlitter::new(device, ctx, (desc.Width, desc.Height), (size.0 as u32, size.1 as u32)).ok();
+                    }
+                    if let Some(b) = blitter.as_mut() {
+                        if b.blit(device, ctx, &src, last).is_ok() {
+                            fresh = true;
+                        }
+                    }
+                }
+            }
+        }
+        if dupl.ReleaseFrame().is_err() {
+            self.dupl = None;
+        }
+        fresh
+    }
 }
 
 unsafe fn output_of(r: Rt) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
@@ -204,17 +285,16 @@ impl Gpu {
         let ring = RingPool::new(&device, size).ok()?;
         let patch = texture(&device, (PATCH, PATCH), D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32).ok()?;
         let monitor = ((m.right - m.left) as u32, (m.bottom - m.top) as u32);
-        Some(Gpu { device, ctx, output, frames: None, tried: Instant::now(), from: (r.0 - m.left, r.1 - m.top), monitor, size, last, ring, patch, manager })
+        let blitter = VideoBlitter::new(&device, &ctx, monitor, (size.0 as u32, size.1 as u32)).ok();
+        Some(Gpu { device, ctx, output, frames: None, tried: Instant::now(), from: (r.0 - m.left, r.1 - m.top), monitor, size, last, ring, blitter, patch, manager })
     }
 
     unsafe fn update(&mut self, wait_ms: u32) -> bool {
         let Some(frames) = self.frames.clone() else {
             if self.tried.elapsed() > Duration::from_millis(250) {
                 self.tried = Instant::now();
-                self.frames = self.output.DuplicateOutput(&self.device).ok().filter(|f| {
-                    let d = f.GetDesc().ModeDesc;
-                    (d.Width, d.Height) == self.monitor
-                });
+                // Accept any display resolution (including stretched 4:3/5:4 games) and scale smoothly via VideoBlitter.
+                self.frames = self.output.DuplicateOutput(&self.device).ok();
             }
             return false;
         };
@@ -228,8 +308,29 @@ impl Gpu {
         let mut new = false;
         if info.LastPresentTime != 0 {
             if let Some(t) = res.and_then(|r: IDXGIResource| r.cast::<ID3D11Texture2D>().ok()) {
-                self.ctx.CopySubresourceRegion(&self.last, 0, 0, 0, 0, &t, 0, Some(&area(self.from.0, self.from.1, self.size.0, self.size.1)));
-                new = true;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                t.GetDesc(&mut desc);
+                if self.from == (0, 0) && desc.Width as i32 == self.size.0 && desc.Height as i32 == self.size.1 {
+                    self.ctx.CopyResource(&self.last, &t);
+                    new = true;
+                } else if (desc.Width, desc.Height) == self.monitor
+                    && self.from.0 >= 0
+                    && self.from.1 >= 0
+                    && self.from.0 + self.size.0 <= desc.Width as i32
+                    && self.from.1 + self.size.1 <= desc.Height as i32
+                {
+                    self.ctx.CopySubresourceRegion(&self.last, 0, 0, 0, 0, &t, 0, Some(&area(self.from.0, self.from.1, self.size.0, self.size.1)));
+                    new = true;
+                } else {
+                    if self.blitter.is_none() {
+                        self.blitter = VideoBlitter::new(&self.device, &self.ctx, (desc.Width, desc.Height), (self.size.0 as u32, self.size.1 as u32)).ok();
+                    }
+                    if let Some(b) = self.blitter.as_mut() {
+                        if b.blit(&self.device, &self.ctx, &t, &self.last).is_ok() {
+                            new = true;
+                        }
+                    }
+                }
             }
         }
         if frames.ReleaseFrame().is_err() {
@@ -245,20 +346,8 @@ impl Gpu {
         if let Some((cursor, x, y)) = pointer {
             draw_pointer(&self.ctx, &self.patch, &t, self.size, cursor, x, y)?;
         }
+        self.ctx.Flush();
         Ok(t)
-    }
-
-    pub(super) unsafe fn grab_if_new(&mut self, pointer: Option<(HCURSOR, i32, i32)>, force: bool) -> Result<Option<ID3D11Texture2D>> {
-        let fresh = self.update(0);
-        if !fresh && !force {
-            return Ok(None);
-        }
-        let t = self.ring.take();
-        self.ctx.CopyResource(&t, &self.last);
-        if let Some((cursor, x, y)) = pointer {
-            draw_pointer(&self.ctx, &self.patch, &t, self.size, cursor, x, y)?;
-        }
-        Ok(Some(t))
     }
 
     #[cfg(test)]

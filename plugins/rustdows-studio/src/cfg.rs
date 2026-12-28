@@ -63,13 +63,14 @@ impl FpsChoice {
         matches!(self, Self::Unlimited)
     }
     /// Nominal stream rate passed to the encoder/bitrate estimator.
-    /// `Unlimited` uses uncapped VFR timestamps in `record()` and never imposes a 180 Hz or 240 Hz ceiling.
+    /// `Unlimited` tracks the monitor's real hardware refresh rate (60/144/180/240/360+ Hz)
+    /// without imposing any artificial upper cap or forcing a synthetic 240 FPS override.
     pub(crate) fn nominal_fps(self, monitor_hz: u32) -> u32 {
         match self {
             Self::Fps30 => 30,
             Self::Fps60 => 60,
             Self::Fps120 => 120,
-            Self::Unlimited => monitor_hz.max(240),
+            Self::Unlimited => monitor_hz.max(60),
         }
     }
 }
@@ -500,11 +501,22 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_nominal_fps_matches_real_monitor_without_artificial_240_override() {
+        assert_eq!(FpsChoice::Unlimited.nominal_fps(60), 60);
+        assert_eq!(FpsChoice::Unlimited.nominal_fps(144), 144);
+        assert_eq!(FpsChoice::Unlimited.nominal_fps(180), 180);
+        assert_eq!(FpsChoice::Unlimited.nominal_fps(240), 240);
+        assert_eq!(FpsChoice::Unlimited.nominal_fps(360), 360);
+        assert_eq!(FpsChoice::Unlimited.nominal_fps(540), 540);
+        assert_eq!(FpsChoice::Unlimited.nominal_fps(0), 60);
+    }
+
+    #[test]
     fn config_clamps_volumes_and_resolves_unlimited_without_cap() {
         let parsed = RecorderConfig::parse("app_vol=999\nmic_vol=500\nfps=unlimited\n");
         assert_eq!(parsed.app_volume_pct, 150);
         assert_eq!(parsed.mic_volume_pct, 200);
-        assert_eq!(parsed.fps.nominal_fps(180), 240);
+        assert_eq!(parsed.fps.nominal_fps(180), 180);
         assert_eq!(parsed.fps.nominal_fps(360), 360);
         assert_eq!(parsed.fps.nominal_fps(540), 540);
         assert_eq!(FpsChoice::Fps120.nominal_fps(360), 120);

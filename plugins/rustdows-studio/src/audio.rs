@@ -515,6 +515,21 @@ impl AudioEngine {
         self.mode != AppAudioMode::Muted || self.mic_enabled
     }
 
+    /// Drains any WASAPI pre-roll packets queued during D3D11/WGC/MediaFoundation startup
+    /// so audio sample `t = 0` aligns cleanly with video frame `0`.
+    pub(super) unsafe fn flush_preroll(&mut self) {
+        self.app_buf.clear();
+        self.mic_buf.clear();
+        if let Some(s) = self.app_stream.as_ref() {
+            let _ = s.read_f32(&mut self.app_buf);
+        }
+        if let Some(s) = self.mic_stream.as_ref() {
+            let _ = s.read_f32(&mut self.mic_buf);
+        }
+        self.app_buf.clear();
+        self.mic_buf.clear();
+    }
+
     /// Reads active audio sources, mixes them into `out_pcm`, updates live VU meters, and drains unused buffers while paused.
     pub(super) unsafe fn pump(&mut self, paused: bool, out_pcm: &mut Vec<u8>) {
         self.app_buf.clear();

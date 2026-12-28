@@ -1,4 +1,4 @@
-//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v0.9.3`, `920 × 640`).
+//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v0.9.4`, `920 × 640`).
 //! - 3 Tabs (`Stüdyo`, `Kliplerim`, `Gelişmiş`) with uncapped `rustdows_common::vsync` spring animations
 //! - Live `16:9` scene preview (`4 Hz`, `0.0%` CPU when parked or recording)
 //! - True Unlimited FPS (uncapped VFR) + 30 / 60 / 120 FPS modes & quick 1-click profiles
@@ -51,6 +51,7 @@ use windows_sys::Win32::{
 const W_LOGICAL: i32 = 920;
 const H_LOGICAL: i32 = 640;
 const VU_TIMER: usize = 1;
+const VU_TIMER_MS: u32 = 66;
 const STUDIO_VSYNC_SLOT: u8 = 3;
 const STUDIO_CLIP_DONE_MSG: u32 = WM_APP + 12;
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
@@ -433,8 +434,12 @@ fn refresh_library(s: &mut StudioState) {
     s.disk_last_ms = 0;
 }
 
+fn studio_is_minimized(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { IsWindow(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) != 0 }
+}
+
 fn sync_preview_target(s: &StudioState) {
-    let active = s.hwnd != 0 && s.tab == StudioTab::Capture && !super::running();
+    let active = s.hwnd != 0 && !studio_is_minimized(s.hwnd) && s.tab == StudioTab::Capture && !super::running();
     let (mon_rect, hwnd) = if s.cfg.mode == CaptureMode::Window {
         if let Some(w) = s.windows.get(s.selected_win) {
             let hm = unsafe { MonitorFromWindow(w.hwnd as HWND, MONITOR_DEFAULTTONEAREST) } as isize;
@@ -497,7 +502,7 @@ unsafe fn ico(dpi: i32, sz: i32) -> HFONT {
 fn restart_probe(s: &mut StudioState) {
     s.probe_stop.store(true, Relaxed);
     let my_gen = s.live.begin_probe();
-    if super::running() {
+    if super::running() || studio_is_minimized(s.hwnd) {
         s.probe_done = Arc::new(AtomicBool::new(true));
         return;
     }
@@ -706,7 +711,7 @@ unsafe fn run_studio() {
         SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
     }
     crate::force_fg(hw);
-    SetTimer(hw, VU_TIMER, 40, None);
+    SetTimer(hw, VU_TIMER, VU_TIMER_MS, None);
 
     let mut m: MSG = zeroed();
     while rustdows_common::msg::next(&mut m) {
@@ -781,7 +786,7 @@ unsafe fn paint_studio(hw: HWND) {
         crate::fill_round(dc, px(198, dpi) as f32, px(17, dpi) as f32, px(46, dpi) as f32, px(17, dpi) as f32, px(6, dpi) as f32, rgb(42, 46, 62), 1.0);
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(145, 202, 255));
-        DrawTextW(dc, crate::wide("v0.9.3").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        DrawTextW(dc, crate::wide("v0.9.4").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(140, 146, 164));
@@ -2021,6 +2026,10 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         msg if msg == vsync::WM_APP_VSYNC && wp == STUDIO_VSYNC_SLOT as usize => {
             vsync::ack(STUDIO_VSYNC_SLOT);
+            if !hw.is_null() && IsIconic(hw) != 0 {
+                vsync::cancel(STUDIO_VSYNC_SLOT);
+                return 0;
+            }
             let still_moving = try_with_st_mut(|s| {
                 let dt = vsync::frame_dt_secs(&mut s.springs.last_us);
                 s.springs.step_all(dt)
@@ -2042,15 +2051,20 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 });
             }
-            InvalidateRect(hw, null(), 0);
+            if hw.is_null() || IsIconic(hw) == 0 {
+                InvalidateRect(hw, null(), 0);
+            }
             return 0;
         }
         STUDIO_CLIP_DONE_MSG => {
             let copied = wp != 0;
+            let iconic = !hw.is_null() && IsIconic(hw) != 0;
             try_with_st_mut(|s| {
                 refresh_library(s);
-                sync_preview_target(s);
-                restart_probe(s);
+                if !iconic {
+                    sync_preview_target(s);
+                    restart_probe(s);
+                }
                 set_toast(
                     s,
                     if copied {
@@ -2061,12 +2075,49 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     true,
                 );
             });
-            InvalidateRect(hw, null(), 0);
+            if !iconic {
+                InvalidateRect(hw, null(), 0);
+            }
+            return 0;
+        }
+        WM_SIZE => {
+            if wp == SIZE_MINIMIZED as usize {
+                if !hw.is_null() && IsWindow(hw) != 0 {
+                    KillTimer(hw, VU_TIMER);
+                }
+                vsync::cancel(STUDIO_VSYNC_SLOT);
+                try_with_st_mut(|s| {
+                    s.preview.update_target(PreviewTarget::default());
+                    s.probe_stop.store(true, Relaxed);
+                    let _ = s.live.begin_probe();
+                });
+            } else if wp == SIZE_RESTORED as usize || wp == SIZE_MAXIMIZED as usize {
+                if !hw.is_null() && IsWindow(hw) != 0 {
+                    SetTimer(hw, VU_TIMER, VU_TIMER_MS, None);
+                }
+                try_with_st_mut(|s| {
+                    sync_preview_target(s);
+                    if !super::running() {
+                        restart_probe(s);
+                    }
+                });
+                if !hw.is_null() && IsWindow(hw) != 0 {
+                    InvalidateRect(hw, null(), 0);
+                }
+            }
             return 0;
         }
         WM_NCCALCSIZE if wp != 0 => return 0,
         WM_ERASEBKGND => return 1,
-        WM_PAINT => paint_studio(hw),
+        WM_PAINT => {
+            if !hw.is_null() && IsIconic(hw) != 0 {
+                let mut ps: PAINTSTRUCT = zeroed();
+                BeginPaint(hw, &mut ps);
+                EndPaint(hw, &ps);
+                return 0;
+            }
+            paint_studio(hw);
+        }
         WM_DPICHANGED_MSG => {
             let new_dpi = (wp & 0xFFFF) as i32;
             if new_dpi >= 96 {
@@ -2081,6 +2132,10 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 0;
         }
         WM_TIMER if wp == VU_TIMER => {
+            if !hw.is_null() && IsIconic(hw) != 0 {
+                KillTimer(hw, VU_TIMER);
+                return 0;
+            }
             let dirty = try_with_st_mut(|s| {
                 let t = now_ms();
                 let toast_expired = s.toast.as_ref().is_some_and(|ts| t >= ts.until_ms);
@@ -2544,6 +2599,55 @@ mod tests {
         assert_eq!(unsafe { studio_proc(null_mut(), WM_NCCALCSIZE, 1, 0) }, 0);
         unsafe { studio_proc(null_mut(), WM_CAPTURECHANGED, 0, 0) };
         assert_eq!(ST.with_borrow(|s| s.as_ref().unwrap().drag), 0);
+        ST.set(None);
+    }
+
+    #[test]
+    fn minimized_studio_parks_preview_and_stops_vu_probe() {
+        let mut st = test_state();
+        st.hwnd = 0x1234;
+        st.probe_stop.store(false, Relaxed);
+        st.preview.update_target(PreviewTarget {
+            active: true,
+            mode: CaptureMode::Monitor,
+            hwnd: 0,
+            mon_rect: (0, 0, 1920, 1080),
+            notify_hwnd: 0x1234,
+        });
+        assert!(st.preview.is_target_active());
+        let gen_before = st.live.probe_gen.load(Relaxed);
+        ST.set(Some(st));
+
+        unsafe { studio_proc(null_mut(), WM_SIZE, SIZE_MINIMIZED as usize, 0) };
+
+        let (stopped, gen_after, preview_active) = ST.with_borrow(|s| {
+            let st = s.as_ref().unwrap();
+            (st.probe_stop.load(Relaxed), st.live.probe_gen.load(Relaxed), st.preview.is_target_active())
+        });
+        assert!(stopped, "SIZE_MINIMIZED must stop the WASAPI VU probe immediately");
+        assert!(gen_after > gen_before, "SIZE_MINIMIZED must bump probe generation");
+        assert!(!preview_active, "SIZE_MINIMIZED must deactivate PreviewWorker target");
+
+        let mut parked = false;
+        for _ in 0..40 {
+            if ST.with_borrow(|s| s.as_ref().unwrap().preview.is_parked()) {
+                parked = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(parked, "PreviewWorker must park on Condvar after SIZE_MINIMIZED");
+
+        // Restoring the window must reactivate live preview on Capture tab.
+        unsafe { studio_proc(null_mut(), WM_SIZE, SIZE_RESTORED as usize, 0) };
+        let restored_active = ST.with_borrow(|s| s.as_ref().unwrap().preview.is_target_active());
+        assert!(restored_active, "SIZE_RESTORED must reactivate PreviewWorker on Capture tab");
+        ST.with_borrow(|s| {
+            let st = s.as_ref().unwrap();
+            st.probe_stop.store(true, Relaxed);
+            let _ = st.live.begin_probe();
+            st.preview.update_target(PreviewTarget::default());
+        });
         ST.set(None);
     }
 

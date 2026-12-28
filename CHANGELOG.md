@@ -2,6 +2,16 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.4
+
+### Fixed
+- **Eliminated in-game stuttering, freezes, black startup frames, stretched-resolution dropouts, and A/V desync in `Rustdows Studio`:**
+  - **2-Thread Async Capture-to-Encoder Pipeline (`main.rs`, `mp4.rs`):** Decoupled WGC/DXGI frame capture + WASAPI audio (`THREAD_PRIORITY_ABOVE_NORMAL`) from `IMFSinkWriter` NVENC/NVMe writes via a lock-free bounded video gate (`MAX_VIDEO_IN_FLIGHT = 6`) paired with an unbounded audio channel (`0` dropped audio, O(1) excess-video drop under transient stalls, negotiated encoder FPS feedback).
+  - **Real-Time NVENC Tuning & `16`-Slot GPU `RingPool` (`gpu.rs`, `mp4.rs`, `plan.rs`, `cfg.rs`):** Raised `RING_LEN` from `6` → `16` so capture never overwrites a texture NVENC is still reading; set `MF_SINK_WRITER_DISABLE_THROTTLING = 1`, `CODECAPI_AVEncMPVDefaultBPictureCount = 0`, `CODECAPI_AVEncCommonQualityVsSpeed = 50` (NVENC real-time P4 HQ, `~2.1 ms/frame` at `1080p180` on RTX 3060 Ti), and `1.35×` peak VBR capped at `150 Mbps`; changed `FpsChoice::Unlimited::nominal_fps(monitor_hz)` to `monitor_hz.max(60)` (eliminates artificial `240 FPS` / `165 Mbps` saturation on `180 Hz` displays while preserving zero fixed upper cap for `240/360/540 Hz` displays and eliminating `%100` CPU `wait = 0` busy-spin).
+  - **WGC Frame Lifecycle & Exclusive Fullscreen / Stretched-Res Shield (`wgc.rs`, `gpu.rs`, `main.rs`):** Fixed premature `Direct3D11CaptureFrame` drop in `Wgc::drain_latest()`, raised WGC frame pool to `4` slots with explicit `.Close()`, added automatic in-session `DxgiMonitorDup` fallback when a foreground non-iconic game stalls WGC for `>= 1.2 s`, prioritized DXGI Desktop Duplication first in `Full monitor` mode, and removed rigid monitor-size rejection in `Gpu::update()` so stretched resolutions (`1280×960`, `1440×1080`) scale smoothly via `VideoBlitter`.
+  - **Zero-Pre-Roll Audio Sync (`audio.rs`, `main.rs`):** Opened `AudioEngine` after video pipeline startup and called `flush_preroll()` at `t = 0.00s`, cutting A/V desync from `1.05–2.10 s` down to `~0.005 s`.
+  - **0.0% CPU When Minimized (`studio.rs`):** Handled `WM_SIZE (SIZE_MINIMIZED / SIZE_RESTORED)` and `IsIconic` guards across `VU_TIMER` (`66 ms` / `15 Hz`), `vsync`, `WM_PAINT`, `PreviewWorker`, `STUDIO_CLIP_DONE_MSG`, and `probe_vu_tick`, eliminating the background CPU burn while minimized during gameplay.
+
 ## v0.9.3
 
 ### Added

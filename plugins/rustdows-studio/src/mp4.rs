@@ -39,7 +39,13 @@ fn var_u32(v: u32) -> VARIANT {
     unsafe { std::mem::transmute_copy(&raw) }
 }
 
-/// Tunes the hardware MFT encoder for crisp high-motion gaming & text clarity instead of WebRTC low-latency mode.
+/// Safe wrapper for sending MTA-initialized COM handles (`ID3D11Texture2D`, `IMFDXGIDeviceManager`)
+/// to the dedicated encoder thread (both threads use `COINIT_MULTITHREADED` + `ID3D11Multithread`).
+pub(super) struct SendCom<T>(pub(super) T);
+unsafe impl<T> Send for SendCom<T> {}
+
+/// Tunes the hardware MFT encoder for smooth real-time gaming capture without NVENC silicon saturation
+/// or multi-frame B-picture lookahead GPU stalls.
 unsafe fn tune_hardware_encoder(out: &IMFSinkWriter, stream: u32, bitrate_bps: u32, fps: u32) {
     let mut api_raw = null_mut();
     if out.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut api_raw).is_err() || api_raw.is_null() {
@@ -54,14 +60,15 @@ unsafe fn tune_hardware_encoder(out: &IMFSinkWriter, stream: u32, bitrate_bps: u
             api.SetValue(key, &val).is_ok()
         }
     };
-    // Disable low-latency single-frame VBV spikes so fast camera flicks stay sharp.
+    // Zero B-frames eliminates reorder/lookahead texture holding so GPU RingPool never stalls NVENC.
+    set_if_ok(&CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0));
+    // Keep WebRTC CBR low-latency spikes off while letting P4 balanced preset encode at <2 ms/frame.
     set_if_ok(&CODECAPI_AVEncCommonLowLatency, var_bool(false));
-    // Bias strongly toward visual fidelity over minimum encode latency (RTX/AMF/QSV hardware handles it easily).
-    set_if_ok(&CODECAPI_AVEncCommonQualityVsSpeed, var_u32(85));
-    // 2-second keyframe interval keeps scrubbing fast and detail high.
+    set_if_ok(&CODECAPI_AVEncCommonQualityVsSpeed, var_u32(50));
+    // 2-second keyframe interval keeps scrubbing instant and detail crisp.
     set_if_ok(&CODECAPI_AVEncMPVGOPSize, var_u32(fps.max(30) * 2));
-    // PeakConstrainedVBR (3) lets high-motion game scenes burst up to 1.5x mean bitrate.
-    let peak = ((bitrate_bps as u64 * 3 / 2).min(240_000_000)) as u32;
+    // PeakConstrainedVBR (3) with 1.35x burst headroom capped at 150 Mbps for smooth NVMe writes & playback.
+    let peak = ((bitrate_bps as u64 * 135 / 100).min(150_000_000)) as u32;
     if set_if_ok(&CODECAPI_AVEncCommonRateControlMode, var_u32(3)) {
         set_if_ok(&CODECAPI_AVEncCommonMeanBitRate, var_u32(bitrate_bps));
         set_if_ok(&CODECAPI_AVEncCommonMaxBitRate, var_u32(peak));
@@ -172,7 +179,7 @@ pub(super) struct Mp4<'a> {
     out: IMFSinkWriter,
     video: u32,
     audio: Option<u32>,
-    fps: u32,
+    pub(super) fps: u32,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) used_hevc: bool,
 }
@@ -224,7 +231,8 @@ impl<'a> Mp4<'a> {
         sound: bool,
         gpu: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Mp4<'a>> {
-        let a: IMFAttributes = made(|p| (mf.attributes)(p, 2))?;
+        let a: IMFAttributes = made(|p| (mf.attributes)(p, 3))?;
+        let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
         if let Some(gpu) = gpu {
             a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, gpu)?;
@@ -288,22 +296,12 @@ impl<'a> Mp4<'a> {
         self.write(self.video, px, t0, (t1 - t0).max(1))
     }
 
-    pub(super) unsafe fn frame_at(&self, px: &[u8], at_100ns: i64, dur_100ns: i64) -> Result<()> {
-        self.write(self.video, px, at_100ns.max(0), dur_100ns.max(1))
-    }
-
     pub(super) unsafe fn frame_on_gpu(&self, t: &ID3D11Texture2D, n: i64) -> Result<()> {
         let b: IMFMediaBuffer = made(|p| (self.mf.surface)(&ID3D11Texture2D::IID, t.as_raw(), 0, 0, p))?;
         b.SetCurrentLength(b.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
         let t0 = time_of(n, self.fps);
         let t1 = time_of(n + 1, self.fps);
         self.send(self.video, &b, t0, (t1 - t0).max(1))
-    }
-
-    pub(super) unsafe fn frame_on_gpu_at(&self, t: &ID3D11Texture2D, at_100ns: i64, dur_100ns: i64) -> Result<()> {
-        let b: IMFMediaBuffer = made(|p| (self.mf.surface)(&ID3D11Texture2D::IID, t.as_raw(), 0, 0, p))?;
-        b.SetCurrentLength(b.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
-        self.send(self.video, &b, at_100ns.max(0), dur_100ns.max(1))
     }
 
     pub(super) unsafe fn sound(&self, pcm: &[u8], from: i64) -> Result<()> {

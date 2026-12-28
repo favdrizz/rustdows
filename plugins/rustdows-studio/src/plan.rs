@@ -48,16 +48,17 @@ pub(crate) fn resolve_window_canvas(
 }
 
 /// Dynamic bitrate scaled by pixel count, frame rate, quality preset and codec efficiency.
-/// `ScreenIdentical` targets crisp near-lossless game/text recording (1080p60 ≈ 68–75 Mbps, 1080p120 ≈ 107–119 Mbps).
+/// Tuned for real-time NVENC/AMF/QSV gaming capture without saturating encoder silicon or disk I/O
+/// (`ScreenIdentical`: 1080p60 ≈ 45–50 Mbps, 1080p120 ≈ 72–80 Mbps, 1080p180 ≈ 94–104 Mbps, cap 150 Mbps).
 pub(crate) fn bitrate_for(w: i32, h: i32, fps: u32, quality: QualityPreset, codec: VideoCodec) -> u32 {
     let pixels = (w.max(2) as f64) * (h.max(2) as f64);
     let base_1080 = 1920.0 * 1080.0;
     let res_scale = (pixels / base_1080).powf(0.82).clamp(0.18, 2.6);
     let fps_scale = (fps.max(15) as f64 / 60.0).powf(0.67).clamp(0.55, 2.4);
     let preset_mbps = match quality {
-        QualityPreset::ScreenIdentical => 75.0,
-        QualityPreset::High => 42.0,
-        QualityPreset::Balanced => 20.0,
+        QualityPreset::ScreenIdentical => 50.0,
+        QualityPreset::High => 30.0,
+        QualityPreset::Balanced => 16.0,
     };
     let codec_mul = match codec {
         VideoCodec::AutoHevc => 0.90,
@@ -65,9 +66,9 @@ pub(crate) fn bitrate_for(w: i32, h: i32, fps: u32, quality: QualityPreset, code
     };
     let bps = preset_mbps * 1_000_000.0 * res_scale * fps_scale * codec_mul;
     let (lo, hi) = match quality {
-        QualityPreset::ScreenIdentical => (12_000_000.0, 220_000_000.0),
-        QualityPreset::High => (8_000_000.0, 130_000_000.0),
-        QualityPreset::Balanced => (4_000_000.0, 60_000_000.0),
+        QualityPreset::ScreenIdentical => (12_000_000.0, 150_000_000.0),
+        QualityPreset::High => (8_000_000.0, 95_000_000.0),
+        QualityPreset::Balanced => (4_000_000.0, 45_000_000.0),
     };
     bps.clamp(lo, hi).round() as u32
 }
@@ -164,6 +165,18 @@ mod tests {
     }
 
     #[test]
+    fn screen_identical_bitrate_stays_within_realtime_nvenc_envelope() {
+        let b60_hevc = bitrate_for(1920, 1080, 60, QualityPreset::ScreenIdentical, VideoCodec::AutoHevc);
+        let b120_hevc = bitrate_for(1920, 1080, 120, QualityPreset::ScreenIdentical, VideoCodec::AutoHevc);
+        let b180_hevc = bitrate_for(1920, 1080, 180, QualityPreset::ScreenIdentical, VideoCodec::AutoHevc);
+        let b360_hevc = bitrate_for(1920, 1080, 360, QualityPreset::ScreenIdentical, VideoCodec::AutoHevc);
+        assert_eq!(b60_hevc, 45_000_000);
+        assert!((68_000_000..=78_000_000).contains(&b120_hevc), "b120={b120_hevc}");
+        assert!((88_000_000..=105_000_000).contains(&b180_hevc), "b180={b180_hevc}");
+        assert!(b360_hevc <= 150_000_000, "b360={b360_hevc} exceeded realtime cap");
+    }
+
+    #[test]
     fn dynamic_bitrate_scales_for_60_120_180_fps_and_presets() {
         let b60 = bitrate_for(1920, 1080, 60, QualityPreset::ScreenIdentical, VideoCodec::H264);
         let b60_hevc = bitrate_for(1920, 1080, 60, QualityPreset::ScreenIdentical, VideoCodec::AutoHevc);
@@ -171,11 +184,11 @@ mod tests {
         let b180_hevc = bitrate_for(1920, 1080, 180, QualityPreset::ScreenIdentical, VideoCodec::AutoHevc);
         let b1440 = bitrate_for(2560, 1440, 120, QualityPreset::ScreenIdentical, VideoCodec::H264);
         let bal = bitrate_for(1920, 1080, 60, QualityPreset::Balanced, VideoCodec::AutoHevc);
-        assert_eq!(b60, 75_000_000);
-        assert_eq!(b60_hevc, 67_500_000);
-        assert!(b120 > 115_000_000 && b120 < 125_000_000);
-        assert!(b180_hevc > 135_000_000 && b180_hevc < 150_000_000);
-        assert!(b1440 > b120 && b1440 <= 220_000_000);
+        assert_eq!(b60, 50_000_000);
+        assert_eq!(b60_hevc, 45_000_000);
+        assert!(b120 > 75_000_000 && b120 < 85_000_000);
+        assert!(b180_hevc > 88_000_000 && b180_hevc < 105_000_000);
+        assert!(b1440 > b120 && b1440 <= 150_000_000);
         assert!(bal < b60 / 3);
         assert_eq!(h264_level(1920, 1080, 120), 52);
         assert_eq!(h264_level(1920, 1080, 60), 51);

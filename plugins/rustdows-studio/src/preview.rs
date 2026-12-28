@@ -219,6 +219,12 @@ impl PreviewWorker {
         let (lock, _) = &*self.shared;
         lock.lock().ok().is_some_and(|g| g.is_parked)
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_target_active(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock().ok().is_some_and(|g| g.target.active)
+    }
 }
 
 impl Drop for PreviewWorker {
