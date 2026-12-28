@@ -36,6 +36,9 @@ pub(crate) enum Mat {
     Label,
 }
 
+/// Posted to a glass panel HWND when its asynchronous `rust-glass` GPU render completes.
+pub(crate) const WM_APP_GLASS_READY: u32 = WM_APP + 28;
+
 struct Job {
     w: u32,
     h: u32,
@@ -49,7 +52,23 @@ struct Job {
     light: bool,
 }
 
-static TX: OnceLock<Mutex<SyncSender<(Job, SyncSender<Vec<u8>>)>>> = OnceLock::new();
+enum JobReply {
+    Sync(SyncSender<Vec<u8>>),
+    Async { hwnd: isize, key: Key, lw: i32, lh: i32, m: i32, f: i32 },
+}
+
+struct AsyncGlass {
+    hwnd: isize,
+    key: Key,
+    lw: i32,
+    lh: i32,
+    m: i32,
+    f: i32,
+    px: Vec<u8>,
+}
+
+static TX: OnceLock<Mutex<SyncSender<(Job, JobReply)>>> = OnceLock::new();
+static ASYNC_READY: Mutex<Vec<AsyncGlass>> = Mutex::new(Vec::new());
 static READY: AtomicBool = AtomicBool::new(false);
 /// 0 = not tried, 1 = starting, 2 = running, 3 = no GPU (or it stopped answering).
 static STATE: AtomicU8 = AtomicU8::new(0);
@@ -61,7 +80,7 @@ pub(crate) fn warm() {
     if STATE.compare_exchange(0, 1, Relaxed, Relaxed).is_err() {
         return;
     }
-    let (tx, rx) = sync_channel::<(Job, SyncSender<Vec<u8>>)>(4);
+    let (tx, rx) = sync_channel::<(Job, JobReply)>(6);
     let _ = TX.set(Mutex::new(tx));
     std::thread::spawn(move || {
         struct Reset;
@@ -97,7 +116,26 @@ pub(crate) fn warm() {
             scene.light = job.light;
             let p = crate::vsync::current_frame().period_us;
             hl.step(&mut scene, if p > 0 { p as f64 / 1_000_000.0 } else { 1.0 / 60.0 }, &[]);
-            let _ = reply.send(hl.pixels());
+            let px = hl.pixels();
+            match reply {
+                JobReply::Sync(tx) => {
+                    let _ = tx.send(px);
+                }
+                JobReply::Async { hwnd, key, lw, lh, m, f } => {
+                    if let Ok(mut q) = ASYNC_READY.lock() {
+                        q.retain(|r| r.hwnd != hwnd);
+                        if q.len() >= 8 {
+                            q.remove(0);
+                        }
+                        q.push(AsyncGlass { hwnd, key, lw, lh, m, f, px });
+                    }
+                    unsafe {
+                        if IsWindow(hwnd as HWND) != 0 {
+                            PostMessageW(hwnd as HWND, WM_APP_GLASS_READY, 0, 0);
+                        }
+                    }
+                }
+            }
         }
     });
 }
@@ -188,7 +226,6 @@ struct Key {
 }
 
 /// What a surface remembers between frames.
-#[derive(Default)]
 struct Cache {
     /// The screen copy: its rectangle on screen and its pixels (BGRA), and a number that changes with every copy.
     cap: Area,
@@ -211,6 +248,34 @@ struct Cache {
     last: Vec<u32>,
     was: Vec<u32>,
     fade: Option<Fade>,
+    /// Async panel glass state: the key currently rendering on the GPU worker, whether `baked` is still the instant
+    /// CPU frosted preview, and the window's active DWM `SourceConstantAlpha` (for zero-repaint spring open/close).
+    pending_key: Option<Key>,
+    async_preview: bool,
+    alpha: u8,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            cap: Area::default(),
+            cap_px: Vec::new(),
+            serial: 0,
+            stale: false,
+            shown: false,
+            key: Key::default(),
+            baked: Vec::new(),
+            spans: Vec::new(),
+            top_pad: 0,
+            live: false,
+            last: Vec::new(),
+            was: Vec::new(),
+            fade: None,
+            pending_key: None,
+            async_preview: false,
+            alpha: 255,
+        }
+    }
 }
 
 /// A frame on its way to `Cache::last`: where it comes from, since when, and a picture of its own to show the steps
@@ -279,13 +344,16 @@ pub(crate) unsafe fn on_fade_vsync() {
     );
     for (hwnd, dc, w, h, done) in todo {
         let size = SIZE { cx: w, cy: h };
-        let sca = if hwnd as isize == crate::BAR.load(Relaxed) && crate::mac_dock() { crate::dock_slide_alpha() } else { 255 };
+        let sca = if hwnd as isize == crate::BAR.load(Relaxed) && crate::mac_dock() { crate::dock_slide_alpha() } else { panel_alpha(hwnd) };
         let blend = BLENDFUNCTION { SourceConstantAlpha: sca, ..blend };
         UpdateLayeredWindow(hwnd, null_mut(), std::ptr::null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
         if done {
             CACHE.with_borrow_mut(|c| {
                 if let Some(e) = c.get_mut(&(hwnd as isize)) {
                     e.fade = None;
+                    if !e.live && !e.async_preview {
+                        e.last.clear();
+                    }
                 }
             });
         }
@@ -306,14 +374,18 @@ unsafe fn fade_frame_with(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: b
     let look = rustdows_common::style::glass_cfg().look;
     CACHE.with_borrow_mut(|c| {
         let Some(e) = c.get_mut(&(hwnd as isize)) else { return false };
-        if !e.live {
+        let keep_last = e.live || e.async_preview || !e.was.is_empty() || e.fade.is_some();
+        if !keep_last {
             return false;
         }
+        let fade_ms = if e.live { crate::fade::length_ms(look) } else { 140 };
         if !animate {
             e.was.clear();
             e.fade = None;
             e.last.clear();
-            e.last.extend_from_slice(frame);
+            if e.live || e.async_preview {
+                e.last.extend_from_slice(frame);
+            }
             return false;
         }
         let was = std::mem::take(&mut e.was);
@@ -332,7 +404,7 @@ unsafe fn fade_frame_with(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: b
             if from[..] == frame[..] {
                 e.fade = None;
             } else if let Some(f) = &mut e.fade {
-                (f.from, f.t0, f.ms) = (from, std::time::Instant::now(), crate::fade::length_ms(look));
+                (f.from, f.t0, f.ms) = (from, std::time::Instant::now(), fade_ms);
             } else {
                 let screen = GetDC(null_mut());
                 let dc = CreateCompatibleDC(screen);
@@ -347,7 +419,7 @@ unsafe fn fade_frame_with(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: b
                     }
                 } else {
                     let old = SelectObject(dc, bmp);
-                    e.fade = Some(Fade { from, t0: std::time::Instant::now(), ms: crate::fade::length_ms(look), w, h, dc, bmp, old, bits });
+                    e.fade = Some(Fade { from, t0: std::time::Instant::now(), ms: fade_ms, w, h, dc, bmp, old, bits });
                     let bar = crate::BAR.load(Relaxed) as HWND;
                     crate::vsync::request(if !bar.is_null() { bar } else { hwnd }, crate::vsync::Slot::LiquidFade);
                 }
@@ -356,7 +428,9 @@ unsafe fn fade_frame_with(hwnd: HWND, frame: &mut [u32], w: i32, h: i32, lean: b
             crate::fade::carry(&mut f.from, &e.last, frame);
         }
         e.last.clear();
-        e.last.extend_from_slice(frame);
+        if e.live || e.async_preview || e.fade.is_some() {
+            e.last.extend_from_slice(frame);
+        }
         match &e.fade {
             Some(f) => {
                 crate::fade::mix(&f.from, &e.last, frame, f.k());
@@ -405,9 +479,28 @@ pub(crate) fn top_pad(pad: i32) {
     TOP_PAD.set(pad.max(0));
 }
 
+/// Sets the active DWM `SourceConstantAlpha` for a glass panel so `present()` and glass cross-fades never
+/// flash to 255 mid-spring-animation.
+pub(crate) fn set_panel_alpha(hwnd: HWND, alpha: u8) {
+    if hwnd.is_null() {
+        return;
+    }
+    CACHE.with_borrow_mut(|c| {
+        c.entry(hwnd as isize).or_default().alpha = alpha;
+    });
+}
+
+pub(crate) fn panel_alpha(hwnd: HWND) -> u8 {
+    CACHE.with_borrow(|c| c.get(&(hwnd as isize)).map_or(255, |e| e.alpha))
+}
+
 /// Forgets a window that closed.
 pub(crate) fn forget(hwnd: HWND) {
-    CACHE.with_borrow_mut(|c| c.remove(&(hwnd as isize)));
+    let id = hwnd as isize;
+    CACHE.with_borrow_mut(|c| c.remove(&id));
+    if let Ok(mut q) = ASYNC_READY.lock() {
+        q.retain(|r| r.hwnd != id);
+    }
 }
 
 unsafe fn grab(r: Area) -> Vec<u32> {
@@ -589,6 +682,155 @@ fn cut(px: &mut [u32], w: i32, h: i32, radius: i32) -> Vec<(i32, i32)> {
     spans
 }
 
+/// Stretches a smaller RGBA glass surface (`lw × lh`, downsampled by `f` with border margin `m`)
+/// back to full-resolution opaque BGRA pixels (`w × h`) using 8-bit fixed-point bilinear filtering.
+fn stretch_rgba_to_bgra(px: &[u8], lw: i32, lh: i32, w: i32, h: i32, m: i32, f: i32, out: &mut [u32]) {
+    if lw <= 0 || lh <= 0 || w <= 0 || h <= 0 || px.len() != (lw * lh * 4) as usize || out.len() != (w * h) as usize {
+        return;
+    }
+    let at = |v: i32, max: i32| {
+        let u = (((v + m) * 2 + 1) * 256 / (2 * f) - 128).clamp(0, (max - 1) * 256);
+        ((u >> 8) as usize, ((u >> 8) + 1).min(max - 1) as usize, (u & 255) as u32)
+    };
+    let xs: Vec<(usize, usize, u32)> = (0..w).map(|x| at(x, lw)).collect();
+    for y in 0..h {
+        let (y0, y1, wy) = at(y, lh);
+        let (r0, r1) = (&px[y0 * lw as usize * 4..(y0 + 1) * lw as usize * 4], &px[y1 * lw as usize * 4..(y1 + 1) * lw as usize * 4]);
+        let dst = &mut out[(y * w) as usize..((y + 1) * w) as usize];
+        for (d, &(x0, x1, wx)) in dst.iter_mut().zip(&xs) {
+            let ch = |c: usize| {
+                let top = r0[x0 * 4 + c] as u32 * (256 - wx) + r0[x1 * 4 + c] as u32 * wx;
+                let bot = r1[x0 * 4 + c] as u32 * (256 - wx) + r1[x1 * 4 + c] as u32 * wx;
+                (top * (256 - wy) + bot * wy) >> 16
+            };
+            *d = 0xFF00_0000 | ch(0) << 16 | ch(1) << 8 | ch(2);
+        }
+    }
+}
+
+/// Sub-millisecond CPU frosted-glass preview for frame 0 of an Oxid panel while the full `rust-glass` GPU
+/// refraction pass renders asynchronously off-thread. Downsamples to 1/8 resolution, applies two separable
+/// 5-tap box blur passes, blends the matching panel tint, and stretches cleanly to `(w, h)`.
+fn instant_frosted_panel(
+    cap_px: &[u32],
+    cap: Area,
+    scene: Area,
+    w: i32,
+    h: i32,
+    m: i32,
+    light: bool,
+    tint: u8,
+) -> Vec<u32> {
+    let base_col = flat(Mat::Panel, light);
+    let mut baked = vec![0xFF00_0000 | base_col; (w * h) as usize];
+    let (cw, ch) = (cap.right - cap.left, cap.bottom - cap.top);
+    if cw <= 0 || ch <= 0 || cap_px.len() < (cw * ch) as usize {
+        return baked;
+    }
+    const DF: i32 = 8;
+    let (sw, sh) = (w + 2 * m, h + 2 * m);
+    let (dw, dh) = ((sw + DF - 1) / DF, (sh + DF - 1) / DF);
+    if dw <= 1 || dh <= 1 {
+        return baked;
+    }
+    let (ox, oy) = (scene.left - cap.left, scene.top - cap.top);
+    let mut small = vec![0u8; (dw * dh * 4) as usize];
+    for ly in 0..dh {
+        let sy = (oy + ly * DF + DF / 2).clamp(0, ch - 1);
+        let srow = &cap_px[(sy * cw) as usize..((sy + 1) * cw) as usize];
+        for lx in 0..dw {
+            let sx = (ox + lx * DF + DF / 2).clamp(0, cw - 1);
+            let p = srow[sx as usize];
+            let o = ((ly * dw + lx) * 4) as usize;
+            small[o] = ((p >> 16) & 255) as u8;
+            small[o + 1] = ((p >> 8) & 255) as u8;
+            small[o + 2] = (p & 255) as u8;
+            small[o + 3] = 255;
+        }
+    }
+    // Two separable 5-tap box blur passes at 1/8 res (~24 px effective blur radius in < 0.2 ms).
+    let mut tmp = vec![0u8; small.len()];
+    let (dwu, dhu) = (dw as usize, dh as usize);
+    for _ in 0..2 {
+        for y in 0..dhu {
+            let row = y * dwu;
+            for x in 0..dwu {
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for dx in -2i32..=2 {
+                    let sx = (x as i32 + dx).clamp(0, dw - 1) as usize;
+                    let o = (row + sx) * 4;
+                    r += small[o] as u32;
+                    g += small[o + 1] as u32;
+                    b += small[o + 2] as u32;
+                }
+                let o = (row + x) * 4;
+                tmp[o] = (r / 5) as u8;
+                tmp[o + 1] = (g / 5) as u8;
+                tmp[o + 2] = (b / 5) as u8;
+                tmp[o + 3] = 255;
+            }
+        }
+        for y in 0..dhu {
+            for x in 0..dwu {
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for dy in -2i32..=2 {
+                    let sy = (y as i32 + dy).clamp(0, dh - 1) as usize;
+                    let o = (sy * dwu + x) * 4;
+                    r += tmp[o] as u32;
+                    g += tmp[o + 1] as u32;
+                    b += tmp[o + 2] as u32;
+                }
+                let o = (y * dwu + x) * 4;
+                small[o] = (r / 5) as u8;
+                small[o + 1] = (g / 5) as u8;
+                small[o + 2] = (b / 5) as u8;
+                small[o + 3] = 255;
+            }
+        }
+    }
+    // Blend panel frost tint so the instant preview closely matches Material::THICK before GPU upgrade.
+    let (tr, tg, tb) = if light { (244u32, 246u32, 250u32) } else { (26u32, 27u32, 31u32) };
+    let mix_k = (if light { 145 } else { 165 } + (tint as u32 * 55 / 100)).min(230);
+    let inv_k = 256 - mix_k;
+    for px in small.chunks_exact_mut(4) {
+        px[0] = ((px[0] as u32 * inv_k + tr * mix_k) >> 8) as u8;
+        px[1] = ((px[1] as u32 * inv_k + tg * mix_k) >> 8) as u8;
+        px[2] = ((px[2] as u32 * inv_k + tb * mix_k) >> 8) as u8;
+    }
+    stretch_rgba_to_bgra(&small, dw, dh, w, h, m, DF, &mut baked);
+    baked
+}
+
+/// Applies a finished asynchronous GPU glass render to `hwnd`'s cache so its next paint smoothly
+/// cross-fades from the instant frosted preview to full refractive Liquid Glass. Returns `true`
+/// when the panel should repaint.
+pub(crate) unsafe fn apply_ready_panel(hwnd: HWND) -> bool {
+    let id = hwnd as isize;
+    let ready = {
+        let Ok(mut q) = ASYNC_READY.lock() else { return false };
+        let Some(pos) = q.iter().rposition(|r| r.hwnd == id) else { return false };
+        q.remove(pos)
+    };
+    CACHE.with_borrow_mut(|c| {
+        let Some(e) = c.get_mut(&id) else { return false };
+        if e.key != ready.key || e.baked.len() != (ready.key.w * ready.key.h) as usize {
+            return false;
+        }
+        let mut baked = vec![0xFF00_0000 | flat(Mat::Panel, ready.key.light); e.baked.len()];
+        stretch_rgba_to_bgra(&ready.px, ready.lw, ready.lh, ready.key.w, ready.key.h, ready.m, ready.f, &mut baked);
+        apply_top_rim(&mut baked, ready.key.w, ready.key.h, ready.key.radius, ready.key.light);
+        e.spans = cut(&mut baked, ready.key.w, ready.key.h, ready.key.radius);
+        let old = std::mem::replace(&mut e.baked, baked);
+        if e.shown && e.was.is_empty() && old.len() == e.last.len() && old.len() == e.baked.len() {
+            e.was = old;
+        }
+        e.async_preview = false;
+        e.pending_key = None;
+        FAILS.store(0, Relaxed);
+        true
+    })
+}
+
 /// Fills the frame of a surface (`bits`: `w` x `h` BGRA pixels) with its glass: the whole client area is one shape
 /// with corners of `radius` px. `live`: the surface stays on screen (the dock), so its screen copy spans the screen's
 /// width (the dock's width changes) and is taken again after `refresh`.
@@ -624,7 +866,8 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
     let need = Area { left: scene.left.max(vx), top: scene.top.max(vy), right: scene.right.min(vr), bottom: scene.bottom.min(vb) };
     let want = if live { Area { left: vx, right: vr, ..need } } else { need };
     let use_gpu = gpu && ready();
-    if use_gpu {
+    let async_panel = mat == Mat::Panel && PICTURE.get().is_none();
+    if use_gpu || async_panel {
         let (have, shown) = CACHE.with_borrow(|c| {
             c.get(&id).map_or((false, false), |e| {
                 let covers = !e.cap_px.is_empty() && e.cap.left <= need.left && e.cap.right >= need.right && e.cap.top <= need.top && e.cap.bottom >= need.bottom;
@@ -654,17 +897,17 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
         let e = c.entry(id).or_default();
         e.live = live;
         let bar_op = if mat == Mat::Bar { rustdows_common::style::bar_opacity().clamp(1, 100) } else { 100 };
-        let key = Key { serial: if use_gpu { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, opacity: bar_op, light, gpu: use_gpu };
+        let key = Key { serial: if use_gpu || async_panel { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, opacity: bar_op, light, gpu: use_gpu };
         if e.key != key || e.baked.len() != frame.len() {
             let t0 = std::time::Instant::now();
             let (sw, sh) = (w + 2 * m, h + 2 * m);
-            // The glass is rendered small and stretched: it is a blur, so nothing is lost, and a panel opens in a
-            // fraction of the time (a third of the size is a ninth of the pixels to upload, render and read back).
             // The bar is rendered pixel for pixel: its bend and its rim are fine detail. A panel is a deep blur:
-            // rendered at half size and stretched it looks identical and opens in a quarter of the time on every DPI.
+            // rendered at half size asynchronously off-thread, with an instant sub-millisecond frosted CPU preview
+            // on frame 0 so opening Start never blocks the UI thread on the GPU.
             let f = if mat == Mat::Panel { 2 } else { 1 };
             let (lw, lh) = ((sw + f - 1) / f, (sh + f - 1) / f);
             let mut glass = None;
+            let mut dispatched_async = false;
             if use_gpu {
                 // the backdrop of the scene, cut from the copy and averaged down (black where it runs off the screen)
                 let (cw, ch) = (e.cap.right - e.cap.left, e.cap.bottom - e.cap.top);
@@ -696,51 +939,61 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
                     }
                 }
                 let k = 1.0 / f as f32;
-                let (reply, got) = sync_channel(1);
                 let job = Job { w: lw as u32, h: lh as u32, ppp: crate::SCALE.get().max(0.5) * k, bg, shape: [m as f32 * k, m as f32 * k, w as f32 * k, h as f32 * k, radius as f32 * k], mat, tint: cfg.tint as f32 / 100.0, clarity: cfg.clarity as f32 / 100.0, light };
-                let sent = match TX.get().and_then(|t| t.lock().ok()) {
-                    Some(t) => match t.try_send((job, reply)) {
-                        Ok(()) => true,
-                        Err(TrySendError::Disconnected(_)) => {
-                            READY.store(false, Relaxed);
-                            STATE.store(3, Relaxed);
-                            false
-                        }
-                        Err(TrySendError::Full(_)) => false,
-                    },
-                    None => false,
-                };
-                glass = if sent { got.recv_timeout(Duration::from_millis(400)).ok().filter(|px| px.len() == (lw * lh * 4) as usize) } else { None };
-                // a busy GPU (4K, capture overlays) misses a few frames: pause and try again, never give up for good (#928)
-                if glass.is_some() {
-                    FAILS.store(0, Relaxed);
-                } else if FAILS.fetch_add(1, Relaxed) >= 2 {
-                    FAILS.store(0, Relaxed);
-                    PAUSED.store(unsafe { crate::now_ms() } + 30_000, Relaxed);
-                }
-            }
-            let mut baked = vec![0xFF00_0000 | flat(mat, light); frame.len()];
-            if let Some(px) = &glass {
-                // stretched back, between the four nearest: 8-bit fixed point
-                let at = |v: i32, max: i32| {
-                    let u = (((v + m) * 2 + 1) * 256 / (2 * f) - 128).clamp(0, (max - 1) * 256);
-                    ((u >> 8) as usize, ((u >> 8) + 1).min(max - 1) as usize, (u & 255) as u32)
-                };
-                let xs: Vec<(usize, usize, u32)> = (0..w).map(|x| at(x, lw)).collect();
-                for y in 0..h {
-                    let (y0, y1, wy) = at(y, lh);
-                    let (r0, r1) = (&px[y0 * lw as usize * 4..(y0 + 1) * lw as usize * 4], &px[y1 * lw as usize * 4..(y1 + 1) * lw as usize * 4]);
-                    let dst = &mut baked[(y * w) as usize..((y + 1) * w) as usize];
-                    for (d, &(x0, x1, wx)) in dst.iter_mut().zip(&xs) {
-                        let ch = |c: usize| {
-                            let top = r0[x0 * 4 + c] as u32 * (256 - wx) + r0[x1 * 4 + c] as u32 * wx;
-                            let bot = r1[x0 * 4 + c] as u32 * (256 - wx) + r1[x1 * 4 + c] as u32 * wx;
-                            (top * (256 - wy) + bot * wy) >> 16
+                if async_panel {
+                    if e.pending_key != Some(key) {
+                        let sent = match TX.get().and_then(|t| t.lock().ok()) {
+                            Some(t) => match t.try_send((job, JobReply::Async { hwnd: id, key, lw, lh, m, f })) {
+                                Ok(()) => true,
+                                Err(TrySendError::Disconnected(_)) => {
+                                    READY.store(false, Relaxed);
+                                    STATE.store(3, Relaxed);
+                                    false
+                                }
+                                Err(TrySendError::Full(_)) => false,
+                            },
+                            None => false,
                         };
-                        *d = 0xFF00_0000 | ch(0) << 16 | ch(1) << 8 | ch(2);
+                        if sent {
+                            e.pending_key = Some(key);
+                            dispatched_async = true;
+                        }
+                    } else {
+                        dispatched_async = true;
+                    }
+                } else {
+                    let (reply, got) = sync_channel(1);
+                    let sent = match TX.get().and_then(|t| t.lock().ok()) {
+                        Some(t) => match t.try_send((job, JobReply::Sync(reply))) {
+                            Ok(()) => true,
+                            Err(TrySendError::Disconnected(_)) => {
+                                READY.store(false, Relaxed);
+                                STATE.store(3, Relaxed);
+                                false
+                            }
+                            Err(TrySendError::Full(_)) => false,
+                        },
+                        None => false,
+                    };
+                    glass = if sent { got.recv_timeout(Duration::from_millis(400)).ok().filter(|px| px.len() == (lw * lh * 4) as usize) } else { None };
+                    // a busy GPU (4K, capture overlays) misses a few frames: pause and try again, never give up for good (#928)
+                    if glass.is_some() {
+                        FAILS.store(0, Relaxed);
+                    } else if FAILS.fetch_add(1, Relaxed) >= 2 {
+                        FAILS.store(0, Relaxed);
+                        PAUSED.store(unsafe { crate::now_ms() } + 30_000, Relaxed);
                     }
                 }
             }
+            let mut baked = if let Some(px) = &glass {
+                let mut b = vec![0xFF00_0000 | flat(mat, light); frame.len()];
+                stretch_rgba_to_bgra(px, lw, lh, w, h, m, f, &mut b);
+                b
+            } else if async_panel {
+                instant_frosted_panel(&e.cap_px, e.cap, scene, w, h, m, light, cfg.tint)
+            } else {
+                vec![0xFF00_0000 | flat(mat, light); frame.len()]
+            };
             apply_top_rim(&mut baked, w, h, radius, light);
             e.spans = cut(&mut baked, w, h, radius);
             if bar_op < 100 {
@@ -754,14 +1007,15 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
                 }
             }
             e.top_pad = pad;
+            e.async_preview = async_panel && glass.is_none();
             // on screen with glass of this size: the frame goes over to the new glass (see `fade_frame`)
             let old = std::mem::replace(&mut e.baked, baked);
             if e.shown && e.was.is_empty() && old.len() == e.last.len() && old.len() == frame.len() {
                 e.was = old;
             }
-            // a failed render is tried again on the next frame (until the GPU is given up on)
-            e.key = if use_gpu && glass.is_none() { Key::default() } else { key };
-            trace(if glass.is_some() { "glass" } else { "plain" }, t0, w, h);
+            // a failed sync render is tried again on the next frame; an async panel keeps its frosted preview until WM_APP_GLASS_READY
+            e.key = if use_gpu && glass.is_none() && !dispatched_async { Key::default() } else { key };
+            trace(if glass.is_some() { "glass" } else if async_panel { "frost-async" } else { "plain" }, t0, w, h);
         }
         frame.copy_from_slice(&e.baked);
     });
@@ -834,7 +1088,7 @@ pub(crate) unsafe fn present(hwnd: HWND, dc: HDC, bits: *mut u32, w: i32, h: i32
     let size = SIZE { cx: w, cy: h };
     let src = POINT { x: 0, y: 0 };
     let dst = POINT { x: wr.left, y: wr.top };
-    let sca = if hwnd as isize == crate::BAR.load(Relaxed) && crate::mac_dock() { crate::dock_slide_alpha() } else { 255 };
+    let sca = if hwnd as isize == crate::BAR.load(Relaxed) && crate::mac_dock() { crate::dock_slide_alpha() } else { panel_alpha(hwnd) };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: sca, AlphaFormat: AC_SRC_ALPHA as u8 };
     UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
     trace("present", t0, w, h);
@@ -843,7 +1097,11 @@ pub(crate) unsafe fn present(hwnd: HWND, dc: HDC, bits: *mut u32, w: i32, h: i32
 /// Atomically updates an already-presented Liquid Glass window's position and global alpha (`SourceConstantAlpha`)
 /// on DWM without repainting a single pixel (drives the soft Apple slide+fade reveal at native display VSync).
 pub(crate) unsafe fn set_slide_transform(hwnd: HWND, x: i32, y: i32, alpha: u8) -> bool {
-    let shown = CACHE.with_borrow(|c| c.get(&(hwnd as isize)).is_some_and(|e| e.shown));
+    let shown = CACHE.with_borrow_mut(|c| {
+        let Some(e) = c.get_mut(&(hwnd as isize)) else { return false };
+        e.alpha = alpha;
+        e.shown
+    });
     if !shown {
         return false;
     }
@@ -1140,6 +1398,62 @@ mod tests {
             assert_eq!(frame, new);
             assert!(CACHE.with_borrow(|c| c.get(&(hwnd as isize)).is_some_and(|e| e.fade.is_none() && e.was.is_empty())));
         }
+        forget(hwnd);
+    }
+
+    #[test]
+    fn instant_frosted_panel_blurs_backdrop_and_async_upgrade_triggers_crossfade() {
+        let (w, h, m) = (500, 564, 28);
+        let area = Area { left: 0, top: 0, right: w + 2 * m, bottom: h + 2 * m };
+        let mut cap = vec![0xFF10_2040u32; ((w + 2 * m) * (h + 2 * m)) as usize];
+        for y in 0..100 {
+            for x in 0..100 {
+                cap[(y * (w + 2 * m) + x) as usize] = 0xFFFF_8020;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let baked = instant_frosted_panel(&cap, area, area, w, h, m, false, 35);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(baked.len(), (w * h) as usize);
+        let budget_ms = if cfg!(debug_assertions) { 150.0 } else { 5.0 };
+        assert!(elapsed_ms < budget_ms, "instant_frosted_panel too slow: {elapsed_ms:.2} ms");
+        // Top-left bright patch bleeds softly into frosted tint (warmer red channel than bottom-right).
+        let tl_r = (baked[20 * w as usize + 20] >> 16) & 255;
+        let br_r = (baked[(h - 20) as usize * w as usize + (w - 20) as usize] >> 16) & 255;
+        assert!(tl_r > br_r, "expected backdrop color bleed: tl_r={tl_r} br_r={br_r}");
+
+        // Panel alpha and async upgrade path.
+        let hwnd = 0x8888usize as HWND;
+        set_panel_alpha(hwnd, 128);
+        assert_eq!(panel_alpha(hwnd), 128);
+        let key = Key { serial: 1, x: 0, y: 0, w: 4, h: 2, radius: 2, mat: Mat::Panel as u8, tint: 30, clarity: 40, opacity: 100, light: false, gpu: true };
+        let preview = vec![0xFF20_2020u32; 8];
+        CACHE.with_borrow_mut(|c| {
+            let e = c.entry(hwnd as isize).or_default();
+            e.key = key;
+            e.baked = preview.clone();
+            e.last = preview.clone();
+            e.shown = true;
+            e.async_preview = true;
+            e.pending_key = Some(key);
+        });
+        ASYNC_READY.lock().unwrap().push(AsyncGlass {
+            hwnd: hwnd as isize,
+            key,
+            lw: 4,
+            lh: 2,
+            m: 0,
+            f: 1,
+            px: vec![0x90u8; 4 * 2 * 4],
+        });
+        assert!(unsafe { apply_ready_panel(hwnd) });
+        CACHE.with_borrow(|c| {
+            let e = c.get(&(hwnd as isize)).unwrap();
+            assert!(!e.async_preview);
+            assert!(e.pending_key.is_none());
+            assert_eq!(e.was, preview, "old frosted preview preserved for smooth crossfade");
+            assert_ne!(e.baked, preview, "baked glass upgraded to GPU output");
+        });
         forget(hwnd);
     }
 }

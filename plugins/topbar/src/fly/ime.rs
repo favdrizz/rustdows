@@ -3,17 +3,59 @@
 use super::*;
 use windows_sys::Win32::UI::Input::Ime::*;
 
+pub(super) const SEARCH_CARET_TIMER: usize = 10;
+
 thread_local! {
     static PREEDIT: RefCell<String> = const { RefCell::new(String::new()) };
     static CURSOR: Cell<usize> = const { Cell::new(0) }; // UTF-16 units
     static QUERY_CARET: Cell<Option<usize>> = const { Cell::new(None) }; // UTF-8 byte offset, None at the end
     static ANCHOR: Cell<Option<(i32, i32, i32)>> = const { Cell::new(None) };
+    static CARET_EPOCH: Cell<u64> = const { Cell::new(0) }; // microseconds since last user input / focus
 }
 
 pub(super) fn reset() {
     PREEDIT.set(String::new());
     ANCHOR.set(None);
     reset_query_caret();
+    touch_caret();
+}
+
+/// Resets the caret phase to solid 100% visibility (call on open, focus, click, or any edit/navigation key).
+pub(super) fn touch_caret() {
+    CARET_EPOCH.set(unsafe { now_us() });
+}
+
+/// Apple-style smooth-breathing caret opacity curve (1160 ms period):
+/// holds solid for 480 ms after input (0% CPU via one-shot timer), smoothly cosine-fades out over 200 ms (VSync),
+/// rests hidden for 280 ms (0% CPU via one-shot timer), then smoothly cosine-fades back in over 200 ms (VSync).
+/// Returns `(alpha, next_timer_delay_ms)`; `None` during fades means keep driving via native display VSync.
+pub(super) fn caret_alpha_for(elapsed_ms: u64, focused: bool, motion_enabled: bool) -> (f32, Option<u32>) {
+    if !focused {
+        return (0.0, None);
+    }
+    if !motion_enabled {
+        let phase = elapsed_ms % 1060;
+        let on = phase < 530;
+        let rem = if on { 530 - phase } else { 1060 - phase };
+        return (if on { 1.0 } else { 0.0 }, Some(rem.max(16) as u32));
+    }
+    const HOLD_ON: u64 = 480;
+    const FADE_OUT: u64 = 200;
+    const HOLD_OFF: u64 = 280;
+    const FADE_IN: u64 = 200;
+    const PERIOD: u64 = HOLD_ON + FADE_OUT + HOLD_OFF + FADE_IN;
+    let phase = elapsed_ms % PERIOD;
+    if phase < HOLD_ON {
+        (1.0, Some((HOLD_ON - phase).max(16) as u32))
+    } else if phase < HOLD_ON + FADE_OUT {
+        let t = (phase - HOLD_ON) as f32 / FADE_OUT as f32;
+        (0.5 * (1.0 + (std::f32::consts::PI * t).cos()), None)
+    } else if phase < HOLD_ON + FADE_OUT + HOLD_OFF {
+        (0.0, Some((HOLD_ON + FADE_OUT + HOLD_OFF - phase).max(16) as u32))
+    } else {
+        let t = (phase - (HOLD_ON + FADE_OUT + HOLD_OFF)) as f32 / FADE_IN as f32;
+        (0.5 * (1.0 - (std::f32::consts::PI * t).cos()), None)
+    }
 }
 
 unsafe fn read(ctx: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
@@ -145,12 +187,16 @@ pub(super) unsafe fn message(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Opti
         WM_SETFOCUS => {
             // A hidden system caret gives TSF clients the same position we paint.
             CreateCaret(hw, null_mut(), 1, sc(if crate::mac() { 24 } else { 20 }));
+            touch_caret();
             position(hw);
+            InvalidateRect(hw, null(), 0);
             return None;
         }
         WM_KILLFOCUS => {
+            KillTimer(hw, SEARCH_CARET_TIMER);
             DestroyCaret();
             reset();
+            InvalidateRect(hw, null(), 0);
             return None;
         }
         WM_IME_SETCONTEXT => return Some(DefWindowProcW(hw, msg, wp, lp & !(ISC_SHOWUICOMPOSITIONWINDOW as isize))),
@@ -201,7 +247,7 @@ pub(super) unsafe fn paint(dc: HDC, query: &str, field: RECT) -> bool {
         rustdows_common::dwrite::measure_text(dc, &sub, 0, DT_SINGLELINE | DT_NOPREFIX).0
     };
     let caret = width(cursor);
-    let x = field.left.min(field.right - caret - sc(2));
+    let x = field.left.min(field.right - caret - sc(3));
     if len != 0 {
         let saved = SaveDC(dc);
         IntersectClipRect(dc, field.left, field.top, field.right, field.bottom);
@@ -214,10 +260,35 @@ pub(super) unsafe fn paint(dc: HDC, query: &str, field: RECT) -> bool {
         }
         RestoreDC(dc, saved);
     }
-    let cx = x + caret + sc(1);
+    let cx = if len == 0 { field.left } else { (x + caret + sc(2)).min(field.right - sc(1)) };
     let top = field.top + sc(8);
     let bottom = field.bottom - sc(8);
-    fill(dc, RECT { left: cx, top, right: cx + sc(if crate::mac() { 2 } else { 1 }).max(1), bottom }, pal().accent, 0);
+    let hw = FH.get();
+    let focused = hw.is_null() || PREVIEW.load(Relaxed) || GetFocus() == hw || GetForegroundWindow() == hw;
+    let epoch = CARET_EPOCH.get();
+    let elapsed_ms = if epoch == 0 { 0 } else { now_us().saturating_sub(epoch) / 1000 };
+    let (alpha, next_timer) = caret_alpha_for(elapsed_ms, focused, rustdows_common::motion::enabled());
+    if !hw.is_null() && !PREVIEW.load(Relaxed) {
+        if let Some(delay) = next_timer {
+            SetTimer(hw, SEARCH_CARET_TIMER, delay, None);
+        } else if focused {
+            KillTimer(hw, SEARCH_CARET_TIMER);
+            BUSY.set(true);
+        } else {
+            KillTimer(hw, SEARCH_CARET_TIMER);
+        }
+    }
+    if alpha > 0.01 {
+        let cw = sc(if crate::mac() { 2 } else { 1 }).max(1);
+        if crate::mac() {
+            crate::mac::fill_round(dc, cx as f32, top as f32, cw as f32, (bottom - top) as f32, cw as f32 * 0.5, pal().accent, alpha);
+        } else {
+            let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+            let ac = pal().accent;
+            let argb = (a << 24) | ((ac & 255) << 16) | (ac & 0xFF00) | ((ac >> 16) & 255);
+            super::draw::fill_alpha(dc, RECT { left: cx, top, right: cx + cw, bottom }, argb, cw);
+        }
+    }
     let anchor = (cx, top, bottom);
     if ANCHOR.replace(Some(anchor)) != Some(anchor) { position(FH.get()); }
     len != 0
@@ -298,4 +369,31 @@ fn preedit_moves_the_caret_inside_the_field_without_committing() {
         reset();
         DeleteDC(dc);
     }
+}
+
+#[test]
+fn caret_breathing_holds_solid_fades_smoothly_and_hides_when_unfocused() {
+    assert_eq!(caret_alpha_for(0, false, true), (0.0, None));
+    assert_eq!(caret_alpha_for(100, false, false), (0.0, None));
+
+    // Motion enabled: solid hold (timer sleeps), smooth fade out (VSync), hidden rest (timer sleeps), smooth fade in (VSync).
+    let (a0, t0) = caret_alpha_for(0, true, true);
+    assert_eq!(a0, 1.0);
+    assert_eq!(t0, Some(480));
+
+    let (a_mid_out, t_mid_out) = caret_alpha_for(580, true, true);
+    assert!((a_mid_out - 0.5).abs() < 0.02, "mid fade-out={a_mid_out}");
+    assert_eq!(t_mid_out, None);
+
+    let (a_off, t_off) = caret_alpha_for(750, true, true);
+    assert_eq!(a_off, 0.0);
+    assert_eq!(t_off, Some(210));
+
+    let (a_mid_in, t_mid_in) = caret_alpha_for(1060, true, true);
+    assert!((a_mid_in - 0.5).abs() < 0.02, "mid fade-in={a_mid_in}");
+    assert_eq!(t_mid_in, None);
+
+    // Reduced motion: crisp binary blink on 530 ms cadence.
+    assert_eq!(caret_alpha_for(0, true, false), (1.0, Some(530)));
+    assert_eq!(caret_alpha_for(530, true, false), (0.0, Some(530)));
 }

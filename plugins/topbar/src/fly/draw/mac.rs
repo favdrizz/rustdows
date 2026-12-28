@@ -217,6 +217,16 @@ pub(super) unsafe fn mac_start(
     let icon_target_px = sc(48).max(icon_px());
     let fav_sz = sc(42);
     let fav_load_px = fav_sz.max(icon_target_px);
+    let motion_on = rustdows_common::motion::enabled();
+
+    // Precompute smooth hover weights once per frame so Pass 1 (washes/lifts) and Pass 2 (glyph/text brightness)
+    // share identical eased 0..1 values without double-stepping HV.
+    let kb_hit = rs.iter().copied().find(|(_, a)| *a == Act::Keyboard);
+    let kb_hv = kb_hit.map_or(0.0, |(_, ka)| crate::anim::hv(1_000_001, hot(ka)));
+    let store_hit = rs.iter().copied().find(|(_, a)| *a == Act::Store);
+    let store_hv = store_hit.map_or(0.0, |(_, sa)| crate::anim::hv(1_000_002, hot(sa)));
+    let me = rs.iter().copied().find(|(_, a)| matches!(a, Act::Settings(_)));
+    let me_hv = me.map_or(0.0, |(_, a)| crate::anim::hv(1_000_003, hot(a)));
 
     // Snapshot favorite and visible app metadata in a single lock so paint never re-locks APPS.
     let (fav_items, row_items) = {
@@ -241,27 +251,47 @@ pub(super) unsafe fn mac_start(
         (favs, rows)
     };
 
+    // Precompute smooth hover curves for links and power buttons so Pass 1 and Pass 2 stay in lockstep.
+    let link_hvs: Vec<(RECT, u8, f32)> = if links_on() {
+        rs.iter()
+            .filter_map(|&(rc, a)| match a {
+                Act::Link(i) => Some((rc, i, crate::anim::hv(1_000_200 + i as i32, hot(a)))),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let power_hvs: Vec<(RECT, u8, f32)> = rs
+        .iter()
+        .filter_map(|&(rc, a)| match a {
+            Act::Power(p) => Some((rc, p, crate::anim::hv(1_000_400 + p as i32, hot(a)))),
+            _ => None,
+        })
+        .collect();
+
     // ── Pass 1: Pure DIB fills, washes, hairlines, avatar & non-blocking cached icons (0 D2D syncs) ──
     if show_search {
-        if let Some((kr, ka)) = rs.iter().copied().find(|(_, a)| *a == Act::Keyboard) {
-            crate::mac::wash(dc, kr, if hot(ka) { 0.1 } else { 0.0 }, sc(8));
+        if let Some((kr, _)) = kb_hit {
+            crate::mac::wash(dc, kr, 0.11 * kb_hv, sc(8));
         }
         fill(dc, r(0, 66 - 4, w, 66 - 4 + 1), line, 0);
     }
-    let store_hit = rs.iter().copied().find(|(_, a)| *a == Act::Store);
-    if let Some((sr, sa)) = store_hit {
+    if let Some((sr, _)) = store_hit {
         let sr = RECT { top: sr.top + sc(4), bottom: sr.bottom - sc(4), ..sr };
-        crate::mac::wash(dc, sr, if hot(sa) { 0.08 } else { 0.0 }, sc(10));
+        crate::mac::wash(dc, sr, 0.09 * store_hv, sc(10));
         let tile = RECT { left: sr.left + sc(10), top: (sr.top + sr.bottom) / 2 - sc(14), right: sr.left + sc(38), bottom: (sr.top + sr.bottom) / 2 + sc(14) };
         fill(dc, tile, pal().accent, sc(14));
     }
     if show_fav {
-        for (rc, a, _, path) in &fav_items {
-            crate::mac::wash(dc, *rc, if hot(*a) { 0.09 } else { 0.0 }, sc(14));
+        for (idx, (rc, a, _, path)) in fav_items.iter().enumerate() {
+            let t = crate::anim::hv(1_000_100 + idx as i32, hot(*a));
+            crate::mac::wash(dc, *rc, 0.10 * t, sc(14));
             let ic = super::cached_icon(path, fav_load_px);
             if !ic.is_null() {
+                let lift = if motion_on { sc(2) as f32 * t } else { 0.0 };
                 let cx = (rc.left + rc.right) as f32 * 0.5;
-                let cy = (rc.top + sc(8)) as f32 + fav_sz as f32 * 0.5;
+                let cy = (rc.top + sc(8)) as f32 + fav_sz as f32 * 0.5 - lift;
                 if !crate::icon_hq::draw_scaled(dc, ic, cx, cy, fav_sz as f32, 0.0, None, true) {
                     crate::mac::draw_icon(dc, ic, cx - fav_sz as f32 * 0.5, cy - fav_sz as f32 * 0.5, fav_sz as f32, 0.0);
                 }
@@ -273,20 +303,34 @@ pub(super) unsafe fn mac_start(
     if links_on() {
         let side = w - SIDE_W;
         fill(dc, r(side - 5, fav_y() + fav_h() + 12, side - 4, h - 64 - 12), line, 0);
-        for (rc, a) in &rs {
-            let Act::Link(_) = *a else { continue };
-            let rc = RECT { top: rc.top + sc(1), bottom: rc.bottom - sc(1), ..*rc };
-            crate::mac::wash(dc, rc, if hot(*a) { 0.08 } else { 0.0 }, sc(8));
+        for &(rc, _, t) in &link_hvs {
+            let rc = RECT { top: rc.top + sc(1), bottom: rc.bottom - sc(1), ..rc };
+            crate::mac::wash(dc, rc, 0.09 * t, sc(8));
         }
     }
-    for (raw_rc, a, i, _, path_str, path) in &row_items {
-        if q.is_empty() && *i > top && (*i == seg.at || *i == seg.at + seg.n) {
-            fill(dc, RECT { left: raw_rc.left + sc(10), top: raw_rc.top, right: raw_rc.right - sc(10), bottom: raw_rc.top + sc(1).max(1) }, line, 0);
-        }
+    // Gliding spring selection pill behind the active app row (snaps on open/query/scroll, glides on arrow keys).
+    thread_local! {
+        static SEL_PILL: Cell<(rustdows_common::spring::Spring, u64, u64, bool)> = const { Cell::new((rustdows_common::spring::Spring::new(0.0), 0, 0, false)) };
+    }
+    let chosen_row = row_items.iter().find(|(_, _, i, _, _, _)| *i == sel && !lead);
+    if let Some((raw_rc, _, _, _, _, path)) = chosen_row {
         let rc = RECT { top: raw_rc.top + sc(2), bottom: raw_rc.bottom - sc(2), ..*raw_rc };
-        let chosen = *i == sel && !lead;
+        let snap_gen = T0.get() ^ (QUERY_GEN.get().wrapping_mul(0x9E37_79B9)) ^ ((top as u64) << 12) ^ ((FH.get() as u64) << 3);
+        let now = now_us();
+        let (mut sp, last, prev_gen, active) = SEL_PILL.get();
+        let target_y = rc.top as f32;
+        if !motion_on || !active || prev_gen != snap_gen {
+            sp.snap(target_y);
+        } else {
+            sp.set_target(target_y);
+            let dt = if last == 0 { 0.005 } else { now.saturating_sub(last).min(50_000) as f32 / 1_000_000.0 };
+            if sp.step(dt, rustdows_common::spring::SpringParams::SNAPPY) {
+                BUSY.set(true);
+            }
+        }
+        SEL_PILL.set((sp, now, snap_gen, true));
         let pulse = JUST.with_borrow(|j| {
-            if !rustdows_common::motion::enabled() {
+            if !motion_on {
                 return 0.0;
             }
             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
@@ -295,10 +339,32 @@ pub(super) unsafe fn mac_start(
         if pulse > 0.0 {
             BUSY.set(true);
         }
-        if chosen {
-            fill(dc, rc, mix(pal().accent, white, 0.25 * pulse), sc(12));
-        } else {
-            crate::mac::wash(dc, rc, if hot(*a) { 0.07 } else { 0.0 } + 0.2 * pulse, sc(12));
+        let pill_top = sp.value.round() as i32;
+        let pill_h = rc.bottom - rc.top;
+        fill(dc, RECT { left: rc.left, top: pill_top, right: rc.right, bottom: pill_top + pill_h }, mix(pal().accent, white, 0.25 * pulse), sc(12));
+    } else {
+        let (sp, last, prev_gen, _) = SEL_PILL.get();
+        SEL_PILL.set((sp, last, prev_gen, false));
+    }
+    for (vis_idx, (raw_rc, a, i, _, path_str, path)) in row_items.iter().enumerate() {
+        if q.is_empty() && *i > top && (*i == seg.at || *i == seg.at + seg.n) {
+            fill(dc, RECT { left: raw_rc.left + sc(10), top: raw_rc.top, right: raw_rc.right - sc(10), bottom: raw_rc.top + sc(1).max(1) }, line, 0);
+        }
+        let rc = RECT { top: raw_rc.top + sc(2), bottom: raw_rc.bottom - sc(2), ..*raw_rc };
+        let chosen = *i == sel && !lead;
+        let pulse = JUST.with_borrow(|j| {
+            if !motion_on {
+                return 0.0;
+            }
+            let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
+            if age < 1.0 && !j.0.is_empty() && *path == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
+        });
+        if pulse > 0.0 {
+            BUSY.set(true);
+        }
+        if !chosen {
+            let t = crate::anim::hv(1_000_300 + vis_idx as i32, hot(*a));
+            crate::mac::wash(dc, rc, 0.08 * t + 0.2 * pulse, sc(12));
         }
         if !path_str.starts_with(GROUP) {
             let icon = RECT { left: rc.left + sc(10), top: (rc.top + rc.bottom) / 2 - sc(12), right: rc.left + sc(34), bottom: (rc.top + rc.bottom) / 2 + sc(12) };
@@ -317,13 +383,12 @@ pub(super) unsafe fn mac_start(
         crate::mac::fill_round(dc, thumb.left as f32, thumb.top as f32, (thumb.right - thumb.left) as f32, (thumb.bottom - thumb.top) as f32, (thumb.right - thumb.left) as f32 * 0.5, pal().text, alpha);
     }
     fill(dc, r(0, h - 64, w, h - 63), line, 0);
-    for (rc, a) in &rs {
-        let Act::Power(p) = *a else { continue };
+    for &(rc, p, t) in &power_hvs {
         let armed = CONFIRM.get() == p as i32;
         if armed {
-            fill(dc, *rc, BAD, sc(10));
+            fill(dc, rc, BAD, sc(10));
         } else {
-            crate::mac::wash(dc, *rc, if hot(*a) { 0.1 } else { 0.0 }, sc(10));
+            crate::mac::wash(dc, rc, 0.12 * t, sc(10));
         }
         if update && matches!(p, 2 | 3) && !armed {
             let d = sc(6) as f32;
@@ -344,9 +409,8 @@ pub(super) unsafe fn mac_start(
             None => String::new(),
         },
     };
-    let me = rs.iter().copied().find(|(_, a)| matches!(a, Act::Settings(_)));
-    if let Some((rc, a)) = me {
-        crate::mac::wash(dc, rc, if hot(a) && hint.is_empty() { 0.08 } else { 0.0 }, sc(12));
+    if let Some((rc, _)) = me {
+        crate::mac::wash(dc, rc, if hint.is_empty() { 0.09 * me_hv } else { 0.0 }, sc(12));
     }
     let (ax, ay, d) = (sc(20), sc(h - 32) - sc(14), sc(28));
     let has_avatar = crate::mac::draw_avatar(dc, ax as f32, ay as f32, d as f32);
@@ -360,9 +424,9 @@ pub(super) unsafe fn mac_start(
         if show_search {
             SelectObject(dc, f_search_glyph);
             text(dc, "\u{E721}", r(18, 18, 50, 58), pal().dim, DT_CENTER);
-            if let Some((kr, ka)) = rs.iter().copied().find(|(_, a)| *a == Act::Keyboard) {
+            if let Some((kr, _)) = kb_hit {
                 SelectObject(dc, f_gs);
-                text(dc, "\u{E765}", kr, if hot(ka) { pal().text } else { mix(pal().dim, pal().bg, 0.3) }, DT_CENTER);
+                text(dc, "\u{E765}", kr, mix(mix(pal().dim, pal().bg, 0.3), pal().text, kb_hv), DT_CENTER);
             }
         }
         if let Some((sr, _)) = store_hit {
@@ -406,14 +470,13 @@ pub(super) unsafe fn mac_start(
             text(dc, cap, r(24, list_y() - cap_h() + 4, w - 24, list_y() - 2), pal().dim, DT_LEFT);
         }
         if links_on() {
-            for (rc, a) in &rs {
-                let Act::Link(i) = *a else { continue };
+            for &(rc, i, t) in &link_hvs {
                 let Some(&(glyph, ru, en, ja, pt, zh, _)) = i18n::style::START_LINKS.get(i as usize) else { continue };
-                let rc = RECT { top: rc.top + sc(1), bottom: rc.bottom - sc(1), ..*rc };
+                let rc = RECT { top: rc.top + sc(1), bottom: rc.bottom - sc(1), ..rc };
                 SelectObject(dc, f_link_glyph);
-                text(dc, glyph, RECT { left: rc.left + sc(6), right: rc.left + sc(28), ..rc }, if hot(*a) { pal().text } else { mix(pal().text, pal().dim, 0.6) }, DT_CENTER);
+                text(dc, glyph, RECT { left: rc.left + sc(6), right: rc.left + sc(28), ..rc }, mix(mix(pal().text, pal().dim, 0.6), pal().text, t), DT_CENTER);
                 SelectObject(dc, f_small);
-                text(dc, rustdows_common::tables::extra(en, t!(ru, en, ja: ja, pt: pt, zh: zh)), RECT { left: rc.left + sc(34), right: rc.right - sc(4), ..rc }, if hot(*a) { pal().text } else { mix(pal().text, pal().dim, 0.25) }, DT_LEFT | DT_END_ELLIPSIS);
+                text(dc, rustdows_common::tables::extra(en, t!(ru, en, ja: ja, pt: pt, zh: zh)), RECT { left: rc.left + sc(34), right: rc.right - sc(4), ..rc }, mix(mix(pal().text, pal().dim, 0.25), pal().text, t), DT_LEFT | DT_END_ELLIPSIS);
             }
         }
         for (raw_rc, _, i, name, path_str, _) in &row_items {
@@ -435,11 +498,10 @@ pub(super) unsafe fn mac_start(
                 text(dc, kind, RECT { left: rc.right - tag, top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, if chosen { mix(white, pal().accent, 0.25) } else if fresh { pal().accent } else { pal().dim }, DT_RIGHT);
             }
         }
-        for (rc, a) in &rs {
-            let Act::Power(p) = *a else { continue };
+        for &(rc, p, t) in &power_hvs {
             let armed = CONFIRM.get() == p as i32;
             SelectObject(dc, f_glyph);
-            text(dc, power_face(p).0, *rc, if armed { white } else if hot(*a) { pal().text } else { pal().dim }, DT_CENTER);
+            text(dc, power_face(p).0, rc, if armed { white } else { mix(pal().dim, pal().text, t) }, DT_CENTER);
         }
         if !has_avatar {
             SelectObject(dc, f_gs);
@@ -451,12 +513,12 @@ pub(super) unsafe fn mac_start(
         text(dc, &who, r(58, h - 52, w - 16 - 44 * power_order().len() as i32 - 8, h - 12), if named { pal().text } else { pal().dim }, DT_LEFT | DT_END_ELLIPSIS);
     }
 
-    // ── Pass 3: Search query + caret (drawn after batch commits so caret DIB fill sits cleanly on top) ──
+    // ── Pass 3: Search query + breathing caret (clean +7 px clearance before placeholder) ──
     if show_search {
         SelectObject(dc, f_search);
         let field = r(58, 18, w - 64, 58);
         if !ime::paint(dc, &q, field) {
-            text(dc, t!("Поиск приложений", "Search apps", ja: "アプリを検索", pt: "Pesquisar apps", zh: "搜索应用", tr: "Uygulamalarda ara", tw: "搜尋應用程式", uk: "Пошук програм"), field, mix(pal().dim, pal().bg, 0.2), DT_LEFT);
+            text(dc, t!("Поиск приложений", "Search apps", ja: "アプリを検索", pt: "Pesquisar apps", zh: "搜索应用", tr: "Uygulamalarda ara", tw: "搜尋應用程式", uk: "Пошук програм"), RECT { left: field.left + sc(7), ..field }, mix(pal().dim, pal().bg, 0.2), DT_LEFT);
         }
         SelectObject(dc, f_txt);
     }

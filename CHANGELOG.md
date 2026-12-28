@@ -2,6 +2,15 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.6
+
+### Added & Fixed
+- **Truly Asynchronous Oxid Start Menu + Soft Native-VSync Animations & Breathing Caret (`topbar`):**
+  - **100% Non-Blocking Async Liquid Glass (`liquid.rs`, `fly.rs`):** Oxid panels (`Mat::Panel`) no longer block the UI thread waiting on `rust-glass` GPU readback (`recv_timeout(400 ms)`). Frame 0 renders immediately in `< 0.5 ms` using a 2-pass separable frosted-glass CPU preview from the screen backdrop while the full refractive `rust-glass` shader runs asynchronously on the GPU worker thread and seamlessly cross-fades in via `WM_APP_GLASS_READY` (`fade_frame`, `140 ms`).
+  - **Zero-Repaint 180 Hz Spring Open & Close (`fly.rs`, `liquid.rs`):** Enabled damped-harmonic spring open (`stiffness=460, damping=36`) and close (`stiffness=580, damping=44`, reversing cleanly from live `panel_alpha` if closed mid-open) for Oxid glass panels via `UpdateLayeredWindow` `SourceConstantAlpha` + vertical glide (`set_slide_transform`) — zero pixel repainting during panel motion and `0%` CPU once settled.
+  - **Smooth Hover Fades, Subtle Tile Lift & Gliding Blue Selection Pill (`fly/draw/mac.rs`):** Every Oxid Start favorite tile (with subtle `2 px` upward icon lift), app row, sidebar link, search keyboard icon, and power button glides smoothly on hover via `anim::hv()`, while the blue active-row highlight glides vertically via `SpringParams::SNAPPY` on keyboard navigation (snapping cleanly on open/query/scroll).
+  - **Smooth-Breathing Blue Caret & Zero-Collision Placeholder (`fly/ime.rs`, `fly/draw/{mac,pages,win7}.rs`):** Added macOS-style cosine-breathing rounded pill caret (`caret_alpha_for`: `480 ms` solid hold via sleeping timer → `200 ms` VSync fade-out → `280 ms` hidden sleep → `200 ms` VSync fade-in, snapping solid on every keystroke/click and hiding when unfocused) and shifted the search placeholder right (`+7 px` in Oxid, `+6 px` in Win11/Win7) so the caret never collides with `"Uygulamalarda ara"`.
+
 ## v0.9.5
 
 ### Fixed

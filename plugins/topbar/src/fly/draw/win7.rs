@@ -249,7 +249,7 @@ pub(crate) unsafe fn paint_start_win7(dc: HDC, _k: Kind, w: i32, h: i32, f_txt: 
         SelectObject(dc, f_txt);
         let field = RECT { left: sr.left + sc(52), top: sr.top, right: sr.right - sc(KEYBOARD_W), bottom: sr.bottom };
         if !ime::paint(dc, &q, field) {
-            text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用", cs: "Vyhledejte aplikace", es: "Escribe para buscar aplicaciones", de: "Zum Suchen nach Apps tippen", fr: "Saisissez du texte pour rechercher des applications", tr: "Uygulama aramak için yaz", tw: "輸入以搜尋應用程式", ko: "앱 검색", uk: "Введіть для пошуку програм"), field, p.dim, DT_LEFT | DT_VCENTER);
+            text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用", cs: "Vyhledejte aplikace", es: "Escribe para buscar aplicaciones", de: "Zum Suchen nach Apps tippen", fr: "Saisissez du texte pour rechercher des applications", tr: "Uygulama aramak için yaz", tw: "輸入以搜尋應用程式", ko: "앱 검색", uk: "Введіть для пошуку програм"), RECT { left: field.left + sc(6), ..field }, p.dim, DT_LEFT | DT_VCENTER);
         }
         let kr = keyboard_rect(h);
         glow(dc, 1_009_900, search_hot, sr, field_base, p.hover, sc(8));

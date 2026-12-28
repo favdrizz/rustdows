@@ -904,12 +904,15 @@ pub fn close() {
             GHOST.set((h, now_us(), FIN.get()));
             KillTimer(h, 1);
             KillTimer(h, 2);
+            KillTimer(h, ime::SEARCH_CARET_TIMER);
             vsync::cancel(vsync::Slot::FlyAnim);
             vsync::cancel(vsync::Slot::FlyPaint);
             vsync::request(h, vsync::Slot::FlyGhost);
         } else {
+            KillTimer(h, ime::SEARCH_CARET_TIMER);
             vsync::cancel(vsync::Slot::FlyAnim);
             vsync::cancel(vsync::Slot::FlyPaint);
+            crate::liquid::forget(h);
             DestroyWindow(h); // with Windows' animation effects off there is no fade-out
         }
     }
@@ -925,8 +928,14 @@ unsafe fn kill_ghost() {
     vsync::cancel(vsync::Slot::FlyGhost);
     let (g, _, _) = GHOST.replace((null_mut(), 0, (0, 0)));
     if !g.is_null() {
+        crate::liquid::forget(g);
         DestroyWindow(g);
     }
+}
+
+fn fly_open_alpha(p: f32) -> u8 {
+    let f = crate::anim::ease_cubic_out((p.clamp(0.0, 1.0) / 0.72).min(1.0));
+    (f * 255.0).round().clamp(1.0, 255.0) as u8
 }
 
 fn opening_opacity(now: u64) -> f32 {
@@ -951,32 +960,48 @@ unsafe fn anim_step(hw: HWND) {
             kill_ghost();
         } else if hw == FH.get() {
             let (x, y) = FIN.get();
-            if !crate::mac() && !style().fluent_acrylic() {
-                SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+            if crate::mac() {
+                crate::liquid::set_panel_alpha(hw, 255);
+                if !crate::liquid::set_slide_transform(hw, x, y, 255) {
+                    SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            } else {
+                if !style().fluent_acrylic() {
+                    SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+                }
+                SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             vsync::cancel(vsync::Slot::FlyAnim);
         } else {
             vsync::cancel(vsync::Slot::FlyAnim);
         }
         return;
     }
+    let dir = if FIN_TOP.get() { -1 } else { 1 };
     if hw == g {
         let (mut sp, last, id) = CLOSE_SPR.get();
         if id != g as isize {
-            sp = rustdows_common::spring::Spring::new(1.0);
+            let start_p = if crate::mac() { (crate::liquid::panel_alpha(g) as f32 / 255.0).clamp(0.05, 1.0) } else { 1.0 };
+            sp = rustdows_common::spring::Spring::new(start_p);
             sp.set_target(0.0);
         }
         let dt = if last == 0 || id != g as isize { 0.005 } else { now.saturating_sub(last).min(50_000) as f32 / 1_000_000.0 };
-        let close_p = rustdows_common::spring::SpringParams { stiffness: 560.0, damping: 42.0, rest_eps: 0.015, vel_eps: 0.05 };
+        let close_p = rustdows_common::spring::SpringParams { stiffness: 580.0, damping: 44.0, rest_eps: 0.015, vel_eps: 0.05 };
         let moving = sp.step(dt, close_p);
         CLOSE_SPR.set((sp, now, g as isize));
         let p = sp.value.clamp(0.0, 1.0);
-        if !crate::mac() && !style().fluent_acrylic() {
-            SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
+        let alpha = (p * 255.0).round().clamp(0.0, 255.0) as u8;
+        let dy = ((1.0 - p) * sc(10) as f32).round() as i32 * dir;
+        if crate::mac() {
+            if !crate::liquid::set_slide_transform(hw, gpos.0, gpos.1 + dy, alpha) {
+                SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        } else {
+            if !style().fluent_acrylic() {
+                SetLayeredWindowAttributes(hw, 0, alpha, LWA_ALPHA);
+            }
+            SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        let dy = ((1.0 - p) * sc(10) as f32).round() as i32;
-        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if !moving {
             CLOSE_SPR.set((rustdows_common::spring::Spring::new(1.0), 0, 0));
             kill_ghost();
@@ -988,17 +1013,29 @@ unsafe fn anim_step(hw: HWND) {
             sp.set_target(1.0);
         }
         let dt = if last == 0 || id != hw as isize || last < T0.get() { 0.005 } else { now.saturating_sub(last).min(50_000) as f32 / 1_000_000.0 };
-        let moving = sp.step(dt, rustdows_common::spring::SpringParams::SNAPPY);
+        let open_p = if crate::mac() {
+            rustdows_common::spring::SpringParams { stiffness: 460.0, damping: 36.0, rest_eps: 0.001, vel_eps: 0.01 }
+        } else {
+            rustdows_common::spring::SpringParams::SNAPPY
+        };
+        let moving = sp.step(dt, open_p);
         OPEN_SPR.set((sp, now, hw as isize));
         let p = sp.value.clamp(0.0, 1.0);
-        if !crate::mac() && !style().fluent_acrylic() {
-            SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
-        }
+        let alpha = if moving { fly_open_alpha(p) } else { 255 };
         let (x, y) = FIN.get();
-        let dy = ((1.0 - sp.value) * sc(12) as f32).round() as i32;
-        SetWindowPos(hw, null_mut(), x, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let dy = if moving { ((1.0 - sp.value) * sc(14) as f32).round() as i32 * dir } else { 0 };
+        if crate::mac() {
+            crate::liquid::set_panel_alpha(hw, alpha);
+            if !crate::liquid::set_slide_transform(hw, x, y + dy, alpha) {
+                SetWindowPos(hw, null_mut(), x, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        } else {
+            if !style().fluent_acrylic() {
+                SetLayeredWindowAttributes(hw, 0, alpha, LWA_ALPHA);
+            }
+            SetWindowPos(hw, null_mut(), x, y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if !moving {
-            SetWindowPos(hw, null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             vsync::cancel(vsync::Slot::FlyAnim);
         }
     } else {
@@ -1377,11 +1414,10 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         let (sys_bx, sys_bw) = crate::bar_x_w();
         let quiet = PREVIEW.load(Relaxed) && crate::liquid::PICTURE.get().is_some(); // drawn into a picture, not shown
         let class = wide("topbar_fly");
-        // the macOS style: glass, so not layered (DWM blurs only behind plain windows), and no fade: it is there at once
-            let glass = crate::mac();
+        // Soft native-VSync spring slide+fade for every panel (including Oxid Liquid Glass via DWM ULW alpha).
+        let glass = crate::mac();
         let fluent = style().fluent_acrylic();
-        // with Windows' animation effects off the flyout is there opaque at its place at once
-        let animate = !glass && rustdows_common::motion::enabled();
+        let animate = !quiet && rustdows_common::motion::enabled();
         let use_dwm = glass || fluent;
         // Compute geometry and create the flyout in PER_MONITOR_AWARE_V2 at the main bar monitor's live DPI:
         // topbar is system-DPI-aware, so after a live display-scale change barmon::rect() is virtualized while
@@ -1419,7 +1455,9 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
             } else {
                 (bar_top_y - if w7 { 0 } else { sc(8) } - h).max(mt + sc(8))
             };
-            let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if use_dwm { 0 } else { WS_EX_LAYERED }, class.as_ptr(), null(), WS_POPUP, x, if animate { fy + sc(10) } else { fy }, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            let dir = if at_top() { -1 } else { 1 };
+            let start_y = if animate { fy + sc(14) * dir } else { fy };
+            let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if use_dwm { 0 } else { WS_EX_LAYERED }, class.as_ptr(), null(), WS_POPUP, x, start_y, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
             if hw.is_null() { return null_mut(); }
             if quiet {
                 // nothing of it is on screen: the pointer and its wheel go to what is under it
@@ -1482,10 +1520,18 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
             T0.set(now_us()); // start the fade with the complete list
         }
         if k == Kind::Start || k == Kind::Tools || glass || fluent {
-            // The fade changes only opacity and position. Draw Start before it begins.
-            // Glass: a layered window gets no paint message for being shown, so every panel but Start stayed empty
-            // until its once-a-second refresh came round: up to a second of nothing after the click.
+            // Paint frame 0 cleanly before the spring begins: for Oxid glass, sample the backdrop at the final
+            // resting spot (FIN) and start at alpha 1/255 so the 180 Hz spring glides+fades in without popping.
+            if glass && animate {
+                crate::liquid::home(Some(FIN.get()));
+                crate::liquid::set_panel_alpha(hw, 1);
+            } else if glass {
+                crate::liquid::set_panel_alpha(hw, 255);
+            }
             RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+            if glass && animate {
+                crate::liquid::home(None);
+            }
         }
         if !quiet && k == Kind::Start && (GetForegroundWindow() != hw || GetFocus() != hw) {
             force_fg(hw);
@@ -2061,6 +2107,12 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             rustdows_common::fg::take_foreground(hw);
             return 0;
         }
+        msg if msg == crate::liquid::WM_APP_GLASS_READY => {
+            if crate::liquid::apply_ready_panel(hw) {
+                InvalidateRect(hw, null(), 0);
+            }
+            return 0;
+        }
         READS_READY => deliver_reads(hw, k),
         WIFI_CHANGED if matches!(k, Kind::Quick | Kind::Wifi) => networks_changed(),
         BT_CHANGED if k == Kind::Bt => bt_devices_changed(),
@@ -2185,6 +2237,10 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             CARET_ON.set(!CARET_ON.get());
             InvalidateRect(hw, null(), 0);
         }
+        WM_TIMER if wp == ime::SEARCH_CARET_TIMER => {
+            KillTimer(hw, ime::SEARCH_CARET_TIMER);
+            InvalidateRect(hw, null(), 0);
+        }
         WM_TIMER => {
             if k == Kind::Cal {
                 crate::notif::refresh();
@@ -2261,6 +2317,9 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         WM_LBUTTONDOWN => {
+            if k == Kind::Start {
+                ime::touch_caret();
+            }
             if k == Kind::Start && !PREVIEW.load(Relaxed) {
                 if GetForegroundWindow() != hw {
                     force_fg(hw);
@@ -2531,6 +2590,7 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if ime::composing() {
                 return DefWindowProcW(hw, msg, wp, lp);
             }
+            ime::touch_caret();
             if ime::query_key(wp as u16) {
                 CHOSEN.set(false);
                 query_changed(hw);
@@ -2605,6 +2665,7 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     return 0;
                 }
             } else if k == Kind::Start {
+                ime::touch_caret();
                 if c == 13 {
                     if style() == i18n::style::Style::Win7 && POWER_MENU.get() {
                         POWER_MENU.set(false); // Enter closes the power menu, it does not launch a row behind it
@@ -2730,11 +2791,20 @@ mod group_tests {
 mod tests {
     #[test]
     fn flyout_timer_ids_are_distinct() {
-        let mut ids = [1, 2, 3, 6, super::ICON_TIMER, super::RECLAIM_TIMER, super::CARET_TIMER_ID];
+        let mut ids = [1, 2, 3, 6, super::ICON_TIMER, super::RECLAIM_TIMER, super::CARET_TIMER_ID, super::ime::SEARCH_CARET_TIMER];
         ids.sort_unstable();
         for w in ids.windows(2) {
             assert_ne!(w[0], w[1], "duplicate flyout timer id {}", w[0]);
         }
+    }
+
+    #[test]
+    fn fly_open_alpha_curves_smoothly_to_opaque() {
+        assert_eq!(super::fly_open_alpha(0.0), 1);
+        let mid = super::fly_open_alpha(0.36);
+        assert!(mid > 150 && mid < 250, "mid={mid}");
+        assert_eq!(super::fly_open_alpha(0.72), 255);
+        assert_eq!(super::fly_open_alpha(1.0), 255);
     }
 
     #[test]
