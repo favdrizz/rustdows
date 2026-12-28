@@ -645,16 +645,13 @@ impl EncoderHandle {
                             if write_err.is_some() || n <= last_video_n {
                                 continue;
                             }
-                            // Fill small transient hitches (up to 4 ticks) with consecutive timestamps
-                            // so Windows MP4 sink stays strictly A/V synchronized.
-                            let gap = n - last_video_n;
-                            let start_k = if gap <= 4 { last_video_n + 1 } else { n };
-                            for k in start_k..=n {
-                                if let Err(e) = out.frame_on_gpu(&tex.0, k) {
-                                    failed_w.store(true, Relaxed);
-                                    write_err = Some(e);
-                                    break;
-                                }
+                            // Encode each captured frame ONCE at its true presentation timestamp `n` (native MP4 VFR):
+                            // never re-encode duplicate copies after a dropped frame so integrated / mid-range GPUs
+                            // self-pace effortlessly under heavy game load without encoder queue snowballing.
+                            if let Err(e) = out.frame_on_gpu(&tex.0, n) {
+                                failed_w.store(true, Relaxed);
+                                write_err = Some(e);
+                                continue;
                             }
                             last_video_n = n;
                         }
@@ -663,14 +660,10 @@ impl EncoderHandle {
                             if write_err.is_some() || n <= last_video_n {
                                 continue;
                             }
-                            let gap = n - last_video_n;
-                            let start_k = if gap <= 4 { last_video_n + 1 } else { n };
-                            for k in start_k..=n {
-                                if let Err(e) = out.frame(&px, k) {
-                                    failed_w.store(true, Relaxed);
-                                    write_err = Some(e);
-                                    break;
-                                }
+                            if let Err(e) = out.frame(&px, n) {
+                                failed_w.store(true, Relaxed);
+                                write_err = Some(e);
+                                continue;
                             }
                             last_video_n = n;
                         }

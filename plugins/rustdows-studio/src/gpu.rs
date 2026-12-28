@@ -5,7 +5,10 @@ use windows::{
     Win32::{
         Foundation::RECT,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+            Direct3D::{
+                D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
+                D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+            },
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
@@ -213,21 +216,52 @@ impl DxgiMonitorDup {
     }
 }
 
-unsafe fn output_of(r: Rt) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
+/// Finds the DXGI adapter and output that drive the monitor containing `r`'s center point.
+/// Works across multi-GPU desktops and hybrid Intel/AMD + NVIDIA Optimus gaming laptops.
+pub(super) unsafe fn adapter_for_rect(r: Rt) -> Option<IDXGIAdapter1> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+    let cx = (r.0 + r.2) / 2;
+    let cy = (r.1 + r.3) / 2;
     for a in 0.. {
-        let adapter = factory.EnumAdapters1(a).ok()?;
+        let Ok(adapter) = factory.EnumAdapters1(a) else { break };
         for o in 0.. {
             let Ok(output) = adapter.EnumOutputs(o) else { break };
             let Ok(d) = output.GetDesc() else { continue };
             let m = d.DesktopCoordinates;
-            if r.0 >= m.left && r.1 >= m.top && r.2 <= m.right && r.3 <= m.bottom {
-                let upright = d.Rotation == DXGI_MODE_ROTATION_IDENTITY || d.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
-                return if upright { Some((adapter, output.cast().ok()?, m)) } else { None };
+            if cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom {
+                return Some(adapter);
             }
         }
     }
     None
+}
+
+unsafe fn output_of(r: Rt) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+    let cx = (r.0 + r.2) / 2;
+    let cy = (r.1 + r.3) / 2;
+    let mut center_match = None;
+    for a in 0.. {
+        let Ok(adapter) = factory.EnumAdapters1(a) else { break };
+        for o in 0.. {
+            let Ok(output) = adapter.EnumOutputs(o) else { break };
+            let Ok(d) = output.GetDesc() else { continue };
+            let m = d.DesktopCoordinates;
+            let upright = d.Rotation == DXGI_MODE_ROTATION_IDENTITY || d.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
+            if !upright {
+                continue;
+            }
+            if r.0 >= m.left && r.1 >= m.top && r.2 <= m.right && r.3 <= m.bottom {
+                return Some((adapter, output.cast().ok()?, m));
+            }
+            if center_match.is_none() && cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom
+                && let Ok(out1) = output.cast::<IDXGIOutput1>()
+            {
+                center_match = Some((adapter.clone(), out1, m));
+            }
+        }
+    }
+    center_match
 }
 
 pub(super) unsafe fn create_device(adapter: Option<&IDXGIAdapter1>) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
@@ -248,19 +282,33 @@ pub(super) unsafe fn create_device(adapter: Option<&IDXGIAdapter1>) -> Option<(I
         *mut Option<ID3D11DeviceContext>,
     ) -> windows::core::HRESULT;
     let create: Create = std::mem::transmute(GetProcAddress(dll, c"D3D11CreateDevice".as_ptr().cast())?);
-    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    let level = D3D_FEATURE_LEVEL_11_0.0;
-    let (mut device, mut ctx) = (None, None);
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1.0,
+        D3D_FEATURE_LEVEL_11_0.0,
+        D3D_FEATURE_LEVEL_10_1.0,
+        D3D_FEATURE_LEVEL_10_0.0,
+    ];
     let (raw_adapter, drv) = match adapter {
         Some(a) => (a.as_raw(), D3D_DRIVER_TYPE_UNKNOWN.0),
         None => (std::ptr::null_mut(), D3D_DRIVER_TYPE_HARDWARE.0),
     };
-    create(raw_adapter, drv, 0, flags.0, &level, 1, D3D11_SDK_VERSION, &mut device, std::ptr::null_mut(), &mut ctx).ok().ok()?;
-    let (device, ctx) = (device?, ctx?);
-    if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
-        let _ = mt.SetMultithreadProtected(true);
+    // Try with VIDEO_SUPPORT first (hardware VideoProcessor scaler), falling back to plain BGRA_SUPPORT
+    // for older integrated GPUs / WDDM drivers that refuse D3D11_CREATE_DEVICE_VIDEO_SUPPORT.
+    for flags in [
+        (D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT).0,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+    ] {
+        let (mut device, mut ctx) = (None, None);
+        if create(raw_adapter, drv, 0, flags, levels.as_ptr(), levels.len() as u32, D3D11_SDK_VERSION, &mut device, std::ptr::null_mut(), &mut ctx).is_ok()
+            && let (Some(device), Some(ctx)) = (device, ctx)
+        {
+            if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            return Some((device, ctx));
+        }
     }
-    Some((device, ctx))
+    None
 }
 
 fn area(x: i32, y: i32, w: i32, h: i32) -> D3D11_BOX {

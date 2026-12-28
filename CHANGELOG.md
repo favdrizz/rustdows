@@ -2,6 +2,17 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.8
+
+### Added & Fixed
+- **Universal Multi-Hardware & Multi-Vendor Compatibility for `Rustdows Studio` (`plugins/rustdows-studio`):**
+  - **Hybrid Gaming Laptop & Older DirectX 10/11 GPU Support (`gpu.rs`, `wgc.rs`):** Added `adapter_for_rect` so dual-GPU Optimus / AMD+NVIDIA laptops always bind D3D11 and `Windows.Graphics.Capture` to the specific adapter driving the target display (keeping `DxgiMonitorDup` scanout fallback working across iGPU+dGPU topologies), added `D3D_FEATURE_LEVEL_11_1 -> 11_0 -> 10_1 -> 10_0` negotiation, and added automatic fallback when older WDDM drivers refuse `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`.
+  - **Vendor-Agnostic Encoder Ladder & Playback-Safe HEVC Check (`mp4.rs`):**
+    - Negotiates `PeakConstrainedVBR (3)` → `UnconstrainedVBR (2)` → `CBR (0)` via `ICodecAPI` across **AMD AMF, Intel QuickSync, NVIDIA, and Qualcomm** hardware MFTs.
+    - Expanded rate negotiation (`encoder_rate_ladder`: `requested -> 240 -> 180 -> 144 -> 120 -> 60 -> 30`) so 4K high-refresh monitors on integrated / older GPUs step down to `4K60` / `4K30` hardware encoding instead of failing, plus automatic **CPU Software H.264 MFT fallback** (`<= 60 FPS`, `<= 28 Mbps`) on VMs / systems without hardware video encoders.
+    - `VideoCodec::AutoHevc` now verifies via `MFTEnumEx` (`system_has_hevc_decoder`) that Windows has an HEVC decoder installed before picking HEVC, falling back automatically to Hardware H.264 High Level 5.2 on stock Windows PCs without HEVC Video Extensions so every recorded clip plays natively everywhere.
+  - **Zero-Snowball Native VFR Pacing on Low/Mid-Range GPUs (`main.rs`):** Removed duplicate texture re-encoding after dropped frames so integrated and mid-range GPUs self-pace cleanly at variable frame rates under heavy game load without encoder queue snowballing while audio remains locked to the master clock.
+
 ## v0.9.7
 
 ### Fixed

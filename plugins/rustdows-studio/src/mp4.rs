@@ -1,17 +1,18 @@
-//! Screen recording: MP4 writer (Hardware HEVC Main / H.264 High Level 5.2 + PeakConstrainedVBR via ICodecAPI
-//! + BT.709 + AAC 192 kbps) through standard Windows Media Foundation. Zero NVIDIA / NVENC DLL dependency.
+//! Screen recording: universal vendor-agnostic MP4 writer (Hardware HEVC Main / H.264 High Level 5.2 across
+//! NVIDIA, AMD AMF, Intel QuickSync, Qualcomm + automatic CPU H.264 software fallback, adaptive VBR via ICodecAPI,
+//! BT.709, and AAC-LC 192 kbps) through standard Windows Media Foundation. Zero vendor SDK dependency.
 use super::{
     cfg::VideoCodec,
     plan::{HZ, h264_level},
 };
-use std::{ffi::c_void, mem::size_of, path::Path, ptr::null_mut};
+use std::{ffi::c_void, mem::size_of, path::Path, ptr::null_mut, sync::OnceLock};
 use windows::{
     Win32::{
         Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::*,
-        System::Variant::VARIANT,
+        System::{Com::CoTaskMemFree, Variant::VARIANT},
     },
-    core::{GUID, HRESULT, Interface, PCWSTR, Result},
+    core::{GUID, HRESULT, IUnknown, Interface, PCWSTR, Result},
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
@@ -44,42 +45,88 @@ fn var_u32(v: u32) -> VARIANT {
 pub(super) struct SendCom<T>(pub(super) T);
 unsafe impl<T> Send for SendCom<T> {}
 
-/// Tunes the hardware MFT encoder for smooth real-time gaming capture without NVENC silicon saturation
-/// or multi-frame B-picture lookahead GPU stalls.
+/// Tunes any hardware MFT video encoder (NVIDIA, AMD AMF, Intel QuickSync, Qualcomm) for smooth real-time
+/// capture without multi-frame B-picture lookahead stalls, negotiating the best supported VBR mode per vendor.
 unsafe fn tune_hardware_encoder(out: &IMFSinkWriter, stream: u32, bitrate_bps: u32, fps: u32) {
     let mut api_raw = null_mut();
     if out.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut api_raw).is_err() || api_raw.is_null() {
         return;
     }
     let api = ICodecAPI::from_raw(api_raw);
-    let set_if_ok = |key: &GUID, val: VARIANT| -> bool {
-        let modifiable = api.IsModifiable(key).is_ok();
-        if modifiable {
-            api.SetValue(key, &val).is_ok()
-        } else {
-            api.SetValue(key, &val).is_ok()
-        }
-    };
-    // Zero B-frames eliminates reorder/lookahead texture holding so GPU RingPool never stalls NVENC.
+    let set_if_ok = |key: &GUID, val: VARIANT| -> bool { api.SetValue(key, &val).is_ok() };
+    // Zero B-frames eliminates reorder/lookahead texture holding across all vendors so RingPool never stalls.
     set_if_ok(&CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0));
-    // Keep WebRTC CBR low-latency spikes off while letting P4 balanced preset encode at <2 ms/frame.
     set_if_ok(&CODECAPI_AVEncCommonLowLatency, var_bool(false));
+    // Balanced 50/100 real-time quality/speed trade-off supported across Intel QSV, AMD AMF, and NVIDIA MFTs.
     set_if_ok(&CODECAPI_AVEncCommonQualityVsSpeed, var_u32(50));
-    // 2-second keyframe interval keeps scrubbing instant and detail crisp.
     set_if_ok(&CODECAPI_AVEncMPVGOPSize, var_u32(fps.max(30) * 2));
-    // PeakConstrainedVBR (3) with 1.35x burst headroom capped at 150 Mbps for smooth NVMe writes & playback.
+    // Vendor-agnostic rate-control negotiation:
+    // 1) PeakConstrainedVBR (3) with 1.35x burst headroom
+    // 2) UnconstrainedVBR (2) for Intel QSV / AMD AMF drivers that refuse PeakConstrainedVBR
+    // 3) MeanBitRate CBR (0) fallback
     let peak = ((bitrate_bps as u64 * 135 / 100).min(150_000_000)) as u32;
     if set_if_ok(&CODECAPI_AVEncCommonRateControlMode, var_u32(3)) {
         set_if_ok(&CODECAPI_AVEncCommonMeanBitRate, var_u32(bitrate_bps));
         set_if_ok(&CODECAPI_AVEncCommonMaxBitRate, var_u32(peak));
+    } else if set_if_ok(&CODECAPI_AVEncCommonRateControlMode, var_u32(2)) {
+        set_if_ok(&CODECAPI_AVEncCommonMeanBitRate, var_u32(bitrate_bps));
     } else {
         set_if_ok(&CODECAPI_AVEncCommonMeanBitRate, var_u32(bitrate_bps));
     }
 }
 
+/// Builds the descending frame-rate negotiation ladder for arbitrary monitors (30..540+ Hz) and GPUs.
+/// Ensures 4K high-refresh displays on integrated / older GPUs step cleanly down to 120 -> 60 -> 30 FPS
+/// hardware encoding instead of failing outright, and caps CPU software fallback to `<= 60 FPS`.
+pub(super) fn encoder_rate_ladder(requested_fps: u32, hardware: bool) -> Vec<u32> {
+    let top = if hardware { requested_fps.clamp(1, 1000) } else { requested_fps.clamp(1, 60) };
+    let mut rates = vec![top];
+    let steps: &[u32] = if hardware { &[240, 180, 144, 120, 60, 30] } else { &[60, 30] };
+    for &r in steps {
+        if r < top && !rates.contains(&r) {
+            rates.push(r);
+        }
+    }
+    rates
+}
+
+/// Checks once whether this Windows PC has an HEVC video decoder MFT installed so `AutoHevc` never
+/// produces an `.mp4` that the user's own PC (or Studio's library thumbnailer) cannot play back.
+unsafe fn system_has_hevc_decoder(plat: *mut c_void) -> bool {
+    static HAS_DEC: OnceLock<bool> = OnceLock::new();
+    *HAS_DEC.get_or_init(|| {
+        type MftEnumExFn = unsafe extern "system" fn(
+            GUID,
+            u32,
+            *const MFT_REGISTER_TYPE_INFO,
+            *const MFT_REGISTER_TYPE_INFO,
+            *mut *mut *mut c_void,
+            *mut u32,
+        ) -> HRESULT;
+        let Some(addr) = GetProcAddress(plat, c"MFTEnumEx".as_ptr().cast()) else { return false };
+        let mft_enum_ex: MftEnumExFn = std::mem::transmute(addr);
+        let in_type = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
+        let flags = (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE).0 as u32;
+        let mut list: *mut *mut c_void = null_mut();
+        let mut count = 0u32;
+        let ok = mft_enum_ex(MFT_CATEGORY_VIDEO_DECODER, flags, &in_type, std::ptr::null(), &mut list, &mut count).is_ok() && count > 0;
+        if !list.is_null() {
+            for i in 0..count as usize {
+                let raw = *list.add(i);
+                if !raw.is_null() {
+                    drop(IUnknown::from_raw(raw));
+                }
+            }
+            CoTaskMemFree(Some(list.cast()));
+        }
+        ok
+    })
+}
+
 type Create = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
 
 pub(super) struct Mf {
+    plat: *mut c_void,
     media_type: Create,
     sample: Create,
     buffer: unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT,
@@ -105,6 +152,7 @@ impl Mf {
         }
         let startup: unsafe extern "system" fn(u32, u32) -> HRESULT = std::mem::transmute(GetProcAddress(plat, c"MFStartup".as_ptr().cast())?);
         let mf = Mf {
+            plat,
             media_type: std::mem::transmute(GetProcAddress(plat, c"MFCreateMediaType".as_ptr().cast())?),
             sample: std::mem::transmute(GetProcAddress(plat, c"MFCreateSample".as_ptr().cast())?),
             buffer: std::mem::transmute(GetProcAddress(plat, c"MFCreateMemoryBuffer".as_ptr().cast())?),
@@ -204,24 +252,37 @@ impl<'a> Mp4<'a> {
         sound: bool,
         gpu: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Mp4<'a>> {
-        let mut rates = vec![fps.max(1)];
-        if fps > 120 {
-            for r in [240u32, 120u32] {
-                if (r <= fps || r == 120) && !rates.contains(&r) {
-                    rates.push(r);
+        let mut last_err = None;
+        if let Some(gpu_mgr) = gpu {
+            let hw_rates = encoder_rate_ladder(fps, true);
+            let try_hevc = codec == VideoCodec::AutoHevc && system_has_hevc_decoder(mf.plat);
+            let codecs: &[bool] = if try_hevc { &[true, false] } else { &[false] };
+            for &hevc in codecs {
+                for &rate in &hw_rates {
+                    let scaled_bps = if rate < fps.max(1) {
+                        ((bitrate_bps as u64 * (rate.max(15) as u64) / (fps.max(15) as u64)).max(6_000_000)) as u32
+                    } else {
+                        bitrate_bps
+                    };
+                    match Self::create_with(mf, path, w, h, rate, scaled_bps, hevc, sound, Some(gpu_mgr)) {
+                        Ok(m) => return Ok(m),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(path);
+                            last_err = Some(e);
+                        }
+                    }
                 }
             }
         }
-        let codecs: &[bool] = if codec == VideoCodec::AutoHevc && gpu.is_some() { &[true, false] } else { &[false] };
-        let mut last_err = None;
-        for &hevc in codecs {
-            for &rate in &rates {
-                match Self::create_with(mf, path, w, h, rate, bitrate_bps, hevc, sound, gpu) {
-                    Ok(m) => return Ok(m),
-                    Err(e) => {
-                        let _ = std::fs::remove_file(path);
-                        last_err = Some(e);
-                    }
+        // Universal CPU software H.264 MFT fallback: guarantees recording works even on PCs/VMs/drivers
+        // with no hardware video encoder MFT while keeping D3D11/WGC frame capture intact.
+        for &rate in &encoder_rate_ladder(fps, false) {
+            let sw_bps = bitrate_bps.min(28_000_000);
+            match Self::create_with(mf, path, w, h, rate, sw_bps, false, sound, None) {
+                Ok(m) => return Ok(m),
+                Err(e) => {
+                    let _ = std::fs::remove_file(path);
+                    last_err = Some(e);
                 }
             }
         }
@@ -409,5 +470,17 @@ mod tests {
         // 3072 frames @ 48 kHz == exact 64.0000 ms (640_000 * 100ns)
         let (t_3072, _) = audio_sample_span(3072, 1024);
         assert_eq!(t_3072, 640_000);
+    }
+
+    #[test]
+    fn encoder_rate_ladder_covers_high_hz_4k_downstep_and_cpu_cap() {
+        assert_eq!(encoder_rate_ladder(360, true), vec![360, 240, 180, 144, 120, 60, 30]);
+        assert_eq!(encoder_rate_ladder(180, true), vec![180, 144, 120, 60, 30]);
+        assert_eq!(encoder_rate_ladder(144, true), vec![144, 120, 60, 30]);
+        assert_eq!(encoder_rate_ladder(60, true), vec![60, 30]);
+        assert_eq!(encoder_rate_ladder(30, true), vec![30]);
+        // Software CPU fallback caps cleanly at 60 -> 30 FPS on any monitor.
+        assert_eq!(encoder_rate_ladder(240, false), vec![60, 30]);
+        assert_eq!(encoder_rate_ladder(30, false), vec![30]);
     }
 }

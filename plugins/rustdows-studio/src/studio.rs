@@ -789,7 +789,7 @@ unsafe fn paint_studio(hw: HWND) {
         crate::fill_round(dc, px(198, dpi) as f32, px(17, dpi) as f32, px(46, dpi) as f32, px(17, dpi) as f32, px(6, dpi) as f32, rgb(42, 46, 62), 1.0);
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(145, 202, 255));
-        DrawTextW(dc, crate::wide("v0.9.7").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        DrawTextW(dc, crate::wide("v0.9.8").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(140, 146, 164));

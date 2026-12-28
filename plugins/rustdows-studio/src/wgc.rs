@@ -5,7 +5,7 @@
 //!   `WgcTarget::Window` for >= 1.2 s, seamlessly switches to DXGI monitor scanout on the exact same `ID3D11Device`!
 
 use super::{
-    gpu::{DxgiMonitorDup, RingPool, VideoBlitter, create_device, texture},
+    gpu::{DxgiMonitorDup, RingPool, VideoBlitter, adapter_for_rect, create_device, texture},
     mp4::Mf,
     plan::{self, Rt},
 };
@@ -85,7 +85,12 @@ impl Wgc {
             WgcTarget::Monitor(_) => plan::video_size(sz.Width.max(monitor_size.0).max(640), sz.Height.max(monitor_size.1).max(360)),
         };
 
-        let (device, ctx) = create_device(None).ok_or_else(windows::core::Error::empty)?;
+        // Bind to the specific DXGI adapter driving `monitor_rect` first so hybrid Optimus / dual-GPU laptops
+        // share the same GPU between WGC and `DxgiMonitorDup` scanout fallback.
+        let mon_adapter = adapter_for_rect(monitor_rect);
+        let (device, ctx) = create_device(mon_adapter.as_ref())
+            .or_else(|| create_device(None))
+            .ok_or_else(windows::core::Error::empty)?;
         let manager = mf.device_manager(&device)?;
         let dxgi: IDXGIDevice = device.cast()?;
         let rt_insp = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?;
