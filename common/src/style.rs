@@ -774,7 +774,7 @@ pub const START_LINKS: [(&str, &str, &str, &str, &str, &str, &str); 23] = [
     ("\u{E706}", "Центр мобильности", "Mobility Center", "モビリティ センター", "Central de Mobilidade", "移动中心", "mblctr.exe"),
     ("\u{E768}", "Выполнить", "Run", "ファイル名を指定して実行", "Executar", "运行", "!run"),
     ("\u{E74D}", "Корзина", "Recycle Bin", "ごみ箱", "Lixeira", "回收站", "shell:RecycleBinFolder"),
-    ("\u{E7C8}", "Запись экрана", "Screen Recorder", "画面録画", "Gravador de Tela", "屏幕录制", "!recorder"),
+    ("\u{E7C8}", "Rustdows Studio", "Rustdows Studio", "Rustdows Studio", "Rustdows Studio", "Rustdows Studio", "!recorder"),
 ];
 /// The links a new install starts with: File Explorer, Downloads, Documents, Settings, Microsoft Store, Installed
 /// apps, Terminal, Task Manager and Screen Recorder.
@@ -1637,7 +1637,7 @@ mod tests {
     #[test]
     fn starts_links_and_recent_apps_are_kept_in_the_settings_file() {
         let on: Vec<&str> = start_links(GLASS_DEFAULT.links).into_iter().map(|i| START_LINKS[i].2).collect();
-        assert_eq!(on, ["File Explorer", "Downloads", "Documents", "Settings", "Microsoft Store", "Installed apps", "Terminal", "Task Manager", "Screen Recorder"]);
+        assert_eq!(on, ["File Explorer", "Downloads", "Documents", "Settings", "Microsoft Store", "Installed apps", "Terminal", "Task Manager", "Rustdows Studio"]);
         // a file from before these settings existed has them as a new install does
         let old = parse_glass("liquid=0\nappearance=1\n");
         assert_eq!((old.recent, old.links, old.store), (6, START_LINKS_DEFAULT, false));

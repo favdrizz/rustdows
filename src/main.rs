@@ -186,6 +186,18 @@ const PLUGINS: &[Plugin] = &[
         glyph: "\u{E765}", // keyboard
     },
     Plugin {
+        name: "rustdows-studio",
+        title: Tr("Rustdows Studio", "Rustdows Studio", "Rustdows Studio", "Rustdows Studio", "Rustdows Studio"),
+        group: APPS,
+        desc: Tr("Отдельная студия записи экрана и звука приложений (HEVC/H.264, 60/120/Hz FPS, Alt+Tab, без NVIDIA). Ярлыки на рабочем столе и в меню Пуск.", "Standalone screen recorder & per-app audio studio (HEVC/H.264, 60/120/Hz FPS, Alt+Tab safe, zero NVIDIA). Desktop and Start menu shortcuts.", "独立した画面録画・アプリ別音声スタジオ (HEVC/H.264、60/120/Hz FPS、Alt+Tab 対応、NVIDIA 不要)。", "Estúdio independente de gravação de tela e áudio por app (HEVC/H.264, 60/120/Hz FPS, compatível com Alt+Tab, sem NVIDIA).", "独立屏幕录制与按应用音频工作室（HEVC/H.264、60/120/Hz FPS、Alt+Tab 安全、无需 NVIDIA）。"),
+        warn: Tr("Ничего системного не меняется: файл в Program Files и ярлыки «Rustdows Studio» на рабочем столе и в меню Пуск.", "Nothing in the system is changed: a file in Program Files and 'Rustdows Studio' shortcuts on the Desktop and Start menu.", "システムは何も変更されません: Program Files 内のファイルと、デスクトップ・スタート メニューの「Rustdows Studio」ショートカットのみです。", "Nada no sistema é alterado: um arquivo em Program Files e atalhos 'Rustdows Studio' na Área de Trabalho e no menu Iniciar.", "不更改系统里的任何东西：只在 Program Files 里放一个文件，并在桌面和开始菜单创建「Rustdows Studio」快捷方式。"),
+        installed: || studio_dir().join("rustdows-studio.exe").is_file(),
+        actions: Some((studio_install, studio_uninstall)),
+        settings: false,
+        bulk: true,
+        glyph: "\u{E7C8}", // video camera
+    },
+    Plugin {
         name: "wallpapers",
         title: Tr("Обои FrameRust", "Default wallpapers", "標準の壁紙", "Papéis de parede padrão", "默认壁纸"),
         group: APPS,

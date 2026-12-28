@@ -362,7 +362,7 @@ unsafe fn paint_hud(hw: HWND) {
         // Recording dot (amber when paused, red when active).
         let dot_col = if paused { rgb(255, 159, 10) } else { rgb(255, 69, 58) };
         let d = px(10) as f32;
-        crate::mac::fill_round(dc, px(14) as f32, (c.bottom as f32 - d) * 0.5, d, d, d * 0.5, dot_col, 1.0);
+        crate::fill_round(dc, px(14) as f32, (c.bottom as f32 - d) * 0.5, d, d, d * 0.5, dot_col, 1.0);
         // Timer
         SetTextColor(dc, p.text);
         let mut tr = RECT { left: px(32), top: 0, right: px(86), bottom: c.bottom };
@@ -377,7 +377,7 @@ unsafe fn paint_hud(hw: HWND) {
 
         // Pause button
         let draw_btn = |rc: RECT, active_col: u32| {
-            crate::mac::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, px(8) as f32, active_col, 1.0);
+            crate::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, px(8) as f32, active_col, 1.0);
         };
         draw_btn(ui.pause_rc, if ui.hot == 1 { p.active } else { rgb(46, 46, 54) });
         SelectObject(dc, fi);
@@ -405,7 +405,7 @@ unsafe fn paint_hud(hw: HWND) {
         SelectObject(dc, f);
         SetTextColor(dc, rgb(255, 255, 255));
         let mut sr = RECT { left: ui.stop_rc.left + px(26), top: ui.stop_rc.top, right: ui.stop_rc.right - px(6), bottom: ui.stop_rc.bottom };
-        let stxt = crate::wide(super::stop_text());
+        let stxt = crate::wide(crate::stop_text());
         DrawTextW(dc, stxt.as_ptr(), -1, &mut sr, one);
     }
 

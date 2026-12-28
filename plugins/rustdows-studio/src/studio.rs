@@ -42,6 +42,7 @@ static STUDIO_HW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsiz
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Minimize,
     Close,
     Mode(CaptureMode),
     WinPick,
@@ -126,6 +127,7 @@ impl Drop for StudioResources {
 
 enum StudioAction {
     None,
+    Minimize,
     Close,
     SetCapture(u8),
     SetAffinity(bool),
@@ -135,7 +137,7 @@ enum StudioAction {
     PickMic { rc: RECT, names: Vec<String>, current: usize },
     PickDir { current: PathBuf },
     OpenDir { path: PathBuf },
-    StartRegion,
+    StartRegion { cfg: RecorderConfig, audio_pid: u32 },
     StartRecording {
         cfg: RecorderConfig,
         target_hwnd: Option<isize>,
@@ -286,7 +288,7 @@ fn audio_target_pid(s: &StudioState) -> u32 {
 
 unsafe fn run_studio() {
     SetThreadDpiAwarenessContext(-4isize as _);
-    let _com = super::ComGuard::sta();
+    let _com = crate::ComGuard::sta();
     let cfg = RecorderConfig::load();
     let monitors = list_monitors();
     let windows = audio::list_audio_target_apps();
@@ -325,21 +327,26 @@ unsafe fn run_studio() {
 
     let hi = GetModuleHandleW(null());
     let cls = crate::wide("RustdowsRecStudio");
-    let mut wc: WNDCLASSW = zeroed();
+    let h_ico_big = LoadImageW(hi, std::ptr::without_provenance::<u16>(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) as HICON;
+    let h_ico_sm = LoadImageW(hi, std::ptr::without_provenance::<u16>(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED) as HICON;
+    let mut wc: WNDCLASSEXW = zeroed();
+    wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
     wc.hInstance = hi;
     wc.lpfnWndProc = Some(studio_proc);
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    wc.hIcon = h_ico_big;
+    wc.hIconSm = if h_ico_sm.is_null() { h_ico_big } else { h_ico_sm };
     wc.lpszClassName = cls.as_ptr();
-    RegisterClassW(&wc);
+    RegisterClassExW(&wc);
 
     let (w, h) = (px(W_LOGICAL, dpi), px(H_LOGICAL, dpi));
     let x = (mi.rcWork.left + mi.rcWork.right - w) / 2;
     let y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
     let hw = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        WS_EX_APPWINDOW,
         cls.as_ptr(),
-        crate::wide("Rustdows Recorder Studio").as_ptr(),
-        WS_POPUP | WS_VISIBLE,
+        crate::wide("Rustdows Studio").as_ptr(),
+        WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_VISIBLE,
         x,
         y,
         w,
@@ -356,6 +363,12 @@ unsafe fn run_studio() {
         return;
     }
     STUDIO_HW.store(hw as isize, Relaxed);
+    if !h_ico_big.is_null() {
+        SendMessageW(hw, WM_SETICON, ICON_BIG as usize, h_ico_big as isize);
+    }
+    if !h_ico_sm.is_null() {
+        SendMessageW(hw, WM_SETICON, ICON_SMALL as usize, h_ico_sm as isize);
+    }
     let dark: i32 = 1;
     let round: i32 = 2; // DWMWCP_ROUND
     let border: u32 = rgb(58, 58, 66);
@@ -387,7 +400,7 @@ unsafe fn draw_pill(dc: HDC, rc: RECT, label: &str, active: bool, hovered: bool,
     } else {
         rgb(40, 40, 48)
     };
-    crate::mac::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, rad as f32, bg, 1.0);
+    crate::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, rad as f32, bg, 1.0);
     SelectObject(dc, f);
     SetTextColor(dc, if active { rgb(255, 255, 255) } else { rgb(218, 218, 226) });
     let mut tr = rc;
@@ -395,13 +408,13 @@ unsafe fn draw_pill(dc: HDC, rc: RECT, label: &str, active: bool, hovered: bool,
 }
 
 unsafe fn draw_card(dc: HDC, rc: RECT, dpi: i32) {
-    crate::mac::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, px(12, dpi) as f32, rgb(30, 30, 36), 1.0);
+    crate::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, px(12, dpi) as f32, rgb(30, 30, 36), 1.0);
 }
 
 unsafe fn draw_vu(dc: HDC, rc: RECT, peak_0_1000: u32, dpi: i32) {
     let h = (rc.bottom - rc.top) as f32;
     let w = (rc.right - rc.left) as f32;
-    crate::mac::fill_round(dc, rc.left as f32, rc.top as f32, w, h, h * 0.5, rgb(44, 44, 52), 1.0);
+    crate::fill_round(dc, rc.left as f32, rc.top as f32, w, h, h * 0.5, rgb(44, 44, 52), 1.0);
     let frac = (peak_0_1000 as f32 / 1000.0).clamp(0.0, 1.0);
     if frac > 0.01 {
         let col = if frac > 0.88 {
@@ -412,7 +425,7 @@ unsafe fn draw_vu(dc: HDC, rc: RECT, peak_0_1000: u32, dpi: i32) {
             rgb(48, 209, 88)
         };
         let fw = (w * frac).max(px(4, dpi) as f32).min(w);
-        crate::mac::fill_round(dc, rc.left as f32, rc.top as f32, fw, h, h * 0.5, col, 1.0);
+        crate::fill_round(dc, rc.left as f32, rc.top as f32, fw, h, h * 0.5, col, 1.0);
     }
 }
 
@@ -420,12 +433,12 @@ unsafe fn draw_slider(dc: HDC, rc: RECT, frac: f32, accent: u32) {
     let cy = (rc.top + rc.bottom) as f32 * 0.5;
     let th = 6.0f32;
     let w = (rc.right - rc.left) as f32;
-    crate::mac::fill_round(dc, rc.left as f32, cy - th * 0.5, w, th, th * 0.5, rgb(52, 52, 62), 1.0);
+    crate::fill_round(dc, rc.left as f32, cy - th * 0.5, w, th, th * 0.5, rgb(52, 52, 62), 1.0);
     let fw = (w * frac.clamp(0.0, 1.0)).max(th);
-    crate::mac::fill_round(dc, rc.left as f32, cy - th * 0.5, fw, th, th * 0.5, accent, 1.0);
+    crate::fill_round(dc, rc.left as f32, cy - th * 0.5, fw, th, th * 0.5, accent, 1.0);
     let kd = 14.0f32;
     let kx = (rc.left as f32 + w * frac.clamp(0.0, 1.0) - kd * 0.5).clamp(rc.left as f32, rc.right as f32 - kd);
-    crate::mac::fill_round(dc, kx, cy - kd * 0.5, kd, kd, kd * 0.5, rgb(255, 255, 255), 1.0);
+    crate::fill_round(dc, kx, cy - kd * 0.5, kd, kd, kd * 0.5, rgb(255, 255, 255), 1.0);
 }
 
 unsafe fn paint_studio(hw: HWND) {
@@ -459,13 +472,15 @@ unsafe fn paint_studio(hw: HWND) {
 
         // Header
         let dot = px(11, dpi) as f32;
-        crate::mac::fill_round(dc, px(22, dpi) as f32, px(23, dpi) as f32, dot, dot, dot * 0.5, rgb(255, 69, 58), 1.0);
+        crate::fill_round(dc, px(22, dpi) as f32, px(23, dpi) as f32, dot, dot, dot * 0.5, rgb(255, 69, 58), 1.0);
         SelectObject(dc, f_title);
         SetTextColor(dc, rgb(245, 245, 248));
-        DrawTextW(dc, crate::wide("Rustdows Recorder Studio").as_ptr(), -1, &mut r_dpi(42, 14, 480, 38, dpi), DT_SINGLELINE | DT_VCENTER);
+        DrawTextW(dc, crate::wide("Rustdows Studio").as_ptr(), -1, &mut r_dpi(42, 14, 480, 38, dpi), DT_SINGLELINE | DT_VCENTER);
         SelectObject(dc, f_sm);
         SetTextColor(dc, rgb(156, 156, 170));
-        DrawTextW(dc, crate::wide(t!("Чистый Rust · Аппаратный MFT · Без NVIDIA", "Pure Rust · Hardware MFT · Zero NVIDIA", tr: "Saf Rust · Donanım Kodlayıcı · Sıfır NVIDIA · Vanguard Uyumlu")).as_ptr(), -1, &mut r_dpi(42, 36, 510, 54, dpi), DT_SINGLELINE | DT_VCENTER);
+        DrawTextW(dc, crate::wide(t!("Чистый Rust · Аппаратный HEVC/H.264 · Без NVIDIA", "Pure Rust · Hardware HEVC/H.264 · Zero NVIDIA", tr: "Saf Rust · Donanım HEVC/H.264 · Sıfır NVIDIA · Alt-Tab Uyumlu", tw: "純 Rust · 硬體 HEVC/H.264 · 免 NVIDIA")).as_ptr(), -1, &mut r_dpi(42, 36, 510, 54, dpi), DT_SINGLELINE | DT_VCENTER);
+        let (min_r, min_h) = push(&mut hits, r_dpi(W_LOGICAL - 84, 16, W_LOGICAL - 54, 46, dpi), Hit::Minimize);
+        draw_pill(dc, min_r, "\u{E921}", false, min_h, px(8, dpi), f_ico, accent);
         let (close_r, close_h) = push(&mut hits, r_dpi(W_LOGICAL - 48, 16, W_LOGICAL - 18, 46, dpi), Hit::Close);
         draw_pill(dc, close_r, "\u{E8BB}", false, close_h, px(8, dpi), f_ico, accent);
 
@@ -473,13 +488,13 @@ unsafe fn paint_studio(hw: HWND) {
         draw_card(dc, r_dpi(18, 64, W_LOGICAL - 18, 162, dpi), dpi);
         SelectObject(dc, f_sec);
         SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Источник записи", "Capture source", tr: "Kayıt Kaynağı")).as_ptr(), -1, &mut r_dpi(32, 72, 300, 92, dpi), DT_SINGLELINE | DT_VCENTER);
+        DrawTextW(dc, crate::wide(t!("Источник записи", "Capture source", tr: "Kayıt Kaynağı", tw: "擷取來源")).as_ptr(), -1, &mut r_dpi(32, 72, 300, 92, dpi), DT_SINGLELINE | DT_VCENTER);
 
         let mw = (W_LOGICAL - 64 - 16) / 3;
         for (i, (m, lbl)) in [
-            (CaptureMode::Window, t!("Окно программы", "App window", tr: "Uygulama Penceresi")),
-            (CaptureMode::Monitor, t!("Весь экран", "Full monitor", tr: "Tam Ekran")),
-            (CaptureMode::Region, t!("Область", "Region", tr: "Özel Bölge")),
+            (CaptureMode::Window, t!("Окно программы", "App window", tr: "Uygulama Penceresi", tw: "應用程式視窗")),
+            (CaptureMode::Monitor, t!("Весь экран", "Full monitor", tr: "Tam Ekran", tw: "整個螢幕")),
+            (CaptureMode::Region, t!("Область", "Region", tr: "Özel Bölge", tw: "自訂區域")),
         ].into_iter().enumerate() {
             let x = 32 + i as i32 * (mw + 8);
             let (rc, h) = push(&mut hits, r_dpi(x, 96, x + mw, 124, dpi), Hit::Mode(m));
@@ -488,7 +503,7 @@ unsafe fn paint_studio(hw: HWND) {
 
         match s.cfg.mode {
             CaptureMode::Window => {
-        let wlabel = s.windows.get(s.selected_win).map(|w| format!("{}  ({})", w.title, w.exe)).unwrap_or_else(|| t!("Нет открытых окон", "No open windows", tr: "Açık pencere yok").into());
+        let wlabel = s.windows.get(s.selected_win).map(|w| if w.is_iconic { format!("{}  ({}) [Alt-Tab]", w.title, w.exe) } else { format!("{}  ({})", w.title, w.exe) }).unwrap_or_else(|| t!("Нет открытых окон", "No open windows", tr: "Açık pencere yok", tw: "沒有開啟的視窗").into());
                 let (rc, h) = push(&mut hits, r_dpi(32, 130, W_LOGICAL - 74, 154, dpi), Hit::WinPick);
                 draw_pill(dc, rc, &wlabel, false, h, px(7, dpi), f_sm, accent);
                 let (rr, rh) = push(&mut hits, r_dpi(W_LOGICAL - 68, 130, W_LOGICAL - 32, 154, dpi), Hit::WinRefresh);
@@ -502,7 +517,7 @@ unsafe fn paint_studio(hw: HWND) {
             CaptureMode::Region => {
                 SelectObject(dc, f_sm);
                 SetTextColor(dc, rgb(164, 164, 178));
-                DrawTextW(dc, crate::wide(t!("После нажатия «Начать» выберите область экрана мышью.", "Click Start Recording to draw a custom capture region.", tr: "Kaydı Başlat'a basınca ekrandan istediğin bölgeyi seçeceksin.")).as_ptr(), -1, &mut r_dpi(34, 130, W_LOGICAL - 34, 154, dpi), DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(dc, crate::wide(t!("После нажатия «Начать» выберите область экрана мышью.", "Click Start Recording to draw a custom capture region.", tr: "Kaydı Başlat'a basınca ekrandan istediğin bölgeyi seçeceksin.", tw: "點擊開始錄製後拖曳選取螢幕區域。")).as_ptr(), -1, &mut r_dpi(34, 130, W_LOGICAL - 34, 154, dpi), DT_SINGLELINE | DT_VCENTER);
             }
         }
 
@@ -510,12 +525,23 @@ unsafe fn paint_studio(hw: HWND) {
         draw_card(dc, r_dpi(18, 172, W_LOGICAL - 18, 286, dpi), dpi);
         let mon_hz = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map_or(60, |m| m.hz);
         let resolved_fps = s.cfg.fps.resolve(mon_hz);
-        let (rw, rh) = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1));
+        let (rw, rh) = if s.cfg.mode == CaptureMode::Window && let Some(w) = s.windows.get(s.selected_win) {
+            let mut wr: RECT = zeroed();
+            let got = GetWindowRect(w.hwnd as HWND, &mut wr);
+            let hm = MonitorFromWindow(w.hwnd as HWND, MONITOR_DEFAULTTONEAREST) as isize;
+            let mon = s.monitors.iter().find(|m| m.hmon == hm).or_else(|| s.monitors.first());
+            let mon_sz = mon.map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1));
+            let item_sz = if got != 0 { (wr.right - wr.left, wr.bottom - wr.top) } else { (0, 0) };
+            let zoomed = IsZoomed(w.hwnd as HWND) != 0;
+            plan::resolve_window_canvas(item_sz, mon_sz, w.is_iconic, zoomed)
+        } else {
+            s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1))
+        };
         let est_bps = plan::bitrate_for(rw, rh, resolved_fps, s.cfg.quality, s.cfg.codec);
 
         SelectObject(dc, f_sec);
         SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Видео и частота кадров", "Video & Frame Rate", tr: "Görüntü & FPS Kalitesi")).as_ptr(), -1, &mut r_dpi(32, 180, 320, 200, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        DrawTextW(dc, crate::wide(t!("Видео и частота кадров", "Video & Frame Rate", tr: "Görüntü & FPS Kalitesi", tw: "視訊與影格率")).as_ptr(), -1, &mut r_dpi(32, 180, 320, 200, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         SelectObject(dc, f_sm);
         SetTextColor(dc, rgb(135, 195, 255));
         DrawTextW(dc, crate::wide(&format!("~{} Mbps · BT.709", est_bps / 1_000_000)).as_ptr(), -1, &mut r_dpi(340, 180, W_LOGICAL - 32, 200, dpi), DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
@@ -534,9 +560,9 @@ unsafe fn paint_studio(hw: HWND) {
         }
 
         for (i, (q, lbl)) in [
-            (QualityPreset::ScreenIdentical, t!("Как на экране", "Screen-identical", tr: "Ekranla Birebir")),
-            (QualityPreset::High, t!("Высокое", "High", tr: "Yüksek")),
-            (QualityPreset::Balanced, t!("Баланс", "Balanced", tr: "Dengeli")),
+            (QualityPreset::ScreenIdentical, t!("Как на экране", "Screen-identical", tr: "Ekranla Birebir", tw: "與螢幕相同")),
+            (QualityPreset::High, t!("Высокое", "High", tr: "Yüksek", tw: "高")),
+            (QualityPreset::Balanced, t!("Баланс", "Balanced", tr: "Dengeli", tw: "平衡")),
         ].into_iter().enumerate() {
             let x = 32 + i as i32 * (mw + 8);
             let (rc, h) = push(&mut hits, r_dpi(x, 236, x + mw, 260, dpi), Hit::Quality(q));
@@ -545,7 +571,7 @@ unsafe fn paint_studio(hw: HWND) {
 
         let cw = (W_LOGICAL - 64 - 8) / 2;
         for (i, (co, lbl)) in [
-            (VideoCodec::AutoHevc, t!("Аппаратный HEVC (Авто)", "Auto Hardware HEVC", tr: "Otomatik Donanım (HEVC)")),
+            (VideoCodec::AutoHevc, t!("Аппаратный HEVC (Авто)", "Auto Hardware HEVC", tr: "Otomatik Donanım (HEVC)", tw: "自動硬體 HEVC")),
             (VideoCodec::H264, "H.264 High Level 5.2"),
         ].into_iter().enumerate() {
             let x = 32 + i as i32 * (cw + 8);
@@ -557,12 +583,12 @@ unsafe fn paint_studio(hw: HWND) {
         draw_card(dc, r_dpi(18, 296, W_LOGICAL - 18, 494, dpi), dpi);
         SelectObject(dc, f_sec);
         SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Звук программы и микрофон", "App Audio & Microphone", tr: "Program Sesi & Opsiyonel Mikrofon")).as_ptr(), -1, &mut r_dpi(32, 304, 420, 324, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        DrawTextW(dc, crate::wide(t!("Звук программы и микрофон", "App Audio & Microphone", tr: "Program Sesi & Opsiyonel Mikrofon", tw: "應用程式音訊與麥克風")).as_ptr(), -1, &mut r_dpi(32, 304, 420, 324, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
         for (i, (am, lbl)) in [
-            (AppAudioMode::TargetAppOnly, t!("Только эта программа", "Target app only", tr: "Sadece Seçili Program")),
-            (AppAudioMode::FullSystem, t!("Вся система", "Full system", tr: "Tüm Sistem Sesi")),
-            (AppAudioMode::Muted, t!("Без звука", "Muted", tr: "Sessiz")),
+            (AppAudioMode::TargetAppOnly, t!("Только эта программа", "Target app only", tr: "Sadece Seçili Program", tw: "僅目標程式")),
+            (AppAudioMode::FullSystem, t!("Вся система", "Full system", tr: "Tüm Sistem Sesi", tw: "系統音訊")),
+            (AppAudioMode::Muted, t!("Без звука", "Muted", tr: "Sessiz", tw: "靜音")),
         ].into_iter().enumerate() {
             let x = 32 + i as i32 * (mw + 8);
             let (rc, h) = push(&mut hits, r_dpi(x, 328, x + mw, 354, dpi), Hit::AppAudio(am));
@@ -571,21 +597,21 @@ unsafe fn paint_studio(hw: HWND) {
 
         if s.cfg.app_audio == AppAudioMode::TargetAppOnly {
             let audio_label = if s.selected_audio_app == 0 && s.cfg.mode == CaptureMode::Window {
-                s.windows.get(s.selected_win).map(|w| format!("{} (PID {})", w.exe, w.pid)).unwrap_or_else(|| t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)").into())
+                s.windows.get(s.selected_win).map(|w| format!("{} (PID {})", w.exe, w.pid)).unwrap_or_else(|| t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)", tw: "自動（錄製視窗）").into())
             } else if s.selected_audio_app > 0 {
                 s.windows.get(s.selected_audio_app - 1).map(|w| format!("{} — {} (PID {})", w.exe, w.title, w.pid)).unwrap_or_default()
             } else {
-                s.windows.first().map(|w| format!("{} (PID {})", w.exe, w.pid)).unwrap_or_else(|| t!("Выберите программу", "Select app", tr: "Program seç").into())
+                s.windows.first().map(|w| format!("{} (PID {})", w.exe, w.pid)).unwrap_or_else(|| t!("Выберите программу", "Select app", tr: "Program seç", tw: "選擇程式").into())
             };
             let (rc, h) = push(&mut hits, r_dpi(32, 360, W_LOGICAL - 32, 382, dpi), Hit::AudioAppPick);
-            draw_pill(dc, rc, &format!("{}  {}", t!("Звук:", "Audio:", tr: "Ses Kaynağı:"), audio_label), false, h, px(6, dpi), f_sm, accent);
+            draw_pill(dc, rc, &format!("{}  {}", t!("Звук:", "Audio:", tr: "Ses Kaynağı:", tw: "音訊："), audio_label), false, h, px(6, dpi), f_sm, accent);
         }
 
         // App volume slider + VU bar
         SelectObject(dc, f_sm);
         SetTextColor(dc, rgb(198, 198, 210));
         let av = s.live.app_gain_pct.load(Relaxed);
-        DrawTextW(dc, crate::wide(&format!("{} {}%", t!("Громкость", "Vol", tr: "Program"), av)).as_ptr(), -1, &mut r_dpi(32, 388, 128, 408, dpi), DT_SINGLELINE | DT_VCENTER);
+        DrawTextW(dc, crate::wide(&format!("{} {}%", t!("Громкость", "Vol", tr: "Program", tw: "音量"), av)).as_ptr(), -1, &mut r_dpi(32, 388, 128, 408, dpi), DT_SINGLELINE | DT_VCENTER);
         let (av_r, _) = push(&mut hits, r_dpi(132, 388, 360, 408, dpi), Hit::AppVolSlide);
         draw_slider(dc, av_r, av as f32 / 150.0, accent);
         draw_vu(dc, r_dpi(372, 394, W_LOGICAL - 32, 402, dpi), s.live.app_peak_vu.load(Relaxed), dpi);
@@ -601,7 +627,7 @@ unsafe fn paint_studio(hw: HWND) {
         draw_pill(
             dc,
             mt_r,
-            if mic_on { t!("Микрофон: Вкл", "Mic: ON", tr: "Mikrofon: Açık") } else { t!("Микрофон: Выкл", "Mic: OFF", tr: "Mikrofon: Kapalı") },
+            if mic_on { t!("Микрофон: Вкл", "Mic: ON", tr: "Mikrofon: Açık", tw: "麥克風：開") } else { t!("Микрофон: Выкл", "Mic: OFF", tr: "Mikrofon: Kapalı", tw: "麥克風：關") },
             mic_on,
             mt_h,
             px(7, dpi),
@@ -610,9 +636,9 @@ unsafe fn paint_studio(hw: HWND) {
         );
         if mic_on {
             let mname = if s.cfg.mic_device_id.is_empty() {
-                s.mics.iter().find(|d| d.default).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon"))
+                s.mics.iter().find(|d| d.default).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon", tw: "預設麥克風"))
             } else {
-                s.mics.iter().find(|d| d.id == s.cfg.mic_device_id).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon"))
+                s.mics.iter().find(|d| d.id == s.cfg.mic_device_id).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon", tw: "預設麥克風"))
             };
             let (md_r, md_h) = push(&mut hits, r_dpi(192, 422, W_LOGICAL - 32, 448, dpi), Hit::MicPick);
             draw_pill(dc, md_r, mname, false, md_h, px(7, dpi), f_sm, accent);
@@ -620,7 +646,7 @@ unsafe fn paint_studio(hw: HWND) {
             let mv = s.live.mic_gain_pct.load(Relaxed);
             SelectObject(dc, f_sm);
             SetTextColor(dc, rgb(198, 198, 210));
-            DrawTextW(dc, crate::wide(&format!("{} {}%", t!("Мик.", "Mic", tr: "Mikrofon"), mv)).as_ptr(), -1, &mut r_dpi(32, 452, 128, 470, dpi), DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(dc, crate::wide(&format!("{} {}%", t!("Мик.", "Mic", tr: "Mikrofon", tw: "麥克風"), mv)).as_ptr(), -1, &mut r_dpi(32, 452, 128, 470, dpi), DT_SINGLELINE | DT_VCENTER);
             let (mv_r, _) = push(&mut hits, r_dpi(132, 452, 360, 470, dpi), Hit::MicVolSlide);
             draw_slider(dc, mv_r, mv as f32 / 200.0, rgb(48, 209, 88));
             draw_vu(dc, r_dpi(372, 457, W_LOGICAL - 32, 465, dpi), s.live.mic_peak_vu.load(Relaxed), dpi);
@@ -628,29 +654,29 @@ unsafe fn paint_studio(hw: HWND) {
             // Noise gate & separate WAV stem
             let gx = 32;
             for (i, (ng, lbl)) in [
-                (NoiseGate::Off, t!("Шум: Выкл", "Gate: Off", tr: "Kapı: Yok")),
-                (NoiseGate::Low, t!("Низк.", "Low", tr: "Düşük")),
-                (NoiseGate::Medium, t!("Средн.", "Med", tr: "Orta")),
+                (NoiseGate::Off, t!("Шум: Выкл", "Gate: Off", tr: "Kapı: Yok", tw: "降噪：關")),
+                (NoiseGate::Low, t!("Низк.", "Low", tr: "Düşük", tw: "低")),
+                (NoiseGate::Medium, t!("Средн.", "Med", tr: "Orta", tw: "中")),
             ].into_iter().enumerate() {
                 let (gr, gh) = push(&mut hits, r_dpi(gx + i as i32 * 88, 472, gx + i as i32 * 88 + 82, 490, dpi), Hit::NoiseGate(ng));
                 draw_pill(dc, gr, lbl, s.cfg.noise_gate == ng, gh, px(6, dpi), f_sm, rgb(64, 96, 170));
             }
             let (wr, wh) = push(&mut hits, r_dpi(W_LOGICAL - 220, 472, W_LOGICAL - 32, 490, dpi), Hit::SeparateWav);
-            draw_pill(dc, wr, t!("Отдельный .mic.wav", "Separate .mic.wav", tr: "Ayrı .mic.wav Ses İzi"), s.cfg.separate_mic_wav, wh, px(6, dpi), f_sm, rgb(64, 96, 170));
+            draw_pill(dc, wr, t!("Отдельный .mic.wav", "Separate .mic.wav", tr: "Ayrı .mic.wav Ses İzi", tw: "獨立 .mic.wav 音軌"), s.cfg.separate_mic_wav, wh, px(6, dpi), f_sm, rgb(64, 96, 170));
         } else {
             SelectObject(dc, f_sm);
             SetTextColor(dc, rgb(142, 142, 156));
-            DrawTextW(dc, crate::wide(t!("Микрофон не открывается, пока вы его не включите.", "Microphone is never opened while disabled.", tr: "Kapalıyken mikrofon aygıtı hiç açılmaz (gizlilik koruması).")).as_ptr(), -1, &mut r_dpi(196, 422, W_LOGICAL - 32, 448, dpi), DT_SINGLELINE | DT_VCENTER);
+            DrawTextW(dc, crate::wide(t!("Микрофон не открывается, пока вы его не включите.", "Microphone is never opened while disabled.", tr: "Kapalıyken mikrofon aygıtı hiç açılmaz (gizlilik koruması).", tw: "關閉時不會開啟麥克風（隱私保護）。")).as_ptr(), -1, &mut r_dpi(196, 422, W_LOGICAL - 32, 448, dpi), DT_SINGLELINE | DT_VCENTER);
         }
 
         // Card 4: Options & Output folder
         draw_card(dc, r_dpi(18, 504, W_LOGICAL - 18, 600, dpi), dpi);
         let tw = (W_LOGICAL - 64 - 18) / 4;
         for (i, (on, lbl, hit)) in [
-            (s.cfg.show_cursor, t!("Курсор", "Cursor", tr: "Fare İmleci"), Hit::Cursor),
-            (s.cfg.click_highlight, t!("Клики", "Click ring", tr: "Tık Halkası"), Hit::ClickRing),
-            (s.cfg.hide_yellow_border, t!("Без рамки", "No border", tr: "Kenarlık Gizle"), Hit::HideBorder),
-            (s.cfg.hide_hud_in_video, t!("Скрыть HUD", "Hide HUD", tr: "HUD Gizle"), Hit::HideHud),
+            (s.cfg.show_cursor, t!("Курсор", "Cursor", tr: "Fare İmleci", tw: "游標"), Hit::Cursor),
+            (s.cfg.click_highlight, t!("Клики", "Click ring", tr: "Tık Halkası", tw: "點擊光環"), Hit::ClickRing),
+            (s.cfg.hide_yellow_border, t!("Без рамки", "No border", tr: "Kenarlık Gizle", tw: "隱藏邊框"), Hit::HideBorder),
+            (s.cfg.hide_hud_in_video, t!("Скрыть HUD", "Hide HUD", tr: "HUD Gizle", tw: "隱藏 HUD"), Hit::HideHud),
         ].into_iter().enumerate() {
             let x = 32 + i as i32 * (tw + 6);
             let (rc, h) = push(&mut hits, r_dpi(x, 514, x + tw, 538, dpi), hit);
@@ -658,9 +684,9 @@ unsafe fn paint_studio(hw: HWND) {
         }
         SelectObject(dc, f_sm);
         SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Отсчёт:", "Countdown:", tr: "Geri Sayım:")).as_ptr(), -1, &mut r_dpi(32, 544, 118, 566, dpi), DT_SINGLELINE | DT_VCENTER);
+        DrawTextW(dc, crate::wide(t!("Отсчёт:", "Countdown:", tr: "Geri Sayım:", tw: "倒數：")).as_ptr(), -1, &mut r_dpi(32, 544, 118, 566, dpi), DT_SINGLELINE | DT_VCENTER);
         for (i, (cd, lbl)) in [
-            (Countdown::Off, t!("Нет", "Off", tr: "Yok")),
+            (Countdown::Off, t!("Нет", "Off", tr: "Yok", tw: "關閉")),
             (Countdown::Sec3, "3 sn"),
             (Countdown::Sec5, "5 sn"),
         ].into_iter().enumerate() {
@@ -673,20 +699,20 @@ unsafe fn paint_studio(hw: HWND) {
         SetTextColor(dc, rgb(178, 178, 194));
         DrawTextW(dc, crate::wide(&dir_str).as_ptr(), -1, &mut r_dpi(32, 572, W_LOGICAL - 178, 594, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         let (dp_r, dp_h) = push(&mut hits, r_dpi(W_LOGICAL - 172, 572, W_LOGICAL - 92, 594, dpi), Hit::DirPick);
-        draw_pill(dc, dp_r, t!("Папка", "Browse", tr: "Seç"), false, dp_h, px(6, dpi), f_sm, accent);
+        draw_pill(dc, dp_r, t!("Папка", "Browse", tr: "Seç", tw: "瀏覽"), false, dp_h, px(6, dpi), f_sm, accent);
         let (do_r, do_h) = push(&mut hits, r_dpi(W_LOGICAL - 86, 572, W_LOGICAL - 32, 594, dpi), Hit::DirOpen);
-        draw_pill(dc, do_r, t!("Откр.", "Open", tr: "Aç"), false, do_h, px(6, dpi), f_sm, accent);
+        draw_pill(dc, do_r, t!("Откр.", "Open", tr: "Aç", tw: "開啟"), false, do_h, px(6, dpi), f_sm, accent);
 
         // Footer CTA
         let rec_on = super::running();
         let sum = format!(
             "{rw}×{rh} · {resolved_fps} FPS · {} · {}",
             match s.cfg.app_audio {
-                AppAudioMode::TargetAppOnly => t!("Только программа", "App audio", tr: "Program Sesi"),
-                AppAudioMode::FullSystem => t!("Система", "System", tr: "Sistem Sesi"),
-                AppAudioMode::Muted => t!("Без звука", "No audio", tr: "Sessiz"),
+                AppAudioMode::TargetAppOnly => t!("Только программа", "App audio", tr: "Program Sesi", tw: "程式音訊"),
+                AppAudioMode::FullSystem => t!("Система", "System", tr: "Sistem Sesi", tw: "系統音訊"),
+                AppAudioMode::Muted => t!("Без звука", "No audio", tr: "Sessiz", tw: "靜音"),
             },
-            if s.cfg.mic_enabled { t!("Мик. Вкл", "Mic ON", tr: "Mik Açık") } else { t!("Мик. Выкл", "Mic OFF", tr: "Mik Kapalı") }
+            if s.cfg.mic_enabled { t!("Мик. Вкл", "Mic ON", tr: "Mik Açık", tw: "麥克風開") } else { t!("Мик. Выкл", "Mic OFF", tr: "Mik Kapalı", tw: "麥克風關") }
         );
         SelectObject(dc, f_sm);
         SetTextColor(dc, rgb(164, 164, 180));
@@ -702,7 +728,7 @@ unsafe fn paint_studio(hw: HWND) {
         draw_pill(
             dc,
             cta_r,
-            if rec_on { t!("■ Остановить запись", "■ Stop Recording", tr: "■ Kaydı Durdur") } else { t!("● Начать запись", "● Start Recording", tr: "● Kaydı Başlat") },
+            if rec_on { t!("■ Остановить запись", "■ Stop Recording", tr: "■ Kaydı Durdur", tw: "■ 停止錄製") } else { t!("● Начать запись", "● Start Recording", tr: "● Kaydı Başlat", tw: "● 開始錄製") },
             true,
             cta_h,
             px(12, dpi),
@@ -742,7 +768,7 @@ unsafe fn pick_folder(hw: HWND, current: &PathBuf) -> Option<PathBuf> {
     let dlg: IFileOpenDialog = windows::Win32::System::Com::CoCreateInstance(&FileOpenDialog, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).ok()?;
     let opts = dlg.GetOptions().unwrap_or_default();
     let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    let _ = dlg.SetTitle(windows::core::PCWSTR(crate::wide(t!("Папка для записей", "Recordings folder", tr: "Kayıt Klasörü Seç")).as_ptr()));
+    let _ = dlg.SetTitle(windows::core::PCWSTR(crate::wide(t!("Папка для записей", "Recordings folder", tr: "Kayıt Klasörü Seç", tw: "錄影資料夾")).as_ptr()));
     let _ = dlg.Show(Some(windows::Win32::Foundation::HWND(hw as _)));
     let item: IShellItem = dlg.GetResult().ok()?;
     let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -782,6 +808,7 @@ unsafe fn set_slider(x: i32, drag: u8) {
 /// to run AFTER the `RefCell` borrow has been dropped (prevents re-entrant `RefCell` borrow panics).
 unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
     try_with_st_mut(|s| match hit {
+        Hit::Minimize => StudioAction::Minimize,
         Hit::Close => StudioAction::Close,
         Hit::Mode(m) => {
             s.cfg.mode = m;
@@ -798,7 +825,7 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
             StudioAction::None
         }
         Hit::WinPick => {
-            let names: Vec<String> = s.windows.iter().map(|w| format!("{}  ({})", w.title, w.exe)).collect();
+            let names: Vec<String> = s.windows.iter().map(|w| if w.is_iconic { format!("{}  ({}) [Alt-Tab]", w.title, w.exe) } else { format!("{}  ({})", w.title, w.exe) }).collect();
             StudioAction::PickWindow { rc, names, current: s.selected_win }
         }
         Hit::MonPick => {
@@ -827,7 +854,7 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
             StudioAction::None
         }
         Hit::AudioAppPick => {
-            let mut names = vec![t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)").to_string()];
+            let mut names = vec![t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)", tw: "自動（錄製視窗）").to_string()];
             names.extend(s.windows.iter().map(|w| format!("{} — {} (PID {})", w.exe, w.title, w.pid)));
             StudioAction::PickAudioApp { rc, names, current: s.selected_audio_app }
         }
@@ -891,7 +918,7 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
             if super::running() {
                 StudioAction::StopRecording
             } else if s.cfg.mode == CaptureMode::Region {
-                StudioAction::StartRegion
+                StudioAction::StartRegion { cfg: s.cfg.clone(), audio_pid: audio_target_pid(s) }
             } else if s.cfg.mode == CaptureMode::Window {
                 if s.windows.get(s.selected_win).is_none() {
                     s.windows = audio::list_audio_target_apps();
@@ -899,29 +926,15 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
                 }
                 if let Some(w) = s.windows.get(s.selected_win).cloned() {
                     let wh = w.hwnd as HWND;
-                    let mut wr: RECT = zeroed();
-                    let got = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
-                        wh,
-                        9, /* DWMWA_EXTENDED_FRAME_BOUNDS */
-                        &mut wr as *mut _ as *mut _,
-                        size_of::<RECT>() as u32,
-                    );
-                    if got != 0 || wr.right <= wr.left || wr.bottom <= wr.top {
-                        GetWindowRect(wh, &mut wr);
-                    }
                     let hm = MonitorFromWindow(wh, MONITOR_DEFAULTTONEAREST) as isize;
                     if let Some(m) = s.monitors.iter().find(|m| m.hmon == hm).or_else(|| s.monitors.first()).cloned() {
-                        let win_rect = if wr.right > wr.left && wr.bottom > wr.top {
-                            plan::grow((wr.left, wr.top, wr.right, wr.bottom), m.rect)
-                        } else {
-                            m.rect
-                        };
                         let audio_pid = audio_target_pid(s);
+                        // Always pass the host monitor's full native rect so Alt-Tabbed / minimized games record at full resolution.
                         return StudioAction::StartRecording {
                             cfg: s.cfg.clone(),
                             target_hwnd: Some(w.hwnd),
                             audio_pid,
-                            rect: win_rect,
+                            rect: m.rect,
                             hmon: m.hmon,
                             hz: m.hz,
                         };
@@ -986,6 +999,7 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             rustdows_common::fg::take_foreground(hw);
             return 0;
         }
+        WM_NCCALCSIZE if wp != 0 => return 0,
         WM_ERASEBKGND => return 1,
         WM_PAINT => paint_studio(hw),
         WM_TIMER if wp == VU_TIMER => {
@@ -1038,6 +1052,10 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Phase B: execute Win32/modal APIs with ZERO active RefCell borrow.
             match action {
                 StudioAction::None => {}
+                StudioAction::Minimize => {
+                    ShowWindow(hw, SW_MINIMIZE);
+                    return 0;
+                }
                 StudioAction::Close => {
                     DestroyWindow(hw);
                     return 0;
@@ -1096,15 +1114,15 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 StudioAction::OpenDir { path } => {
                     let _ = std::fs::create_dir_all(&path);
-                    crate::open(&crate::wide(&path.to_string_lossy()));
+                    crate::open_path(&path);
                 }
                 StudioAction::StopRecording => {
-                    super::stop();
+                    super::stop_local();
                 }
-                StudioAction::StartRegion => {
+                StudioAction::StartRegion { cfg, audio_pid } => {
                     ShowWindow(hw, SW_HIDE);
                     stop_probe_and_wait();
-                    super::ipc::start_region_from_studio();
+                    super::region::start(cfg, audio_pid);
                     DestroyWindow(hw);
                     return 0;
                 }
@@ -1162,8 +1180,8 @@ mod tests {
                 MonitorInfo { hmon: 2, label: "Monitor 2".into(), rect: (1920, 0, 3840, 1080), hz: 60 },
             ],
             windows: vec![
-                AppTarget { hwnd: 101, pid: 1001, title: "App One".into(), exe: "app1".into() },
-                AppTarget { hwnd: 102, pid: 1002, title: "App Two".into(), exe: "app2".into() },
+                AppTarget { hwnd: 101, pid: 1001, title: "App One".into(), exe: "app1".into(), is_iconic: false },
+                AppTarget { hwnd: 102, pid: 1002, title: "App Two".into(), exe: "app2".into(), is_iconic: false },
             ],
             mics: vec![
                 AudioDev { id: "mic-1".into(), name: "Mic One".into(), default: true },
@@ -1186,6 +1204,9 @@ mod tests {
     fn modal_action_runs_without_holding_refcell_borrow() {
         ST.set(Some(test_state()));
         let rc = RECT { left: 10, top: 20, right: 200, bottom: 44 };
+        let action = unsafe { prepare_click_action(rc, Hit::Minimize) };
+        assert!(matches!(action, StudioAction::Minimize));
+
         let act = unsafe { prepare_click_action(rc, Hit::WinPick) };
         assert!(matches!(act, StudioAction::PickWindow { current: 0, .. }));
         // Critical invariant: ST must NOT be borrowed while TrackPopupMenu / IFileOpenDialog runs.
@@ -1228,6 +1249,7 @@ mod tests {
         let mut st = test_state();
         st.drag = 1;
         ST.set(Some(st));
+        assert_eq!(unsafe { studio_proc(null_mut(), WM_NCCALCSIZE, 1, 0) }, 0);
         unsafe { studio_proc(null_mut(), WM_CAPTURECHANGED, 0, 0) };
         assert_eq!(ST.with_borrow(|s| s.as_ref().unwrap().drag), 0);
         ST.set(None);
@@ -1254,7 +1276,9 @@ mod tests {
             assert_ne!(SetThreadDesktop(desk), 0);
             ImmDisableIME(GetCurrentThreadId());
 
-            ST.set(Some(test_state()));
+            let mut st = test_state();
+            st.cfg.mode = CaptureMode::Window;
+            ST.set(Some(st));
             let hi = GetModuleHandleW(null());
             let cls = crate::wide("RustdowsRecStudioReentTest");
             let mut wc: WNDCLASSW = zeroed();

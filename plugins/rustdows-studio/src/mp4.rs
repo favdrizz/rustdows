@@ -1,21 +1,74 @@
-//! Screen recording: MP4 writer (Hardware HEVC / H.264 High Level 5.2 + BT.709 + AAC 192 kbps)
-//! through standard Windows Media Foundation. Zero NVIDIA GeForce Experience / NVENC DLL dependency.
+//! Screen recording: MP4 writer (Hardware HEVC Main / H.264 High Level 5.2 + PeakConstrainedVBR via ICodecAPI
+//! + BT.709 + AAC 192 kbps) through standard Windows Media Foundation. Zero NVIDIA / NVENC DLL dependency.
 use super::{
     cfg::VideoCodec,
     plan::{HZ, h264_level},
 };
-use std::{ffi::c_void, path::Path, ptr::null_mut};
+use std::{ffi::c_void, mem::size_of, path::Path, ptr::null_mut};
 use windows::{
     Win32::{
         Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::*,
+        System::Variant::VARIANT,
     },
     core::{GUID, HRESULT, Interface, PCWSTR, Result},
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
-/// Windows Media Foundation AAC MFT maximum supported bitrate (24_000 B/s = 192 kbps @ 48 kHz stereo).
 pub(super) const AAC_BYTES_PER_SEC: u32 = 24_000;
+
+#[repr(C)]
+struct RawVar {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    val: u64,
+    pad: u64,
+}
+
+fn var_bool(v: bool) -> VARIANT {
+    assert_eq!(size_of::<RawVar>(), size_of::<VARIANT>());
+    let raw = RawVar { vt: 11 /* VT_BOOL */, r1: 0, r2: 0, r3: 0, val: if v { 0xFFFF } else { 0 }, pad: 0 };
+    unsafe { std::mem::transmute_copy(&raw) }
+}
+
+fn var_u32(v: u32) -> VARIANT {
+    assert_eq!(size_of::<RawVar>(), size_of::<VARIANT>());
+    let raw = RawVar { vt: 19 /* VT_UI4 */, r1: 0, r2: 0, r3: 0, val: v as u64, pad: 0 };
+    unsafe { std::mem::transmute_copy(&raw) }
+}
+
+/// Tunes the hardware MFT encoder for crisp high-motion gaming & text clarity instead of WebRTC low-latency mode.
+unsafe fn tune_hardware_encoder(out: &IMFSinkWriter, stream: u32, bitrate_bps: u32, fps: u32) {
+    let mut api_raw = null_mut();
+    if out.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut api_raw).is_err() || api_raw.is_null() {
+        return;
+    }
+    let api = ICodecAPI::from_raw(api_raw);
+    let set_if_ok = |key: &GUID, val: VARIANT| -> bool {
+        let modifiable = api.IsModifiable(key).is_ok();
+        if modifiable {
+            api.SetValue(key, &val).is_ok()
+        } else {
+            api.SetValue(key, &val).is_ok()
+        }
+    };
+    // Disable low-latency single-frame VBV spikes so fast camera flicks stay sharp.
+    set_if_ok(&CODECAPI_AVEncCommonLowLatency, var_bool(false));
+    // Bias strongly toward visual fidelity over minimum encode latency (RTX/AMF/QSV hardware handles it easily).
+    set_if_ok(&CODECAPI_AVEncCommonQualityVsSpeed, var_u32(85));
+    // 2-second keyframe interval keeps scrubbing fast and detail high.
+    set_if_ok(&CODECAPI_AVEncMPVGOPSize, var_u32(fps.max(30) * 2));
+    // PeakConstrainedVBR (3) lets high-motion game scenes burst up to 1.5x mean bitrate.
+    let peak = ((bitrate_bps as u64 * 3 / 2).min(240_000_000)) as u32;
+    if set_if_ok(&CODECAPI_AVEncCommonRateControlMode, var_u32(3)) {
+        set_if_ok(&CODECAPI_AVEncCommonMeanBitRate, var_u32(bitrate_bps));
+        set_if_ok(&CODECAPI_AVEncCommonMaxBitRate, var_u32(peak));
+    } else {
+        set_if_ok(&CODECAPI_AVEncCommonMeanBitRate, var_u32(bitrate_bps));
+    }
+}
 
 type Create = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
 
@@ -81,17 +134,15 @@ impl Mf {
         t.SetUINT64(&MF_MT_FRAME_RATE, (fps.max(1) as u64) << 32 | 1)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        // Accurate BT.709 color signaling so encoded desktop/game colors match the display.
         let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
         let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
         let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-        // Set exact display aperture so HEVC/H.264 16px CTU padding (e.g. 1080 -> 1088) crops cleanly on playback.
         let area = MFVideoArea {
             OffsetX: MFOffset { fract: 0, value: 0 },
             OffsetY: MFOffset { fract: 0, value: 0 },
             Area: windows::Win32::Foundation::SIZE { cx: w, cy: h },
         };
-        let bytes = std::slice::from_raw_parts((&area as *const MFVideoArea).cast::<u8>(), std::mem::size_of::<MFVideoArea>());
+        let bytes = std::slice::from_raw_parts((&area as *const MFVideoArea).cast::<u8>(), size_of::<MFVideoArea>());
         let _ = t.SetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes);
         let _ = t.SetBlob(&MF_MT_GEOMETRIC_APERTURE, bytes);
         Ok(t)
@@ -127,8 +178,6 @@ pub(super) struct Mp4<'a> {
 }
 
 impl<'a> Mp4<'a> {
-    /// Creates an MP4 sink writer. With `VideoCodec::AutoHevc`, prefers hardware HEVC and falls back
-    /// transparently to H.264 High Profile Level 5.2 if no HEVC MFT accepts the stream.
     pub(super) unsafe fn create(
         mf: &'a Mf,
         path: &Path,
@@ -160,31 +209,35 @@ impl<'a> Mp4<'a> {
         sound: bool,
         gpu: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Mp4<'a>> {
-        let a: IMFAttributes = made(|p| (mf.attributes)(p, 3))?;
+        let a: IMFAttributes = made(|p| (mf.attributes)(p, 2))?;
         if let Some(gpu) = gpu {
             a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, gpu)?;
         }
-        let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
         let url = crate::wide(&path.to_string_lossy());
         let out: IMFSinkWriter = made(|p| (mf.writer)(PCWSTR(url.as_ptr()), null_mut(), a.as_raw(), p))?;
 
         let subtype = if hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 };
         let coded = mf.picture(subtype, w, h, fps)?;
         coded.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
-        if !hevc {
-            coded.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?; // High
+        if hevc {
+            let _ = coded.SetUINT32(&MF_MT_MPEG2_PROFILE, 1); // HEVC Main
+        } else {
+            coded.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?; // H.264 High
             coded.SetUINT32(&MF_MT_MPEG2_LEVEL, h264_level(w, h, fps))?; // 5.2 for >60fps or >1080p
         }
         let video = out.AddStream(&coded)?;
         let raw = mf.picture(&MFVideoFormat_RGB32, w, h, fps)?;
         raw.SetUINT32(&MF_MT_DEFAULT_STRIDE, w as u32 * 4)?;
         out.SetInputMediaType(video, &raw, None)?;
+        if gpu.is_some() {
+            tune_hardware_encoder(&out, video, bitrate_bps, fps);
+        }
 
         let mut audio = None;
         if sound {
             let coded_a = mf.sound(&MFAudioFormat_AAC)?;
-            coded_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SEC)?; // 192 kbps (max valid MF AAC)
+            coded_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SEC)?;
             let i = out.AddStream(&coded_a)?;
             let raw_a = mf.sound(&MFAudioFormat_PCM)?;
             raw_a.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;

@@ -1,0 +1,732 @@
+//! Standalone `Rustdows Studio` native-resolution screen recorder & per-app audio studio.
+//! Pure Rust, hardware Media Foundation HEVC/H.264 VBR, zero NVIDIA bloat, Alt+Tab safe.
+#![windows_subsystem = "windows"]
+#![allow(unsafe_op_in_unsafe_fn)]
+
+#[macro_use]
+extern crate rustdows_common;
+
+use std::{
+    mem::zeroed,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{
+        Gdi::*,
+        GdiPlus::{
+            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
+            GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath,
+            GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush,
+            GpGraphics, GpPath, GpSolidFill, PixelOffsetModeHalf, SmoothingModeAntiAlias,
+        },
+    },
+    System::{
+        Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
+        SystemInformation::GetLocalTime,
+        Threading::{OpenProcess, QueryFullProcessImageNameW},
+    },
+    UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext},
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::*,
+    },
+};
+
+mod audio;
+mod cfg;
+mod gpu;
+mod hud;
+mod ipc;
+mod mp4;
+mod plan;
+mod region;
+mod studio;
+mod wgc;
+
+use cfg::{AppAudioMode, CaptureMode, RecorderConfig};
+use plan::Rt;
+
+/// A finished recording: its file path, and why it ended early when nobody stopped it.
+pub(crate) type Film = (String, Option<String>);
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static ACTIVE_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static ACTIVE_LIVE: Mutex<Option<Arc<audio::LiveAudioControls>>> = Mutex::new(None);
+
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+pub(crate) fn appdata_rustdows_file(name: &str) -> PathBuf {
+    let base = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
+    let primary = base.join("Rustdows").join(name);
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = base.join(name);
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
+}
+
+pub(crate) fn appdata_rustdows_write_path(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Rustdows").join(name)
+}
+
+pub(crate) unsafe fn exe_of(h: HWND) -> String {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, &mut pid);
+    if pid == 0 {
+        return String::new();
+    }
+    let p = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if p.is_null() {
+        return String::new();
+    }
+    let (mut b, mut n) = ([0u16; 520], 520u32);
+    let ok = QueryFullProcessImageNameW(p, 0, b.as_mut_ptr(), &mut n);
+    CloseHandle(p);
+    if ok == 0 { String::new() } else { String::from_utf16_lossy(&b[..n as usize]).to_lowercase() }
+}
+
+pub(crate) unsafe fn open_path(path: &Path) {
+    let target = wide(&path.to_string_lossy());
+    let verb = wide("open");
+    ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+}
+
+pub(crate) unsafe fn force_fg(hw: HWND) {
+    if IsIconic(hw) != 0 {
+        ShowWindow(hw, SW_RESTORE);
+    }
+    rustdows_common::fg::take_foreground(hw);
+}
+
+fn argb(colorref: u32, alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let r = colorref & 0xFF;
+    let g = (colorref >> 8) & 0xFF;
+    let b = (colorref >> 16) & 0xFF;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+pub(crate) unsafe fn fill_round(dc: HDC, x: f32, y: f32, w: f32, h: f32, rad: f32, col: u32, alpha: f32) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    let d = (rad * 2.0).min(w).min(h);
+    if d <= 0.5 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        let br = CreateSolidBrush(col);
+        let rc = RECT {
+            left: x.round() as i32,
+            top: y.round() as i32,
+            right: (x + w).round() as i32,
+            bottom: (y + h).round() as i32,
+        };
+        FillRect(dc, &rc, br);
+        DeleteObject(br);
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let mut path: *mut GpPath = null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) == 0 && !path.is_null() {
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+        let mut br: *mut GpSolidFill = null_mut();
+        if GdipCreateSolidFill(argb(col, alpha), &mut br) == 0 && !br.is_null() {
+            GdipFillPath(g, br as *mut GpBrush, path);
+            GdipDeleteBrush(br as *mut GpBrush);
+        }
+        GdipDeletePath(path);
+    }
+    GdipDeleteGraphics(g);
+}
+
+/// RAII guard pairing `CoInitializeEx` with `CoUninitialize` (only when init succeeded, never on `RPC_E_CHANGED_MODE`).
+pub(crate) struct ComGuard(bool);
+
+impl ComGuard {
+    pub(crate) unsafe fn sta() -> Self {
+        Self(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok())
+    }
+
+    pub(crate) unsafe fn mta() -> Self {
+        Self(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+pub(crate) fn running_local() -> bool {
+    RUNNING.load(Relaxed)
+}
+
+pub(crate) fn running() -> bool {
+    running_local()
+}
+
+pub(crate) fn stop_local() {
+    if let Ok(g) = ACTIVE_STOP.lock() {
+        if let Some(s) = g.as_ref() {
+            s.store(true, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn toggle_mic_mute_local() {
+    if let Ok(g) = ACTIVE_LIVE.lock() {
+        if let Some(l) = g.as_ref() {
+            let prev = l.mic_muted.load(Relaxed);
+            l.mic_muted.store(!prev, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn stop_text() -> &'static str {
+    t!("Стоп", "Stop", ja: "停止", pt: "Parar", zh: "停止", cs: "Zastavit", es: "Detener", de: "Stopp", fr: "Arrêter", tr: "Durdur", tw: "停止", ko: "중지", uk: "Стоп")
+}
+
+pub(crate) fn start_local(r: Rt, sound_flag: bool) {
+    let mut c = RecorderConfig::load();
+    c.mode = CaptureMode::Region;
+    if !sound_flag {
+        c.app_audio = AppAudioMode::Muted;
+    } else if c.app_audio == AppAudioMode::Muted {
+        c.app_audio = AppAudioMode::FullSystem;
+    }
+    let hz = unsafe { cfg::resolve_monitor_hz(c.monitor_idx) };
+    start_configured(c, None, 0, r, 0, hz);
+}
+
+/// Starts a full Studio-configured recording (isolated window, full monitor, or region).
+/// For `CaptureMode::Window`, `r` carries the window's host monitor rect so minimized/Alt-Tabbed
+/// games always record at full native monitor resolution instead of 160x160.
+pub(crate) fn start_configured(
+    cfg: RecorderConfig,
+    target_hwnd: Option<isize>,
+    audio_pid: u32,
+    r: Rt,
+    monitor_hmon: isize,
+    monitor_hz: u32,
+) {
+    if RUNNING.swap(true, Relaxed) {
+        return;
+    }
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let live = Arc::new(audio::LiveAudioControls::from_cfg(&cfg));
+    if let Ok(mut g) = ACTIVE_STOP.lock() {
+        *g = Some(stop_flag.clone());
+    }
+    if let Ok(mut g) = ACTIVE_LIVE.lock() {
+        *g = Some(live.clone());
+    }
+    unsafe { ipc::notify_bar_state(true) };
+    let fps = cfg.fps.resolve(monitor_hz);
+    thread::spawn(move || {
+        let result = unsafe { session(cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, stop_flag, live) };
+        if let Ok(mut g) = ACTIVE_STOP.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = ACTIVE_LIVE.lock() {
+            *g = None;
+        }
+        unsafe {
+            ipc::notify_bar_done(&result);
+            ipc::notify_bar_state(false);
+        }
+        RUNNING.store(false, Relaxed);
+        ipc::notify_host_idle();
+    });
+}
+
+fn new_file(dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut t: SYSTEMTIME = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    let stem = format!(
+        "Recording {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    (1..)
+        .map(|n| dir.join(if n == 1 { format!("{stem}.mp4") } else { format!("{stem} ({n}).mp4") }))
+        .find(|p| !p.exists())
+        .ok_or_else(String::new)
+}
+
+unsafe fn session(
+    cfg: RecorderConfig,
+    target_hwnd: Option<isize>,
+    audio_pid: u32,
+    r: Rt,
+    monitor_hmon: isize,
+    fps: u32,
+    stop_flag: Arc<AtomicBool>,
+    live: Arc<audio::LiveAudioControls>,
+) -> Result<Film, String> {
+    SetThreadDpiAwarenessContext(-4isize as _);
+    if cfg.countdown.seconds() > 0 {
+        hud::run_countdown(r, cfg.countdown.seconds(), cfg.hide_hud_in_video, &stop_flag);
+        if stop_flag.load(Relaxed) {
+            return Err(String::from("Cancelled"));
+        }
+    }
+    let path = new_file(&cfg.output_dir)?;
+    let paused = Arc::new(AtomicBool::new(false));
+    let time_100ns = Arc::new(AtomicI64::new(0));
+    let fps_atom = Arc::new(AtomicU32::new(fps));
+    let show_frame = cfg.mode == CaptureMode::Region;
+    let (ring, pill) = hud::create_hud(
+        r,
+        show_frame,
+        cfg.hide_hud_in_video,
+        cfg.mic_enabled,
+        cfg.click_highlight,
+        stop_flag.clone(),
+        paused.clone(),
+        time_100ns.clone(),
+        fps_atom,
+        live.clone(),
+    );
+    if pill.is_null() {
+        return Err("CreateWindowEx".into());
+    }
+    let (file, to) = (path.clone(), pill as isize);
+    let stop_w = stop_flag.clone();
+    let worker = thread::spawn(move || {
+        let result = capture(&cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, &file, &stop_w, &paused, &time_100ns, live);
+        PostMessageW(to as HWND, hud::OVER_MSG, 0, 0);
+        result
+    });
+    let mut m: MSG = zeroed();
+    while rustdows_common::msg::next(&mut m) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    stop_flag.store(true, Relaxed);
+    if !ring.is_null() {
+        DestroyWindow(ring);
+    }
+    let why = worker.join().unwrap_or_else(|_| Err(String::new()))?;
+    Ok((path.to_string_lossy().into_owned(), why))
+}
+
+struct Pointer {
+    r: Rt,
+    known: (HCURSOR, i32, i32),
+}
+
+impl Pointer {
+    fn new(r: Rt) -> Pointer {
+        Pointer { r, known: (null_mut(), 0, 0) }
+    }
+
+    unsafe fn now(&mut self) -> Option<(windows::Win32::UI::WindowsAndMessaging::HCURSOR, i32, i32)> {
+        let mut c: CURSORINFO = zeroed();
+        c.cbSize = size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut c) == 0 || c.flags != CURSOR_SHOWING || c.hCursor.is_null() {
+            return None;
+        }
+        if self.known.0 != c.hCursor {
+            let mut i: ICONINFO = zeroed();
+            if GetIconInfo(c.hCursor, &mut i) == 0 {
+                return None;
+            }
+            DeleteObject(i.hbmMask);
+            DeleteObject(i.hbmColor);
+            self.known = (c.hCursor, i.xHotspot as i32, i.yHotspot as i32);
+        }
+        let (x, y) = (c.ptScreenPos.x - self.r.0 - self.known.1, c.ptScreenPos.y - self.r.1 - self.known.2);
+        let near = x > -256 && y > -256 && x < self.r.2 - self.r.0 && y < self.r.3 - self.r.1;
+        near.then_some((windows::Win32::UI::WindowsAndMessaging::HCURSOR(c.hCursor), x, y))
+    }
+}
+
+struct Screen {
+    r: Rt,
+    size: (i32, i32),
+    dc: HDC,
+    old: HGDIOBJ,
+    bmp: HBITMAP,
+    bits: *mut u8,
+}
+
+impl Screen {
+    unsafe fn new(r: Rt, size: (i32, i32)) -> Option<Screen> {
+        let scr = GetDC(null_mut());
+        let dc = CreateCompatibleDC(scr);
+        let mut bi: BITMAPINFO = zeroed();
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size.0,
+            biHeight: -size.1,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..zeroed()
+        };
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        ReleaseDC(null_mut(), scr);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        SetStretchBltMode(dc, COLORONCOLOR as _);
+        Some(Screen { r, size, dc, old, bmp, bits: bits.cast() })
+    }
+
+    unsafe fn grab(&mut self, pointer: Option<&mut Pointer>) -> &[u8] {
+        let ((l, t, r, b), (w, h)) = (self.r, self.size);
+        let scr = GetDC(null_mut());
+        if w == (r - l) & !1 && h == (b - t) & !1 {
+            BitBlt(self.dc, 0, 0, w, h, scr, l, t, SRCCOPY);
+        } else {
+            StretchBlt(self.dc, 0, 0, w, h, scr, l, t, r - l, b - t, SRCCOPY);
+        }
+        ReleaseDC(null_mut(), scr);
+        if let Some(p) = pointer && let Some((cursor, x, y)) = p.now() {
+            DrawIconEx(self.dc, x * w / (r - l), y * h / (b - t), cursor.0, 0, 0, 0, null_mut(), DI_NORMAL);
+        }
+        GdiFlush();
+        std::slice::from_raw_parts(self.bits, w as usize * h as usize * 4)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+enum Source {
+    Wgc(wgc::Wgc),
+    Gpu(gpu::Gpu),
+    Gdi(Screen),
+}
+
+impl Source {
+    unsafe fn send(&mut self, out: &mp4::Mp4, pointer: &mut Pointer, show_cursor: bool, n: i64) -> windows::core::Result<()> {
+        match self {
+            Source::Wgc(w) => out.frame_on_gpu(&w.grab()?, n),
+            Source::Gpu(g) => {
+                let p = if show_cursor { pointer.now() } else { None };
+                out.frame_on_gpu(&g.grab(p)?, n)
+            }
+            Source::Gdi(s) => out.frame(s.grab(show_cursor.then_some(pointer)), n),
+        }
+    }
+}
+
+struct HiResTimer(HANDLE);
+
+impl HiResTimer {
+    unsafe fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{CreateWaitableTimerExW, TIMER_ALL_ACCESS};
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;
+        let h = CreateWaitableTimerExW(null(), null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    unsafe fn wait_100ns(&self, delta_100ns: i64) {
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        if delta_100ns <= 0 {
+            return;
+        }
+        let due = -delta_100ns;
+        if SetWaitableTimer(self.0, &due, 0, None, null(), 0) != 0 {
+            WaitForSingleObject(self.0, 250);
+        }
+    }
+}
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+unsafe fn open_source<'a>(
+    mf: &'a mp4::Mf,
+    cfg: &RecorderConfig,
+    target_hwnd: Option<isize>,
+    r: Rt,
+    monitor_hmon: isize,
+    fps: u32,
+    want_audio: bool,
+    path: &Path,
+) -> Result<(Source, mp4::Mp4<'a>), String> {
+    let monitor_size = ((r.2 - r.0).max(640), (r.3 - r.1).max(360));
+    let try_open_wgc = |target: wgc::WgcTarget| -> Option<(Source, mp4::Mp4<'a>)> {
+        if !wgc::Wgc::supported() {
+            return None;
+        }
+        let mut w = wgc::Wgc::open(mf, target, monitor_size, cfg.show_cursor, cfg.hide_yellow_border).ok()?;
+        let (vw, vh) = w.size;
+        let bps = plan::bitrate_for(vw, vh, fps, cfg.quality, cfg.codec);
+        let out = mp4::Mp4::create(mf, path, vw, vh, fps, bps, cfg.codec, want_audio, Some(&w.manager)).ok()?;
+        let tex = w.grab().ok()?;
+        out.frame_on_gpu(&tex, 0).ok()?;
+        Some((Source::Wgc(w), out))
+    };
+
+    if cfg.mode == CaptureMode::Window && let Some(hw) = target_hwnd {
+        if let Some(opened) = try_open_wgc(wgc::WgcTarget::Window(hw)) {
+            return Ok(opened);
+        }
+    }
+    if cfg.mode == CaptureMode::Monitor && monitor_hmon != 0 {
+        if let Some(opened) = try_open_wgc(wgc::WgcTarget::Monitor(monitor_hmon)) {
+            return Ok(opened);
+        }
+    }
+
+    let (vw, vh) = plan::video_size(r.2 - r.0, r.3 - r.1);
+    let bps = plan::bitrate_for(vw, vh, fps, cfg.quality, cfg.codec);
+    if let Some(mut g) = gpu::Gpu::open(mf, r, (vw, vh)) {
+        if let Ok(out) = mp4::Mp4::create(mf, path, vw, vh, fps, bps, cfg.codec, want_audio, Some(&g.manager)) {
+            let p = if cfg.show_cursor { Pointer::new(r).now() } else { None };
+            if let Ok(tex) = g.grab(p) && out.frame_on_gpu(&tex, 0).is_ok() {
+                return Ok((Source::Gpu(g), out));
+            }
+        }
+    }
+
+    let mut screen = Screen::new(r, (vw, vh)).ok_or("CreateDIBSection")?;
+    let out = mp4::Mp4::create(mf, path, vw, vh, fps, bps, cfg::VideoCodec::H264, want_audio, None).map_err(|e| e.message())?;
+    let mut ptr = Pointer::new(r);
+    out.frame(screen.grab(cfg.show_cursor.then_some(&mut ptr)), 0).map_err(|e| e.message())?;
+    Ok((Source::Gdi(screen), out))
+}
+
+unsafe fn capture(
+    cfg: &RecorderConfig,
+    target_hwnd: Option<isize>,
+    audio_pid: u32,
+    r: Rt,
+    monitor_hmon: isize,
+    fps: u32,
+    path: &Path,
+    until: &AtomicBool,
+    paused: &AtomicBool,
+    time_100ns: &AtomicI64,
+    live: Arc<audio::LiveAudioControls>,
+) -> Result<Option<String>, String> {
+    SetThreadDpiAwarenessContext(-4isize as _);
+    let _com = ComGuard::mta();
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    let Some(mf) = mp4::Mf::load() else {
+        return Err(t!("В этой Windows нет Media Foundation: установите Media Feature Pack", "This Windows has no Media Foundation: install the Media Feature Pack", tr: "Bu Windows'ta Media Foundation bulunamadı: Media Feature Pack yükleyin", zh: "此 Windows 缺少 Media Foundation：请安装媒体功能包", tw: "此 Windows 缺少 Media Foundation：請安裝媒體功能套件", uk: "У цій Windows немає Media Foundation: установіть Media Feature Pack").into());
+    };
+    let mut audio_eng = audio::AudioEngine::open(cfg, audio_pid, path, live);
+    let want_audio = audio_eng.wants_audio_stream();
+
+    let result = open_source(&mf, cfg, target_hwnd, r, monitor_hmon, fps, want_audio, path).and_then(|(mut source, out)| {
+        let recorded = record(&mut source, &mut audio_eng, &out, r, fps, cfg.show_cursor, until, paused, time_100ns);
+        audio_eng.finish();
+        let closed = out.finish();
+        match (recorded, closed) {
+            (Err(why), Err(_)) | (Ok(()), Err(why)) => Err(why.message()),
+            (recorded, Ok(())) => Ok(recorded.err().map(|e| e.message())),
+        }
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+unsafe fn record(
+    source: &mut Source,
+    audio_eng: &mut audio::AudioEngine,
+    out: &mp4::Mp4,
+    r: Rt,
+    fps: u32,
+    show_cursor: bool,
+    until: &AtomicBool,
+    paused: &AtomicBool,
+    time_100ns: &AtomicI64,
+) -> windows::core::Result<()> {
+    let mut pointer = Pointer::new(r);
+    let timer = HiResTimer::new();
+    let (begin, mut clock) = (Instant::now(), plan::Clock::default());
+    let (mut last, mut written, mut pcm) = (0i64, 0i64, Vec::with_capacity(16384));
+    let mut was_paused = false;
+    let want_audio = audio_eng.wants_audio_stream();
+
+    while !until.load(Relaxed) {
+        let round = Instant::now();
+        let real = ((round - begin).as_nanos() / 100) as i64;
+        let p = paused.load(Relaxed);
+        if p != was_paused {
+            clock.set_paused(real, p);
+            was_paused = p;
+        }
+        let now = clock.tick(real);
+        time_100ns.store(now, Relaxed);
+
+        if !p {
+            let n = now * fps as i64 / 10_000_000;
+            if n > last {
+                source.send(out, &mut pointer, show_cursor, n)?;
+                last = n;
+            }
+        }
+        if want_audio {
+            audio_eng.pump(p, &mut pcm);
+            if !p {
+                let hole = plan::silence(now, written + pcm.len() as i64 / 4);
+                pcm.resize(pcm.len() + hole as usize * 4, 0);
+                if !pcm.is_empty() {
+                    out.sound(&pcm, written)?;
+                    written += pcm.len() as i64 / 4;
+                    pcm.clear();
+                }
+            }
+        }
+        let next_100ns = if p {
+            250_000 // 25 ms idle poll while paused
+        } else {
+            ((last + 1) * 10_000_000 / fps as i64 + 1 - now).max(5_000)
+        };
+        let spent = (round.elapsed().as_nanos() / 100) as i64;
+        let wait = next_100ns - spent;
+        if wait > 0 {
+            match &timer {
+                Some(t) => t.wait_100ns(wait),
+                None => thread::sleep(Duration::from_nanos(wait as u64 * 100)),
+            }
+        }
+    }
+    Ok(())
+}
+
+unsafe fn init_dpi_awareness() {
+    if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+        SetProcessDPIAware();
+    }
+}
+
+fn main() {
+    unsafe {
+        init_dpi_awareness();
+        rustdows_common::style::load_private_fonts();
+        let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
+        inp.GdiplusVersion = 1;
+        GdiplusStartup(&mut tok, &inp, null_mut());
+
+        let argv: Vec<String> = std::env::args().collect();
+        if let Some((r, sound)) = ipc::parse_region_args(&argv) {
+            ipc::run_host(ipc::HostStart::Region(r, sound));
+        } else {
+            ipc::run_host(ipc::HostStart::Studio);
+        }
+        rustdows_common::vsync::stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Uploads 4 shifted high-detail textured/checkerboard+gradient 1920x1080 frames (simulating moving game detail)
+    /// for 60 frames @ 60 FPS and 120 frames @ 120 FPS, proving RTX/GPU hardware encoding produces
+    /// full 1920x1080 resolution, high VBR bitrate, and low pixel error (near-lossless clarity).
+    #[test]
+    #[ignore]
+    fn recorder_hw_60_120_high_entropy_verify() {
+        unsafe {
+            SetThreadDpiAwarenessContext(-4isize as _);
+            let _com = ComGuard::mta();
+            let mf = mp4::Mf::load().expect("Media Foundation");
+            let (w, h) = (1920i32, 1080i32);
+            let px_frames: Vec<Vec<u8>> = (0..4i32)
+                .map(|k| {
+                    let mut px = vec![0u8; (w * h * 4) as usize];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let sx = x + k * 19;
+                            let sy = y + k * 11;
+                            let i = ((y * w + x) * 4) as usize;
+                            let checker = (((sx / 8) + (sy / 8)) & 1) as u8 * 90;
+                            let fine = (((sx * 3 + sy * 5) ^ (sx * 7 - sy * 2)) & 0x3F) as u8;
+                            let b = ((sx.rem_euclid(w) * 255 / w) as u8).saturating_add(fine / 2);
+                            let g = ((sy.rem_euclid(h) * 255 / h) as u8).saturating_add(checker / 2);
+                            let r = checker.saturating_add(fine);
+                            px[i] = b;
+                            px[i + 1] = g;
+                            px[i + 2] = r;
+                            px[i + 3] = 255;
+                        }
+                    }
+                    px
+                })
+                .collect();
+            for fps in [60u32, 120u32] {
+                let path = std::env::temp_dir().join(format!("rustdows-studio-quality-{fps}fps.mp4"));
+                let _ = std::fs::remove_file(&path);
+                let g = gpu::Gpu::prepare(&mf, (0, 0, w, h), (w, h)).expect("D3D11 GPU");
+                let bps = plan::bitrate_for(w, h, fps, cfg::QualityPreset::ScreenIdentical, cfg::VideoCodec::AutoHevc);
+                let out = mp4::Mp4::create(&mf, &path, w, h, fps, bps, cfg::VideoCodec::AutoHevc, false, Some(&g.manager)).expect("MP4 create");
+                let hevc = out.used_hevc;
+                let textures: Vec<_> = px_frames.iter().map(|px| g.upload(px).expect("upload")).collect();
+                for n in 0..(fps as i64) {
+                    out.frame_on_gpu(&textures[(n as usize) % 4], n).expect("frame_on_gpu");
+                }
+                out.finish().expect("finish");
+                let file_bytes = std::fs::metadata(&path).expect("metadata").len();
+                let actual_bps = file_bytes * 8; // 1.0 s clip
+                let film = mp4::play(&mf, &path, 0).expect("play");
+                let mut sum_err = 0u64;
+                let mut count = 0u64;
+                for y in (0..h as usize).step_by(4) {
+                    for x in (0..w as usize).step_by(4) {
+                        let i = (y * w as usize + x) * 4;
+                        for ch in 0..3 {
+                            sum_err += (film.px[i + ch] as i32 - px_frames[0][i + ch] as i32).unsigned_abs() as u64;
+                            count += 1;
+                        }
+                    }
+                }
+                let mae = sum_err as f64 / count as f64;
+                println!(
+                    "QUALITY {fps} FPS (hevc={hevc}): size={:?}, frames={}, target={} Mbps, actual={:.1} Mbps, MAE={mae:.2}/255",
+                    film.size,
+                    film.frames,
+                    bps / 1_000_000,
+                    actual_bps as f64 / 1_000_000.0
+                );
+                let _ = std::fs::remove_file(&path);
+                assert_eq!(film.size.0, w as usize);
+                assert!(film.size.1 >= h as usize, "height shrunk to {}", film.size.1);
+                assert_eq!(film.frames, fps as usize);
+                assert!(actual_bps >= 15_000_000, "actual bitrate too low: {:.1} Mbps", actual_bps as f64 / 1_000_000.0);
+                assert!(mae < 6.5, "pixel error too high: {mae:.2}/255");
+            }
+        }
+    }
+}

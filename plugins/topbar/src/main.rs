@@ -1658,39 +1658,14 @@ fn main() {
             screenshot();
             return;
         }
-        // `topbar --recorder-host`: isolated out-of-process screen recorder host (Studio + Capture + HUD).
-        if std::env::args().any(|a| a == "--recorder-host") {
-            init_dpi_awareness();
-            rustdows_common::style::load_private_fonts();
-            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
-            inp.GdiplusVersion = 1;
-            GdiplusStartup(&mut tok, &inp, null_mut());
-            rec::ipc::run_host(rec::ipc::HostStart::Studio);
-            return;
-        }
-        // `topbar --recorder-region l t r b sound`: isolated region recording spawned by `clip.rs`.
-        if let Some((r, sound)) = rec::ipc::parse_region_args(&argv) {
-            init_dpi_awareness();
-            rustdows_common::style::load_private_fonts();
-            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
-            inp.GdiplusVersion = 1;
-            GdiplusStartup(&mut tok, &inp, null_mut());
-            rec::ipc::run_host(rec::ipc::HostStart::Region(r, sound));
-            return;
-        }
-        // `topbar --recorder`: open Rustdows Recorder Studio (forwards to the running bar so it spawns an isolated host).
+        // `topbar --recorder`: open standalone Rustdows Studio (forwards to the running bar if present, UIPI-safe).
         if std::env::args().any(|a| a == "--recorder") {
             let open_msg = RegisterWindowMessageW(wide("RustdowsOpenRecorder").as_ptr());
             let existing = FindWindowW(wide("topbar").as_ptr(), wide("topbar").as_ptr());
             if !existing.is_null() && open_msg != 0 && PostMessageW(existing, open_msg, 0, 0) != 0 {
                 return;
             }
-            init_dpi_awareness();
-            rustdows_common::style::load_private_fonts();
-            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
-            inp.GdiplusVersion = 1;
-            GdiplusStartup(&mut tok, &inp, null_mut());
-            rec::ipc::run_host(rec::ipc::HostStart::Studio);
+            rec::open_studio();
             return;
         }
         // `topbar --clip [video]`: the clipper of Win+Shift+S without a bar, until it and a recording it started are done

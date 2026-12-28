@@ -1,4 +1,4 @@
-//! Persistent configuration, monitor enumeration, and option enums for Rustdows Recorder Studio.
+//! Persistent configuration, monitor enumeration, and option enums for Rustdows Studio.
 
 use super::plan::Rt;
 use std::path::PathBuf;
@@ -27,9 +27,9 @@ impl CaptureMode {
     }
     pub(crate) fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "monitor" => Self::Monitor,
+            "window" => Self::Window,
             "region" => Self::Region,
-            _ => Self::Window,
+            _ => Self::Monitor,
         }
     }
 }
@@ -218,7 +218,7 @@ pub(crate) struct RecorderConfig {
 impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
-            mode: CaptureMode::Window,
+            mode: CaptureMode::Monitor,
             monitor_idx: 0,
             fps: FpsChoice::Fps60,
             quality: QualityPreset::ScreenIdentical,
@@ -245,20 +245,17 @@ pub(crate) fn default_output_dir() -> PathBuf {
     base.join(r"Videos\Screen Recordings")
 }
 
-pub(crate) fn config_path() -> PathBuf {
-    crate::appdata_file("recorder.txt")
-}
-
 impl RecorderConfig {
     pub(crate) fn load() -> Self {
-        let Ok(text) = std::fs::read_to_string(config_path()) else {
+        let p = crate::appdata_rustdows_file("recorder.txt");
+        let Ok(text) = std::fs::read_to_string(p) else {
             return Self::default();
         };
         Self::parse(&text)
     }
 
     pub(crate) fn save(&self) {
-        let p = config_path();
+        let p = crate::appdata_rustdows_write_path("recorder.txt");
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -330,7 +327,6 @@ pub(crate) struct MonitorInfo {
     pub hmon: isize,
 }
 
-/// Returns active monitors with physical pixel bounds and current refresh rate.
 pub(crate) unsafe fn list_monitors() -> Vec<MonitorInfo> {
     unsafe extern "system" fn cb(hm: HMONITOR, _dc: HDC, _rc: *mut RECT, lp: LPARAM) -> i32 {
         let out = &mut *(lp as *mut Vec<MonitorInfo>);
@@ -375,7 +371,7 @@ mod tests {
     #[test]
     fn config_round_trips_every_field() {
         let cfg = RecorderConfig {
-            mode: CaptureMode::Monitor,
+            mode: CaptureMode::Window,
             monitor_idx: 1,
             fps: FpsChoice::MonitorNative,
             quality: QualityPreset::High,
@@ -396,6 +392,12 @@ mod tests {
         };
         let parsed = RecorderConfig::parse(&cfg.serialize());
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn default_mode_is_monitor_for_alt_tab_reliability() {
+        assert_eq!(RecorderConfig::default().mode, CaptureMode::Monitor);
+        assert_eq!(CaptureMode::parse("unknown"), CaptureMode::Monitor);
     }
 
     #[test]

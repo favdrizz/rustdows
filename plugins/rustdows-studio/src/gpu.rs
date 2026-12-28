@@ -1,5 +1,4 @@
 //! Screen recording: D3D11 zero-copy capture (Desktop Duplication + 6-surface ring pool + BT.709 VideoProcessor).
-//! `open` returns `None` when a region spans monitors, is rotated, or the driver refuses duplication.
 use super::{mp4::Mf, plan::Rt};
 use std::time::{Duration, Instant};
 use windows::{
@@ -17,10 +16,9 @@ use windows::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
-const PATCH: i32 = 256; // largest pointer Windows draws
-const RING_LEN: usize = 6; // pre-allocated GPU surfaces so 120/180 FPS never stalls on CreateTexture2D
+const PATCH: i32 = 256;
+const RING_LEN: usize = 6;
 
-/// Pre-allocated ring buffer of BGRA default textures passed to the Media Foundation hardware encoder.
 pub(super) struct RingPool {
     textures: Vec<ID3D11Texture2D>,
     next: usize,
@@ -68,7 +66,6 @@ impl VideoBlitter {
         };
         let enumerator = vdev.CreateVideoProcessorEnumerator(&desc)?;
         let vp = vdev.CreateVideoProcessor(&enumerator, 0)?;
-        // Set full-range BT.709 RGB color space on input/output so text and colors stay screen-identical.
         let cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
         vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &cs);
         vctx.VideoProcessorSetOutputColorSpace(&vp, &cs);
@@ -83,7 +80,6 @@ impl VideoBlitter {
         if (sw, sh) != self.in_size {
             *self = Self::new(device, ctx, (sw, sh), self.out_size)?;
         }
-        // Letterbox preserving aspect ratio inside the fixed encoder surface.
         let (ow, oh) = (self.out_size.0 as f64, self.out_size.1 as f64);
         let scale = (ow / sw as f64).min(oh / sh as f64);
         let dw = ((sw as f64 * scale).round() as i32).clamp(2, self.out_size.0 as i32);
@@ -125,7 +121,7 @@ pub(super) struct Gpu {
     pub(super) device: ID3D11Device,
     pub(super) ctx: ID3D11DeviceContext,
     output: IDXGIOutput1,
-    frames: Option<IDXGIOutputDuplication>, // None: lost (UAC, lock screen, mode change)
+    frames: Option<IDXGIOutputDuplication>,
     tried: Instant,
     from: (i32, i32),
     monitor: (u32, u32),
@@ -242,7 +238,6 @@ impl Gpu {
         new
     }
 
-    /// Copies the latest frame into the next pre-allocated ring surface (zero per-frame GPU allocation).
     pub(super) unsafe fn grab(&mut self, pointer: Option<(HCURSOR, i32, i32)>) -> Result<ID3D11Texture2D> {
         self.update(0);
         let t = self.ring.take();

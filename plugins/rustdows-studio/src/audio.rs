@@ -109,6 +109,7 @@ pub(crate) struct AppTarget {
     pub pid: u32,
     pub title: String,
     pub exe: String,
+    pub is_iconic: bool,
 }
 
 /// Lists visible, non-cloaked top-level application/game windows for window capture and per-app audio isolation.
@@ -119,7 +120,7 @@ pub(crate) unsafe fn list_audio_target_apps() -> Vec<AppTarget> {
     }
     unsafe extern "system" fn cb(w: windows::Win32::Foundation::HWND, lp: windows::Win32::Foundation::LPARAM) -> windows::core::BOOL {
         let ctx = &mut *(lp.0 as *mut Ctx);
-        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+        if !IsWindowVisible(w).as_bool() {
             return true.into();
         }
         if GetWindow(w, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
@@ -139,7 +140,7 @@ pub(crate) unsafe fn list_audio_target_apps() -> Vec<AppTarget> {
         let cls_s = String::from_utf16_lossy(&cls[..cn]);
         if matches!(
             cls_s.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "topbar" | "topbar_fly" | "RustdowsRec" | "RustdowsRecFrame" | "RustdowsRecStudio" | "RustdowsRecHost" | "RustdowsClip"
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "topbar" | "topbar_fly" | "RustdowsRec" | "RustdowsRecFrame" | "RustdowsRecStudio" | "RustdowsRecHost" | "RustdowsStudioRegion" | "RustdowsClip"
         ) {
             return true.into();
         }
@@ -148,9 +149,21 @@ pub(crate) unsafe fn list_audio_target_apps() -> Vec<AppTarget> {
         if (ex & windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW) != 0 {
             return true.into();
         }
-        let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(w.0, &mut rc) == 0 || rc.right - rc.left < 160 || rc.bottom - rc.top < 120 {
-            return true.into();
+        let iconic = IsIconic(w).as_bool();
+        if !iconic {
+            let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(w.0, &mut rc) == 0 || rc.right - rc.left < 160 || rc.bottom - rc.top < 120 {
+                return true.into();
+            }
+        } else {
+            let mut wp: windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT = zeroed();
+            wp.length = size_of::<windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>() as u32;
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowPlacement(w.0, &mut wp) != 0 {
+                let nr = wp.rcNormalPosition;
+                if nr.right > nr.left && nr.bottom > nr.top && (nr.right - nr.left < 160 || nr.bottom - nr.top < 120) {
+                    return true.into();
+                }
+            }
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, Some(&mut pid));
@@ -168,7 +181,7 @@ pub(crate) unsafe fn list_audio_target_apps() -> Vec<AppTarget> {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        ctx.out.push(AppTarget { hwnd: w.0 as isize, pid, title, exe: exe_stem });
+        ctx.out.push(AppTarget { hwnd: w.0 as isize, pid, title, exe: exe_stem, is_iconic: iconic });
         true.into()
     }
     let mut ctx = Ctx { out: Vec::new(), seen_pid: HashSet::new() };
@@ -566,7 +579,7 @@ pub(crate) unsafe fn probe_vu_tick(
     stop: &AtomicBool,
     my_gen: u64,
 ) {
-    let _com = super::ComGuard::mta();
+    let _com = crate::ComGuard::mta();
     let mut app_s = if stop.load(Relaxed) {
         None
     } else {

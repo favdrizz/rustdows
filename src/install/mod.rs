@@ -185,6 +185,7 @@ pub(crate) fn leftovers(name: &str) -> bool {
         "photoview" => pv_dir(),
         "rust-settings" => st_dir(),
         "rust-shortcuts" => ks_dir(),
+        "rustdows-studio" => studio_dir(),
         "wallpapers" => wp_dir(),
         "rust-explorer-app" => files_dir(),
         "wintools" => wt_dir(), // Notepad and the rest are still redirected to the exe that is gone

@@ -74,6 +74,10 @@ pub(crate) fn ks_dir() -> PathBuf {
     program_files().join("rust-shortcuts")
 }
 
+pub(crate) fn studio_dir() -> PathBuf {
+    program_files().join("rustdows-studio")
+}
+
 pub(crate) fn pu_dir() -> PathBuf {
     program_files().join("purge")
 }
@@ -261,6 +265,24 @@ pub(crate) fn ks_install() -> Result<(), String> {
 
 pub(crate) fn ks_uninstall() -> Result<(), String> {
     tool_remove("rust-shortcuts.exe", &ks_dir(), Some("Rustdows Shortcuts"));
+    Ok(())
+}
+
+pub(crate) fn studio_install() -> Result<(), String> {
+    tool_install("rustdows-studio.exe", &studio_dir(), Some("Rustdows Studio"))?;
+    let dst = studio_dir().join("rustdows-studio.exe");
+    let script = format!(
+        "$d=[Environment]::GetFolderPath('Desktop'); $p=Join-Path $d 'Rustdows Studio.lnk'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); $s.TargetPath='{}'; $s.IconLocation='{},0'; $s.Save()",
+        dst.display().to_string().replace('\'', "''"),
+        dst.display().to_string().replace('\'', "''")
+    );
+    soft("Rustdows Studio Desktop", run("powershell", &["-NoProfile", "-Command", &script]));
+    Ok(())
+}
+
+pub(crate) fn studio_uninstall() -> Result<(), String> {
+    let _ = run("powershell", &["-NoProfile", "-Command", "$p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Rustdows Studio.lnk'; if(Test-Path $p){Remove-Item $p -Force}"]);
+    tool_remove("rustdows-studio.exe", &studio_dir(), Some("Rustdows Studio"));
     Ok(())
 }
 

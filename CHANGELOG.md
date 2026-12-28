@@ -2,6 +2,20 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.2
+
+### Added
+- **Standalone `Rustdows Studio` desktop application (`rustdows-studio`, `topbar`, `rustdows`):**
+  - Split the screen recorder out of `topbar.exe` into its own standalone executable (`C:\Program Files\rustdows-studio\rustdows-studio.exe`) with a bespoke multi-size Liquid Glass camera icon (`16–256 px`), Start Menu shortcut, Desktop shortcut, and Oxid Dock pin.
+  - Proper Windows application window (`WS_EX_APPWINDOW`, `WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU`, `WM_NCCALCSIZE` borderless chrome, Minimize button, and `WM_SETICON`) so `Rustdows Studio` appears normally in **Alt+Tab**, **Win+Tab**, and the taskbar/dock without floating over fullscreen games.
+  - Standalone virtual-screen region selector overlay (`region.rs`), persistent config in `%APPDATA%\Rustdows\recorder.txt`, and `topbar` slimmed to a pure lightweight launcher + IPC client (`rec/ipc.rs` with `IsIconic` restore and `RustdowsRecHost` watchdog).
+
+### Fixed
+- **Eliminated `160 × 160` pixelated recordings when capturing Alt+Tabbed / fullscreen games (`rustdows-studio`):**
+  - **Root cause:** Opening Studio or Alt+Tabbing out of fullscreen games (`VALORANT`, etc.) minimized the game window (`IsIconic`, `160 × 28`), which caused `Wgc::open` to clamp the encoder canvas to `160 × 160` for the entire recording and caused `list_audio_target_apps()` to hide minimized games.
+  - **Fix:** Added `resolve_window_canvas()` so minimized/zoomed/borderless windows always lock the encoder canvas to the host monitor's full native resolution (`1920 × 1080`, `2560 × 1440`, `3840 × 2160`); kept `IsIconic` windows selectable in the window & audio dropdowns (`[Alt-Tab]` badge); protected `Wgc::drain_latest()` from shrinking the frame pool or overwriting `self.last` with `160 × 28` stubs during mid-recording Alt+Tab; defaulted new configs to `Monitor` mode for instant Alt+Tab reliability.
+  - **Quality tuning:** Removed `MF_LOW_LATENCY = 1` from `mp4.rs`, added HEVC Main profile + `ICodecAPI` tuning (`LowLatency = false`, `QualityVsSpeed = 85`, 2s GOP, `PeakConstrainedVBR` with `1.5×` burst headroom), and raised `ScreenIdentical` base bitrate (`75 Mbps` H.264 / `67.5 Mbps` HEVC @ 1080p60, `~107–119 Mbps` @ 1080p120).
+
 ## v0.9.1
 
 ### Fixed

@@ -1,6 +1,6 @@
-//! Screen recording via Windows.Graphics.Capture (`CreateForWindow` / `CreateForMonitor`):
-//! captures an isolated application/game window (no overlap bleed from windows above it) or full monitor
-//! straight into D3D11 textures + a 6-surface ring pool + BT.709 VideoProcessor scaler. Zero DLL injection.
+//! Screen recording via Windows.Graphics.Capture (`CreateForWindow` / `CreateForMonitor`).
+//! Alt+Tab safe: minimized/iconic games always lock the encoder canvas to the native monitor size
+//! and hold the last crisp frame during Alt+Tab instead of shrinking the pool to a `160x28` stub.
 
 use super::{gpu::{RingPool, VideoBlitter, create_device, texture}, mp4::Mf, plan};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
+            Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D},
             Dxgi::IDXGIDevice,
             Gdi::HMONITOR,
         },
@@ -38,6 +38,7 @@ pub(super) struct Wgc {
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    window_hwnd: Option<isize>,
     pub(super) manager: IMFDXGIDeviceManager,
     pub(super) size: (i32, i32),
     last: ID3D11Texture2D,
@@ -55,22 +56,33 @@ impl Wgc {
     pub(super) unsafe fn open(
         mf: &Mf,
         target: WgcTarget,
+        monitor_size: (i32, i32),
         show_cursor: bool,
         hide_yellow_border: bool,
     ) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = match target {
-            WgcTarget::Window(hw) => interop.CreateForWindow(HWND(hw as *mut _))?,
-            WgcTarget::Monitor(hm) => interop.CreateForMonitor(HMONITOR(hm as *mut _))?,
+        let (item, window_hwnd): (GraphicsCaptureItem, Option<isize>) = match target {
+            WgcTarget::Window(hw) => (interop.CreateForWindow(HWND(hw as *mut _))?, Some(hw)),
+            WgcTarget::Monitor(hm) => (interop.CreateForMonitor(HMONITOR(hm as *mut _))?, None),
         };
-        let sz = item.Size()?;
-        let (enc_w, enc_h) = plan::video_size(sz.Width.max(plan::MIN_SIDE), sz.Height.max(plan::MIN_SIDE));
+        let sz = item.Size().unwrap_or(SizeInt32 { Width: 0, Height: 0 });
+        let is_iconic = window_hwnd.is_some_and(|hw| windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hw as _) != 0);
+        let is_zoomed = window_hwnd.is_some_and(|hw| windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(hw as _) != 0);
+        let (enc_w, enc_h) = match target {
+            WgcTarget::Window(_) => plan::resolve_window_canvas((sz.Width, sz.Height), monitor_size, is_iconic, is_zoomed),
+            WgcTarget::Monitor(_) => plan::video_size(sz.Width.max(monitor_size.0).max(640), sz.Height.max(monitor_size.1).max(360)),
+        };
+
         let (device, ctx) = create_device(None).ok_or_else(windows::core::Error::empty)?;
         let manager = mf.device_manager(&device)?;
         let dxgi: IDXGIDevice = device.cast()?;
         let rt_insp = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?;
         let d3d_rt: IDirect3DDevice = rt_insp.cast()?;
-        let init_sz = SizeInt32 { Width: sz.Width.max(2), Height: sz.Height.max(2) };
+        let init_sz = if is_iconic || sz.Width < 320 || sz.Height < 200 {
+            SizeInt32 { Width: enc_w, Height: enc_h }
+        } else {
+            SizeInt32 { Width: sz.Width.max(2), Height: sz.Height.max(2) }
+        };
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d_rt, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, init_sz)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(show_cursor);
@@ -78,6 +90,13 @@ impl Wgc {
         session.StartCapture()?;
 
         let last = texture(&device, (enc_w, enc_h), 0)?;
+        // Clear initial canvas so starting while a game is Alt-Tabbed shows clean black, not VRAM garbage.
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        if device.CreateRenderTargetView(&last, None, Some(&mut rtv)).is_ok() {
+            if let Some(rtv) = rtv {
+                ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
         let ring = RingPool::new(&device, (enc_w, enc_h))?;
         let blitter = VideoBlitter::new(&device, &ctx, (init_sz.Width as u32, init_sz.Height as u32), (enc_w as u32, enc_h as u32)).ok();
 
@@ -88,6 +107,7 @@ impl Wgc {
             _item: item,
             pool,
             session,
+            window_hwnd,
             manager,
             size: (enc_w, enc_h),
             last,
@@ -96,19 +116,20 @@ impl Wgc {
             content_size: (init_sz.Width as u32, init_sz.Height as u32),
             has_frame: false,
         };
-        // Wait briefly for the first composed frame so minimized/black starts are avoided.
-        let deadline = Instant::now() + Duration::from_millis(650);
-        while !wgc.has_frame && Instant::now() < deadline {
-            if wgc.drain_latest() {
-                break;
+        if !is_iconic {
+            let deadline = Instant::now() + Duration::from_millis(450);
+            while !wgc.has_frame && Instant::now() < deadline {
+                if wgc.drain_latest() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
             }
-            std::thread::sleep(Duration::from_millis(8));
         }
         Ok(wgc)
     }
 
-    /// Drains all queued capture frames keeping only the newest frame (minimum latency at 120/180 FPS).
-    /// Automatically recreates the frame pool when the target window resizes without disturbing the MP4 stream.
+    /// Drains queued frames keeping only the newest frame. While a captured game is minimized / Alt-Tabbed,
+    /// drains frames to keep WGC healthy but ignores `160x28` iconic stubs so the last crisp frame holds steady.
     unsafe fn drain_latest(&mut self) -> bool {
         let mut got = false;
         let mut newest_surf = None;
@@ -124,22 +145,30 @@ impl Wgc {
                 got = true;
             }
         }
+        let iconic_now = self.window_hwnd.is_some_and(|hw| windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hw as _) != 0);
+        let tiny_stub = self.window_hwnd.is_some() && self.size.0 >= 640 && (newest_sz.0 < 320 || newest_sz.1 < 200);
+        if iconic_now || tiny_stub {
+            return false;
+        }
         if let Some(surf) = newest_surf {
             if let Ok(access) = surf.cast::<IDirect3DDxgiInterfaceAccess>() {
                 if let Ok(src) = access.GetInterface::<ID3D11Texture2D>() {
                     let mut desc = Default::default();
                     src.GetDesc(&mut desc);
-                    let same_size = desc.Width as i32 == self.size.0 && desc.Height as i32 == self.size.1;
-                    if same_size {
-                        self.ctx.CopyResource(&self.last, &src);
-                    } else if let Some(b) = self.blitter.as_mut() {
-                        let _ = b.blit(&self.device, &self.ctx, &src, &self.last);
+                    let src_tiny = self.window_hwnd.is_some() && self.size.0 >= 640 && (desc.Width < 320 || desc.Height < 200);
+                    if !src_tiny {
+                        let same_size = desc.Width as i32 == self.size.0 && desc.Height as i32 == self.size.1;
+                        if same_size {
+                            self.ctx.CopyResource(&self.last, &src);
+                        } else if let Some(b) = self.blitter.as_mut() {
+                            let _ = b.blit(&self.device, &self.ctx, &src, &self.last);
+                        }
+                        self.has_frame = true;
                     }
-                    self.has_frame = true;
                 }
             }
         }
-        if newest_sz != self.content_size && newest_sz.0 >= 2 && newest_sz.1 >= 2 {
+        if newest_sz != self.content_size && newest_sz.0 >= 320 && newest_sz.1 >= 200 {
             self.content_size = newest_sz;
             let _ = self.pool.Recreate(
                 &self._d3d_rt,
