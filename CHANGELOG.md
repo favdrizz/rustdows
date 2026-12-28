@@ -2,6 +2,14 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.1
+
+### Fixed
+- **Eliminated `topbar.exe` crash & taskbar flicker ("gitgel") when opening/using Rustdows Recorder Studio (`topbar`):**
+  - **Root cause (`0xc0000409` / `FAST_FAIL_FATAL_APP_EXIT`):** Refactored `rec/studio.rs` `WM_LBUTTONDOWN` into a 2-phase borrow-free dispatch (`prepare_click_action` → drop `RefCell` borrow → execute modal Win32 loops `TrackPopupMenu` / `IFileOpenDialog::Show` / `SetCapture` / `SetWindowDisplayAffinity` / `ShellExecuteW` → `apply_picker_result`) with `MODAL_OPEN` re-entrancy guard and defensive `try_borrow`/`try_borrow_mut` across all `studio_proc` and `hud.rs` `pill_proc` handlers.
+  - **Out-of-process Screen Recorder isolation (`topbar.exe --recorder-host` & `--recorder-region`):** Moved the entire Recorder Studio UI, `Windows.Graphics.Capture`, `D3D11`, `Media Foundation`, and `WASAPI` capture pipeline out of the `topbar.exe` taskbar shell into a dedicated child process (`rec/ipc.rs`). Even if an external GPU driver or audio endpoint faults, `topbar.exe` stays 100% alive with zero dock flicker, while lock-free `REMOTE_RUNNING` state sync, `Win+Shift+R` stop, `Ctrl+Shift+M` live mic mute, and `WM_COPYDATA` recording-saved notifications work seamlessly across UIPI.
+  - **Audio probe & GDI polish:** Replaced UI-blocking `probe_thread.join()` with generation-stamped (`probe_gen: AtomicU64`) non-blocking VU probes, added bounded probe handoff before recording starts so WASAPI loopback/mic handles never contend, added `WM_CAPTURECHANGED` slider cleanup, cached Studio `HFONT`s + persistent offscreen `BackBuf` with dirty-checked `VU_TIMER` repaints, and paired `CoInitializeEx` with RAII `ComGuard`.
+
 ## v0.9.0
 
 ### Added

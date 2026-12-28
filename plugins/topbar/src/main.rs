@@ -1304,6 +1304,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP if wp == 2 => clip_notice(hwnd),
         SNIP if wp == 5 => clip::text_notice(hwnd), // OCR of the selection: copied, or why not
         msg if msg == OPEN_REC_MSG.load(Relaxed) && msg != 0 => rec::open_studio(),
+        msg if msg == rec::ipc::state_msg() && msg != 0 => {
+            rec::ipc::set_remote_running(wp != 0);
+            fly::invalidate();
+        }
+        WM_COPYDATA => {
+            if rec::ipc::handle_bar_copydata(lp) {
+                rec_notice(hwnd);
+                return 1;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         SNIP if wp == 7 => rec_notice(hwnd),
         SNIP if wp == 12 => rec::open_studio(),
         SNIP if wp == 13 => rec::toggle_mic_mute(),
@@ -1647,7 +1658,27 @@ fn main() {
             screenshot();
             return;
         }
-        // `topbar --recorder`: open Rustdows Recorder Studio (forwards to the running bar if present, UIPI-safe).
+        // `topbar --recorder-host`: isolated out-of-process screen recorder host (Studio + Capture + HUD).
+        if std::env::args().any(|a| a == "--recorder-host") {
+            init_dpi_awareness();
+            rustdows_common::style::load_private_fonts();
+            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
+            inp.GdiplusVersion = 1;
+            GdiplusStartup(&mut tok, &inp, null_mut());
+            rec::ipc::run_host(rec::ipc::HostStart::Studio);
+            return;
+        }
+        // `topbar --recorder-region l t r b sound`: isolated region recording spawned by `clip.rs`.
+        if let Some((r, sound)) = rec::ipc::parse_region_args(&argv) {
+            init_dpi_awareness();
+            rustdows_common::style::load_private_fonts();
+            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
+            inp.GdiplusVersion = 1;
+            GdiplusStartup(&mut tok, &inp, null_mut());
+            rec::ipc::run_host(rec::ipc::HostStart::Region(r, sound));
+            return;
+        }
+        // `topbar --recorder`: open Rustdows Recorder Studio (forwards to the running bar so it spawns an isolated host).
         if std::env::args().any(|a| a == "--recorder") {
             let open_msg = RegisterWindowMessageW(wide("RustdowsOpenRecorder").as_ptr());
             let existing = FindWindowW(wide("topbar").as_ptr(), wide("topbar").as_ptr());
@@ -1659,11 +1690,7 @@ fn main() {
             let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
             inp.GdiplusVersion = 1;
             GdiplusStartup(&mut tok, &inp, null_mut());
-            rec::open_studio();
-            thread::sleep(std::time::Duration::from_millis(120));
-            while !FindWindowW(wide("RustdowsRecStudio").as_ptr(), null()).is_null() || rec::running() {
-                thread::sleep(std::time::Duration::from_millis(80));
-            }
+            rec::ipc::run_host(rec::ipc::HostStart::Studio);
             return;
         }
         // `topbar --clip [video]`: the clipper of Win+Shift+S without a bar, until it and a recording it started are done
@@ -1808,6 +1835,10 @@ fn main() {
         let open_rec_msg = RegisterWindowMessageW(wide("RustdowsOpenRecorder").as_ptr());
         OPEN_REC_MSG.store(open_rec_msg, Relaxed);
         ChangeWindowMessageFilterEx(hwnd, open_rec_msg, MSGFLT_ALLOW, null_mut()); // allow unelevated `topbar --recorder`
+        let rec_state_msg = rec::ipc::state_msg();
+        if rec_state_msg != 0 {
+            ChangeWindowMessageFilterEx(hwnd, rec_state_msg, MSGFLT_ALLOW, null_mut());
+        }
         ChangeWindowMessageFilterEx(hwnd, i18n::style::msg(), MSGFLT_ALLOW, null_mut()); // unelevated Settings style broadcasts
         drop_target::install(hwnd); // OLE drops: a file on an app's button opens with it; WM_DROPFILES stays as well
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());

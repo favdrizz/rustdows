@@ -11,7 +11,7 @@ use rustdows_common::{
     style::{icon_face, pal, rgb, ui_face},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     mem::{size_of, zeroed},
     path::PathBuf,
     ptr::{null, null_mut},
@@ -20,6 +20,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
+    time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -67,6 +68,93 @@ enum Hit {
     StartStop,
 }
 
+struct StudioResources {
+    dpi: i32,
+    f_title: HFONT,
+    f_sec: HFONT,
+    f_txt: HFONT,
+    f_sm: HFONT,
+    f_ico: HFONT,
+    mem_dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    w: i32,
+    h: i32,
+}
+
+impl StudioResources {
+    unsafe fn new(wdc: HDC, dpi: i32, w: i32, h: i32) -> Self {
+        let mem_dc = CreateCompatibleDC(wdc);
+        let bmp = CreateCompatibleBitmap(wdc, w.max(1), h.max(1));
+        let old_bmp = SelectObject(mem_dc, bmp);
+        Self {
+            dpi,
+            f_title: font(dpi, 16, 700),
+            f_sec: font(dpi, 12, 600),
+            f_txt: font(dpi, 12, 500),
+            f_sm: font(dpi, 11, 400),
+            f_ico: ico(dpi, 13),
+            mem_dc,
+            bmp,
+            old_bmp,
+            w,
+            h,
+        }
+    }
+}
+
+impl Drop for StudioResources {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_null() {
+                if !self.old_bmp.is_null() {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp);
+                }
+                DeleteDC(self.mem_dc);
+            }
+            for f in [self.f_title, self.f_sec, self.f_txt, self.f_sm, self.f_ico] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+        }
+    }
+}
+
+enum StudioAction {
+    None,
+    Close,
+    SetCapture(u8),
+    SetAffinity(bool),
+    PickWindow { rc: RECT, names: Vec<String>, current: usize },
+    PickMonitor { rc: RECT, names: Vec<String>, current: usize },
+    PickAudioApp { rc: RECT, names: Vec<String>, current: usize },
+    PickMic { rc: RECT, names: Vec<String>, current: usize },
+    PickDir { current: PathBuf },
+    OpenDir { path: PathBuf },
+    StartRegion,
+    StartRecording {
+        cfg: RecorderConfig,
+        target_hwnd: Option<isize>,
+        audio_pid: u32,
+        rect: plan::Rt,
+        hmon: isize,
+        hz: u32,
+    },
+    StopRecording,
+}
+
+enum PickerResult {
+    Window(usize),
+    Monitor(usize),
+    AudioApp(usize),
+    Mic(usize),
+    Dir(PathBuf),
+}
+
 struct StudioState {
     dpi: i32,
     cfg: RecorderConfig,
@@ -77,17 +165,41 @@ struct StudioState {
     selected_audio_app: usize,
     live: Arc<LiveAudioControls>,
     probe_stop: Arc<AtomicBool>,
-    probe_thread: Option<thread::JoinHandle<()>>,
+    probe_done: Arc<AtomicBool>,
     hits: Vec<(RECT, Hit)>,
     hover: Option<Hit>,
     drag: u8, // 0 none, 1 app vol, 2 mic vol
+    last_vu: (u32, u32, bool),
+    res: Option<StudioResources>,
 }
 
 thread_local! {
     static ST: RefCell<Option<StudioState>> = const { RefCell::new(None) };
+    static MODAL_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn open_studio() {
+fn try_with_st<R>(f: impl FnOnce(&StudioState) -> R) -> Option<R> {
+    ST.with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(f)))
+}
+
+fn try_with_st_mut<R>(f: impl FnOnce(&mut StudioState) -> R) -> Option<R> {
+    ST.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+fn vu_changed(last: &mut (u32, u32, bool), cur: (u32, u32, bool)) -> bool {
+    if *last == cur {
+        false
+    } else {
+        *last = cur;
+        true
+    }
+}
+
+pub(crate) fn is_open_local() -> bool {
+    OPEN.load(Relaxed)
+}
+
+pub(crate) fn open_studio_local() {
     let existing = STUDIO_HW.load(Relaxed) as HWND;
     if OPEN.load(Relaxed) && !existing.is_null() && unsafe { IsWindow(existing) } != 0 {
         unsafe { crate::force_fg(existing) };
@@ -100,6 +212,7 @@ pub(crate) fn open_studio() {
         unsafe { run_studio() };
         STUDIO_HW.store(0, Relaxed);
         OPEN.store(false, Relaxed);
+        super::ipc::notify_host_idle();
     });
 }
 
@@ -119,24 +232,46 @@ unsafe fn ico(dpi: i32, sz: i32) -> HFONT {
     CreateFontW(-px(sz, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, crate::wide(icon_face()).as_ptr())
 }
 
+/// Non-blocking probe restart: signals the previous probe to exit and advances the generation token
+/// so the UI thread never stalls waiting on WASAPI activation.
 fn restart_probe(s: &mut StudioState) {
     s.probe_stop.store(true, Relaxed);
-    if let Some(t) = s.probe_thread.take() {
-        let _ = t.join();
-    }
+    let my_gen = s.live.begin_probe();
     if super::running() {
+        s.probe_done = Arc::new(AtomicBool::new(true));
         return;
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     s.probe_stop = stop.clone();
+    s.probe_done = done.clone();
     let live = s.live.clone();
     let app_mode = s.cfg.app_audio;
     let target_pid = audio_target_pid(s);
     let mic_on = s.cfg.mic_enabled;
     let mic_id = s.cfg.mic_device_id.clone();
-    s.probe_thread = Some(thread::spawn(move || unsafe {
-        audio::probe_vu_tick(app_mode, target_pid, mic_on, &mic_id, &live, &stop);
-    }));
+    thread::spawn(move || {
+        unsafe { audio::probe_vu_tick(app_mode, target_pid, mic_on, &mic_id, &live, &stop, my_gen) };
+        done.store(true, Relaxed);
+    });
+}
+
+/// Signals the live VU probe to stop and gives it a bounded window (<=250 ms) to release WASAPI
+/// loopback/mic handles cleanly before active recording opens the same endpoints.
+fn stop_probe_and_wait() {
+    let done = try_with_st_mut(|s| {
+        s.probe_stop.store(true, Relaxed);
+        let _ = s.live.begin_probe();
+        s.probe_done.clone()
+    });
+    if let Some(done) = done {
+        for _ in 0..25 {
+            if done.load(Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 fn audio_target_pid(s: &StudioState) -> u32 {
@@ -151,7 +286,7 @@ fn audio_target_pid(s: &StudioState) -> u32 {
 
 unsafe fn run_studio() {
     SetThreadDpiAwarenessContext(-4isize as _);
-    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+    let _com = super::ComGuard::sta();
     let cfg = RecorderConfig::load();
     let monitors = list_monitors();
     let windows = audio::list_audio_target_apps();
@@ -178,10 +313,12 @@ unsafe fn run_studio() {
         selected_audio_app: 0,
         live,
         probe_stop: Arc::new(AtomicBool::new(false)),
-        probe_thread: None,
+        probe_done: Arc::new(AtomicBool::new(true)),
         hits: Vec::new(),
         hover: None,
         drag: 0,
+        last_vu: (u32::MAX, u32::MAX, false),
+        res: None,
     };
     restart_probe(&mut st);
     ST.set(Some(st));
@@ -225,7 +362,7 @@ unsafe fn run_studio() {
     DwmSetWindowAttribute(hw, 20, &dark as *const _ as *const _, 4);
     DwmSetWindowAttribute(hw, 33, &round as *const _ as *const _, 4);
     DwmSetWindowAttribute(hw, 34, &border as *const _ as *const _, 4);
-    if ST.with_borrow(|s| s.as_ref().is_some_and(|st| st.cfg.hide_hud_in_video)) && super::running() {
+    if try_with_st(|st| st.cfg.hide_hud_in_video).unwrap_or(false) && super::running() {
         SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
     }
     crate::force_fg(hw);
@@ -236,11 +373,9 @@ unsafe fn run_studio() {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    if let Some(mut s) = ST.take() {
+    if let Some(s) = ST.take() {
         s.probe_stop.store(true, Relaxed);
-        if let Some(t) = s.probe_thread.take() {
-            let _ = t.join();
-        }
+        let _ = s.live.begin_probe();
     }
 }
 
@@ -298,17 +433,22 @@ unsafe fn paint_studio(hw: HWND) {
     let wdc = BeginPaint(hw, &mut ps);
     let mut c: RECT = zeroed();
     GetClientRect(hw, &mut c);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, c.right, c.bottom));
-    let old = SelectObject(dc, bmp);
+    let (cw, ch) = (c.right.max(1), c.bottom.max(1));
 
-    let bg = CreateSolidBrush(rgb(20, 20, 24));
-    FillRect(dc, &c, bg);
-    DeleteObject(bg);
-    SetBkMode(dc, TRANSPARENT as i32);
-
-    ST.with_borrow_mut(|slot| {
-        let Some(s) = slot.as_mut() else { return };
+    try_with_st_mut(|s| {
         let dpi = s.dpi;
+        let rebuild = s.res.as_ref().is_none_or(|r| r.dpi != dpi || r.w != cw || r.h != ch);
+        if rebuild {
+            s.res = Some(StudioResources::new(wdc, dpi, cw, ch));
+        }
+        let Some(r) = s.res.as_ref() else { return };
+        let (dc, f_title, f_sec, f_txt, f_sm, f_ico) = (r.mem_dc, r.f_title, r.f_sec, r.f_txt, r.f_sm, r.f_ico);
+
+        let bg = CreateSolidBrush(rgb(20, 20, 24));
+        FillRect(dc, &c, bg);
+        DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT as i32);
+
         let accent = pal().accent;
         let mut hits = Vec::with_capacity(32);
         let hov = s.hover;
@@ -316,12 +456,6 @@ unsafe fn paint_studio(hw: HWND) {
             hits.push((rc, h));
             (rc, hov == Some(h))
         };
-
-        let f_title = font(dpi, 16, 700);
-        let f_sec = font(dpi, 12, 600);
-        let f_txt = font(dpi, 12, 500);
-        let f_sm = font(dpi, 11, 400);
-        let f_ico = ico(dpi, 13);
 
         // Header
         let dot = px(11, dpi) as f32;
@@ -577,15 +711,10 @@ unsafe fn paint_studio(hw: HWND) {
         );
 
         s.hits = hits;
-        for f in [f_title, f_sec, f_txt, f_sm, f_ico] {
-            DeleteObject(f);
-        }
+        s.last_vu = (s.live.app_peak_vu.load(Relaxed), s.live.mic_peak_vu.load(Relaxed), super::running());
+        BitBlt(wdc, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
     });
 
-    BitBlt(wdc, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
     EndPaint(hw, &ps);
 }
 
@@ -624,14 +753,14 @@ unsafe fn pick_folder(hw: HWND, current: &PathBuf) -> Option<PathBuf> {
 }
 
 unsafe fn hit_test(x: i32, y: i32) -> Option<(RECT, Hit)> {
-    ST.with_borrow(|slot| {
-        slot.as_ref()?.hits.iter().copied().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    try_with_st(|s| {
+        s.hits.iter().copied().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     })
+    .flatten()
 }
 
 unsafe fn set_slider(x: i32, drag: u8) {
-    ST.with_borrow_mut(|slot| {
-        let Some(s) = slot.as_mut() else { return };
+    try_with_st_mut(|s| {
         let want = if drag == 1 { Hit::AppVolSlide } else { Hit::MicVolSlide };
         if let Some((r, _)) = s.hits.iter().copied().find(|(_, h)| *h == want) {
             let frac = ((x - r.left) as f32 / (r.right - r.left).max(1) as f32).clamp(0.0, 1.0);
@@ -649,6 +778,208 @@ unsafe fn set_slider(x: i32, drag: u8) {
     });
 }
 
+/// Phase A of click dispatch: updates pure state under `ST` borrow and returns any Win32/modal action
+/// to run AFTER the `RefCell` borrow has been dropped (prevents re-entrant `RefCell` borrow panics).
+unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
+    try_with_st_mut(|s| match hit {
+        Hit::Close => StudioAction::Close,
+        Hit::Mode(m) => {
+            s.cfg.mode = m;
+            s.cfg.save();
+            restart_probe(s);
+            StudioAction::None
+        }
+        Hit::WinRefresh => {
+            s.windows = audio::list_audio_target_apps();
+            s.mics = audio_devices(true);
+            s.monitors = list_monitors();
+            s.selected_win = 0;
+            restart_probe(s);
+            StudioAction::None
+        }
+        Hit::WinPick => {
+            let names: Vec<String> = s.windows.iter().map(|w| format!("{}  ({})", w.title, w.exe)).collect();
+            StudioAction::PickWindow { rc, names, current: s.selected_win }
+        }
+        Hit::MonPick => {
+            let names: Vec<String> = s.monitors.iter().map(|m| m.label.clone()).collect();
+            StudioAction::PickMonitor { rc, names, current: s.cfg.monitor_idx }
+        }
+        Hit::Fps(fc) => {
+            s.cfg.fps = fc;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::Quality(q) => {
+            s.cfg.quality = q;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::Codec(c) => {
+            s.cfg.codec = c;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::AppAudio(am) => {
+            s.cfg.app_audio = am;
+            s.cfg.save();
+            restart_probe(s);
+            StudioAction::None
+        }
+        Hit::AudioAppPick => {
+            let mut names = vec![t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)").to_string()];
+            names.extend(s.windows.iter().map(|w| format!("{} — {} (PID {})", w.exe, w.title, w.pid)));
+            StudioAction::PickAudioApp { rc, names, current: s.selected_audio_app }
+        }
+        Hit::AppVolSlide => {
+            s.drag = 1;
+            StudioAction::SetCapture(1)
+        }
+        Hit::MicToggle => {
+            s.cfg.mic_enabled = !s.cfg.mic_enabled;
+            s.cfg.save();
+            restart_probe(s);
+            StudioAction::None
+        }
+        Hit::MicPick => {
+            let names: Vec<String> = s.mics.iter().map(|d| d.name.clone()).collect();
+            let cur = s.mics.iter().position(|d| d.id == s.cfg.mic_device_id).unwrap_or(0);
+            StudioAction::PickMic { rc, names, current: cur }
+        }
+        Hit::MicVolSlide => {
+            s.drag = 2;
+            StudioAction::SetCapture(2)
+        }
+        Hit::NoiseGate(g) => {
+            s.cfg.noise_gate = g;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::SeparateWav => {
+            s.cfg.separate_mic_wav = !s.cfg.separate_mic_wav;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::Cursor => {
+            s.cfg.show_cursor = !s.cfg.show_cursor;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::ClickRing => {
+            s.cfg.click_highlight = !s.cfg.click_highlight;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::HideBorder => {
+            s.cfg.hide_yellow_border = !s.cfg.hide_yellow_border;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::HideHud => {
+            s.cfg.hide_hud_in_video = !s.cfg.hide_hud_in_video;
+            s.cfg.save();
+            StudioAction::SetAffinity(s.cfg.hide_hud_in_video)
+        }
+        Hit::Countdown(cd) => {
+            s.cfg.countdown = cd;
+            s.cfg.save();
+            StudioAction::None
+        }
+        Hit::DirPick => StudioAction::PickDir { current: s.cfg.output_dir.clone() },
+        Hit::DirOpen => StudioAction::OpenDir { path: s.cfg.output_dir.clone() },
+        Hit::StartStop => {
+            if super::running() {
+                StudioAction::StopRecording
+            } else if s.cfg.mode == CaptureMode::Region {
+                StudioAction::StartRegion
+            } else if s.cfg.mode == CaptureMode::Window {
+                if s.windows.get(s.selected_win).is_none() {
+                    s.windows = audio::list_audio_target_apps();
+                    s.selected_win = 0;
+                }
+                if let Some(w) = s.windows.get(s.selected_win).cloned() {
+                    let wh = w.hwnd as HWND;
+                    let mut wr: RECT = zeroed();
+                    let got = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                        wh,
+                        9, /* DWMWA_EXTENDED_FRAME_BOUNDS */
+                        &mut wr as *mut _ as *mut _,
+                        size_of::<RECT>() as u32,
+                    );
+                    if got != 0 || wr.right <= wr.left || wr.bottom <= wr.top {
+                        GetWindowRect(wh, &mut wr);
+                    }
+                    let hm = MonitorFromWindow(wh, MONITOR_DEFAULTTONEAREST) as isize;
+                    if let Some(m) = s.monitors.iter().find(|m| m.hmon == hm).or_else(|| s.monitors.first()).cloned() {
+                        let win_rect = if wr.right > wr.left && wr.bottom > wr.top {
+                            plan::grow((wr.left, wr.top, wr.right, wr.bottom), m.rect)
+                        } else {
+                            m.rect
+                        };
+                        let audio_pid = audio_target_pid(s);
+                        return StudioAction::StartRecording {
+                            cfg: s.cfg.clone(),
+                            target_hwnd: Some(w.hwnd),
+                            audio_pid,
+                            rect: win_rect,
+                            hmon: m.hmon,
+                            hz: m.hz,
+                        };
+                    }
+                }
+                StudioAction::None
+            } else if let Some(m) = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).cloned() {
+                let audio_pid = audio_target_pid(s);
+                StudioAction::StartRecording {
+                    cfg: s.cfg.clone(),
+                    target_hwnd: None,
+                    audio_pid,
+                    rect: m.rect,
+                    hmon: m.hmon,
+                    hz: m.hz,
+                }
+            } else {
+                StudioAction::None
+            }
+        }
+    })
+    .unwrap_or(StudioAction::None)
+}
+
+/// Phase C of click dispatch: applies a modal picker's chosen result after modal exit.
+fn apply_picker_result(res: PickerResult, allow_probe: bool) {
+    try_with_st_mut(|s| match res {
+        PickerResult::Window(i) if i < s.windows.len() => {
+            s.selected_win = i;
+            if allow_probe {
+                restart_probe(s);
+            }
+        }
+        PickerResult::Monitor(i) if i < s.monitors.len() => {
+            s.cfg.monitor_idx = i;
+            s.cfg.save();
+        }
+        PickerResult::AudioApp(i) if i <= s.windows.len() => {
+            s.selected_audio_app = i;
+            if allow_probe {
+                restart_probe(s);
+            }
+        }
+        PickerResult::Mic(i) if i < s.mics.len() => {
+            s.cfg.mic_device_id = s.mics[i].id.clone();
+            s.cfg.save();
+            if allow_probe {
+                restart_probe(s);
+            }
+        }
+        PickerResult::Dir(p) => {
+            s.cfg.output_dir = p;
+            s.cfg.save();
+        }
+        _ => {}
+    });
+}
+
 unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         msg if msg == rustdows_common::fg::WM_FORCE => {
@@ -658,13 +989,20 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ERASEBKGND => return 1,
         WM_PAINT => paint_studio(hw),
         WM_TIMER if wp == VU_TIMER => {
-            InvalidateRect(hw, null(), 0);
+            let dirty = try_with_st_mut(|s| {
+                let cur = (s.live.app_peak_vu.load(Relaxed), s.live.mic_peak_vu.load(Relaxed), super::running());
+                vu_changed(&mut s.last_vu, cur)
+            })
+            .unwrap_or(false);
+            if dirty {
+                InvalidateRect(hw, null(), 0);
+            }
         }
         WM_NCHITTEST => {
             let mut w: RECT = zeroed();
             GetWindowRect(hw, &mut w);
             let (x, y) = ((lp & 0xffff) as i16 as i32 - w.left, (lp >> 16 & 0xffff) as i16 as i32 - w.top);
-            let dpi = ST.with_borrow(|s| s.as_ref().map_or(96, |st| st.dpi));
+            let dpi = try_with_st(|st| st.dpi).unwrap_or(96);
             if y < px(58, dpi) && hit_test(x, y).is_none() {
                 return HTCAPTION as LRESULT;
             }
@@ -672,22 +1010,22 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_MOUSEMOVE => {
             let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
-            let drag = ST.with_borrow(|s| s.as_ref().map_or(0, |st| st.drag));
+            let drag = try_with_st(|st| st.drag).unwrap_or(0);
             if drag != 0 {
                 set_slider(x, drag);
                 InvalidateRect(hw, null(), 0);
                 return 0;
             }
             let h = hit_test(x, y).map(|x| x.1);
-            let changed = ST.with_borrow_mut(|slot| {
-                let Some(s) = slot.as_mut() else { return false };
+            let changed = try_with_st_mut(|s| {
                 if s.hover != h {
                     s.hover = h;
                     true
                 } else {
                     false
                 }
-            });
+            })
+            .unwrap_or(false);
             if changed {
                 InvalidateRect(hw, null(), 0);
             }
@@ -695,206 +1033,274 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_LBUTTONDOWN => {
             let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
             let Some((rc, hit)) = hit_test(x, y) else { return 0 };
-            let mut start_args = None;
-            let mut close_now = false;
-            let mut region_now = false;
-            ST.with_borrow_mut(|slot| {
-                let Some(s) = slot.as_mut() else { return };
-                match hit {
-                    Hit::Close => close_now = true,
-                    Hit::Mode(m) => {
-                        s.cfg.mode = m;
-                        s.cfg.save();
-                        restart_probe(s);
-                    }
-                    Hit::WinRefresh => {
-                        s.windows = audio::list_audio_target_apps();
-                        s.mics = audio_devices(true);
-                        s.monitors = list_monitors();
-                        s.selected_win = 0;
-                        restart_probe(s);
-                    }
-                    Hit::WinPick => {
-                        let names: Vec<String> = s.windows.iter().map(|w| format!("{}  ({})", w.title, w.exe)).collect();
-                        if let Some(i) = popup_pick(hw, rc, &names, s.selected_win) {
-                            s.selected_win = i;
-                            restart_probe(s);
-                        }
-                    }
-                    Hit::MonPick => {
-                        let names: Vec<String> = s.monitors.iter().map(|m| m.label.clone()).collect();
-                        if let Some(i) = popup_pick(hw, rc, &names, s.cfg.monitor_idx) {
-                            s.cfg.monitor_idx = i;
-                            s.cfg.save();
-                        }
-                    }
-                    Hit::Fps(fc) => {
-                        s.cfg.fps = fc;
-                        s.cfg.save();
-                    }
-                    Hit::Quality(q) => {
-                        s.cfg.quality = q;
-                        s.cfg.save();
-                    }
-                    Hit::Codec(c) => {
-                        s.cfg.codec = c;
-                        s.cfg.save();
-                    }
-                    Hit::AppAudio(am) => {
-                        s.cfg.app_audio = am;
-                        s.cfg.save();
-                        restart_probe(s);
-                    }
-                    Hit::AudioAppPick => {
-                        let mut names = vec![t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)").to_string()];
-                        names.extend(s.windows.iter().map(|w| format!("{} — {} (PID {})", w.exe, w.title, w.pid)));
-                        if let Some(i) = popup_pick(hw, rc, &names, s.selected_audio_app) {
-                            s.selected_audio_app = i;
-                            restart_probe(s);
-                        }
-                    }
-                    Hit::AppVolSlide => {
-                        s.drag = 1;
-                        SetCapture(hw);
-                    }
-                    Hit::MicToggle => {
-                        s.cfg.mic_enabled = !s.cfg.mic_enabled;
-                        s.cfg.save();
-                        restart_probe(s);
-                    }
-                    Hit::MicPick => {
-                        let names: Vec<String> = s.mics.iter().map(|d| d.name.clone()).collect();
-                        let cur = s.mics.iter().position(|d| d.id == s.cfg.mic_device_id).unwrap_or(0);
-                        if let Some(i) = popup_pick(hw, rc, &names, cur) {
-                            s.cfg.mic_device_id = s.mics[i].id.clone();
-                            s.cfg.save();
-                            restart_probe(s);
-                        }
-                    }
-                    Hit::MicVolSlide => {
-                        s.drag = 2;
-                        SetCapture(hw);
-                    }
-                    Hit::NoiseGate(g) => {
-                        s.cfg.noise_gate = g;
-                        s.cfg.save();
-                    }
-                    Hit::SeparateWav => {
-                        s.cfg.separate_mic_wav = !s.cfg.separate_mic_wav;
-                        s.cfg.save();
-                    }
-                    Hit::Cursor => {
-                        s.cfg.show_cursor = !s.cfg.show_cursor;
-                        s.cfg.save();
-                    }
-                    Hit::ClickRing => {
-                        s.cfg.click_highlight = !s.cfg.click_highlight;
-                        s.cfg.save();
-                    }
-                    Hit::HideBorder => {
-                        s.cfg.hide_yellow_border = !s.cfg.hide_yellow_border;
-                        s.cfg.save();
-                    }
-                    Hit::HideHud => {
-                        s.cfg.hide_hud_in_video = !s.cfg.hide_hud_in_video;
-                        s.cfg.save();
-                        SetWindowDisplayAffinity(hw, if s.cfg.hide_hud_in_video && super::running() { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
-                    }
-                    Hit::Countdown(cd) => {
-                        s.cfg.countdown = cd;
-                        s.cfg.save();
-                    }
-                    Hit::DirPick => {
-                        if let Some(p) = pick_folder(hw, &s.cfg.output_dir) {
-                            s.cfg.output_dir = p;
-                            s.cfg.save();
-                        }
-                    }
-                    Hit::DirOpen => {
-                        let _ = std::fs::create_dir_all(&s.cfg.output_dir);
-                        crate::open(&crate::wide(&s.cfg.output_dir.to_string_lossy()));
-                    }
-                    Hit::StartStop => {
-                        if super::running() {
-                            super::stop();
-                        } else if s.cfg.mode == CaptureMode::Region {
-                            region_now = true;
-                            close_now = true;
-                        } else if s.cfg.mode == CaptureMode::Window {
-                            if s.windows.get(s.selected_win).is_none() {
-                                s.windows = audio::list_audio_target_apps();
-                                s.selected_win = 0;
-                            }
-                            if let Some(w) = s.windows.get(s.selected_win).cloned() {
-                                let wh = w.hwnd as HWND;
-                                let mut wr: RECT = zeroed();
-                                let got = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
-                                    wh,
-                                    9, /* DWMWA_EXTENDED_FRAME_BOUNDS */
-                                    &mut wr as *mut _ as *mut _,
-                                    size_of::<RECT>() as u32,
-                                );
-                                if got != 0 || wr.right <= wr.left || wr.bottom <= wr.top {
-                                    GetWindowRect(wh, &mut wr);
-                                }
-                                let hm = MonitorFromWindow(wh, MONITOR_DEFAULTTONEAREST) as isize;
-                                if let Some(m) = s.monitors.iter().find(|m| m.hmon == hm).or_else(|| s.monitors.first()).cloned() {
-                                    let win_rect = if wr.right > wr.left && wr.bottom > wr.top {
-                                        plan::grow((wr.left, wr.top, wr.right, wr.bottom), m.rect)
-                                    } else {
-                                        m.rect
-                                    };
-                                    let audio_pid = audio_target_pid(s);
-                                    let mut mon_win = m;
-                                    mon_win.rect = win_rect;
-                                    start_args = Some((s.cfg.clone(), Some(w.hwnd), audio_pid, Some(mon_win)));
-                                    close_now = true;
-                                }
-                            }
-                        } else {
-                            let mon = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).cloned();
-                            let audio_pid = audio_target_pid(s);
-                            start_args = Some((s.cfg.clone(), None, audio_pid, mon));
-                            close_now = true;
+            // Phase A: borrow ST briefly, produce deferred action, then DROP borrow before any Win32 modal call.
+            let action = prepare_click_action(rc, hit);
+            // Phase B: execute Win32/modal APIs with ZERO active RefCell borrow.
+            match action {
+                StudioAction::None => {}
+                StudioAction::Close => {
+                    DestroyWindow(hw);
+                    return 0;
+                }
+                StudioAction::SetCapture(d) => {
+                    SetCapture(hw);
+                    set_slider(x, d);
+                }
+                StudioAction::SetAffinity(hide) => {
+                    SetWindowDisplayAffinity(hw, if hide && super::running() { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+                }
+                StudioAction::PickWindow { rc, names, current } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let picked = popup_pick(hw, rc, &names, current);
+                        MODAL_OPEN.set(false);
+                        if let Some(i) = picked {
+                            apply_picker_result(PickerResult::Window(i), true);
                         }
                     }
                 }
-            });
-            let d = ST.with_borrow(|s| s.as_ref().map_or(0, |st| st.drag));
-            if d != 0 {
-                set_slider(x, d);
-            }
-            if close_now {
-                DestroyWindow(hw);
-                if region_now {
-                    crate::clip::start(true);
-                } else if let Some((cfg, target_hwnd, audio_pid, mon)) = start_args {
-                    if let Some(m) = mon {
-                        super::start_configured(cfg, target_hwnd, audio_pid, m.rect, m.hmon, m.hz);
+                StudioAction::PickMonitor { rc, names, current } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let picked = popup_pick(hw, rc, &names, current);
+                        MODAL_OPEN.set(false);
+                        if let Some(i) = picked {
+                            apply_picker_result(PickerResult::Monitor(i), true);
+                        }
                     }
                 }
-                return 0;
+                StudioAction::PickAudioApp { rc, names, current } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let picked = popup_pick(hw, rc, &names, current);
+                        MODAL_OPEN.set(false);
+                        if let Some(i) = picked {
+                            apply_picker_result(PickerResult::AudioApp(i), true);
+                        }
+                    }
+                }
+                StudioAction::PickMic { rc, names, current } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let picked = popup_pick(hw, rc, &names, current);
+                        MODAL_OPEN.set(false);
+                        if let Some(i) = picked {
+                            apply_picker_result(PickerResult::Mic(i), true);
+                        }
+                    }
+                }
+                StudioAction::PickDir { current } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let picked = pick_folder(hw, &current);
+                        MODAL_OPEN.set(false);
+                        if let Some(p) = picked {
+                            apply_picker_result(PickerResult::Dir(p), true);
+                        }
+                    }
+                }
+                StudioAction::OpenDir { path } => {
+                    let _ = std::fs::create_dir_all(&path);
+                    crate::open(&crate::wide(&path.to_string_lossy()));
+                }
+                StudioAction::StopRecording => {
+                    super::stop();
+                }
+                StudioAction::StartRegion => {
+                    ShowWindow(hw, SW_HIDE);
+                    stop_probe_and_wait();
+                    super::ipc::start_region_from_studio();
+                    DestroyWindow(hw);
+                    return 0;
+                }
+                StudioAction::StartRecording { cfg, target_hwnd, audio_pid, rect, hmon, hz } => {
+                    ShowWindow(hw, SW_HIDE);
+                    let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                    stop_probe_and_wait();
+                    super::start_configured(cfg, target_hwnd, audio_pid, rect, hmon, hz);
+                    DestroyWindow(hw);
+                    return 0;
+                }
             }
-            InvalidateRect(hw, null(), 0);
+            if IsWindow(hw) != 0 {
+                InvalidateRect(hw, null(), 0);
+            }
         }
         WM_LBUTTONUP => {
-            let was_drag = ST.with_borrow_mut(|slot| {
-                let Some(s) = slot.as_mut() else { return false };
+            let was_drag = try_with_st_mut(|s| {
                 let d = s.drag != 0;
                 s.drag = 0;
                 d
-            });
+            })
+            .unwrap_or(false);
             if was_drag {
                 ReleaseCapture();
             }
+        }
+        WM_CAPTURECHANGED => {
+            try_with_st_mut(|s| s.drag = 0);
         }
         WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
             DestroyWindow(hw);
         }
         WM_DESTROY => {
+            try_with_st_mut(|s| s.res = None);
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hw, msg, wp, lp),
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> StudioState {
+        let cfg = RecorderConfig::default();
+        let live = Arc::new(LiveAudioControls::from_cfg(&cfg));
+        StudioState {
+            dpi: 96,
+            cfg,
+            monitors: vec![
+                MonitorInfo { hmon: 1, label: "Monitor 1".into(), rect: (0, 0, 1920, 1080), hz: 180 },
+                MonitorInfo { hmon: 2, label: "Monitor 2".into(), rect: (1920, 0, 3840, 1080), hz: 60 },
+            ],
+            windows: vec![
+                AppTarget { hwnd: 101, pid: 1001, title: "App One".into(), exe: "app1".into() },
+                AppTarget { hwnd: 102, pid: 1002, title: "App Two".into(), exe: "app2".into() },
+            ],
+            mics: vec![
+                AudioDev { id: "mic-1".into(), name: "Mic One".into(), default: true },
+                AudioDev { id: "mic-2".into(), name: "Mic Two".into(), default: false },
+            ],
+            selected_win: 0,
+            selected_audio_app: 0,
+            live,
+            probe_stop: Arc::new(AtomicBool::new(false)),
+            probe_done: Arc::new(AtomicBool::new(true)),
+            hits: Vec::new(),
+            hover: None,
+            drag: 0,
+            last_vu: (0, 0, false),
+            res: None,
+        }
+    }
+
+    #[test]
+    fn modal_action_runs_without_holding_refcell_borrow() {
+        ST.set(Some(test_state()));
+        let rc = RECT { left: 10, top: 20, right: 200, bottom: 44 };
+        let act = unsafe { prepare_click_action(rc, Hit::WinPick) };
+        assert!(matches!(act, StudioAction::PickWindow { current: 0, .. }));
+        // Critical invariant: ST must NOT be borrowed while TrackPopupMenu / IFileOpenDialog runs.
+        ST.with(|cell| {
+            assert!(cell.try_borrow().is_ok());
+            assert!(cell.try_borrow_mut().is_ok());
+        });
+        apply_picker_result(PickerResult::Window(1), false);
+        assert_eq!(try_with_st(|s| s.selected_win), Some(1));
+
+        let act_dir = unsafe { prepare_click_action(rc, Hit::DirPick) };
+        assert!(matches!(act_dir, StudioAction::PickDir { .. }));
+        ST.with(|cell| assert!(cell.try_borrow_mut().is_ok()));
+
+        // Even under a forced outer borrow, defensive WndProc paths must never panic.
+        ST.with(|cell| {
+            let _guard = cell.try_borrow_mut().unwrap();
+            assert!(unsafe { hit_test(15, 25) }.is_none());
+            unsafe {
+                studio_proc(null_mut(), WM_TIMER, VU_TIMER, 0);
+                studio_proc(null_mut(), WM_CAPTURECHANGED, 0, 0);
+            }
+        });
+        ST.set(None);
+    }
+
+    #[test]
+    fn vu_dirty_check_skips_redundant_repaints() {
+        let mut last = (0u32, 0u32, false);
+        assert!(!vu_changed(&mut last, (0, 0, false)));
+        assert!(vu_changed(&mut last, (120, 0, false)));
+        assert_eq!(last, (120, 0, false));
+        assert!(!vu_changed(&mut last, (120, 0, false)));
+        assert!(vu_changed(&mut last, (120, 0, true)));
+        assert_eq!(last, (120, 0, true));
+    }
+
+    #[test]
+    fn capture_changed_clears_active_slider_drag() {
+        let mut st = test_state();
+        st.drag = 1;
+        ST.set(Some(st));
+        unsafe { studio_proc(null_mut(), WM_CAPTURECHANGED, 0, 0) };
+        assert_eq!(ST.with_borrow(|s| s.as_ref().unwrap().drag), 0);
+        ST.set(None);
+    }
+
+    /// Reproduces the exact v0.9.0 0xc0000409 crash on a real isolated Win32 desktop:
+    /// opens `RustdowsRecStudio`, clicks `WinPick` to enter `TrackPopupMenu`'s modal loop,
+    /// and blasts re-entrant `WM_PAINT`, `WM_TIMER` (`VU_TIMER`), `WM_NCHITTEST`, and `WM_MOUSEMOVE`
+    /// while the popup menu is live — proving zero RefCell re-entrancy panic.
+    #[test]
+    fn live_track_popup_menu_reentrancy_never_panics() {
+        use windows_sys::Win32::{
+            System::{
+                StationsAndDesktops::*,
+                Threading::GetCurrentThreadId,
+            },
+            UI::Input::Ime::ImmDisableIME,
+        };
+        let handle = thread::spawn(|| unsafe {
+            let original = GetThreadDesktop(GetCurrentThreadId());
+            let dname = crate::wide(&format!("RustdowsStudioReentTest-{}", std::process::id()));
+            let desk = CreateDesktopW(dname.as_ptr(), null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null());
+            assert!(!desk.is_null());
+            assert_ne!(SetThreadDesktop(desk), 0);
+            ImmDisableIME(GetCurrentThreadId());
+
+            ST.set(Some(test_state()));
+            let hi = GetModuleHandleW(null());
+            let cls = crate::wide("RustdowsRecStudioReentTest");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.hInstance = hi;
+            wc.lpfnWndProc = Some(studio_proc);
+            wc.lpszClassName = cls.as_ptr();
+            RegisterClassW(&wc);
+            let hw = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP | WS_VISIBLE, 0, 0, W_LOGICAL, H_LOGICAL, null_mut(), null_mut(), hi, null());
+            assert!(!hw.is_null());
+            // Paint once to populate `hits`.
+            InvalidateRect(hw, null(), 0);
+            UpdateWindow(hw);
+
+            let win_rc = try_with_st(|s| s.hits.iter().copied().find(|(_, h)| *h == Hit::WinPick).map(|(r, _)| r)).flatten().expect("WinPick hitbox");
+            let cx = (win_rc.left + win_rc.right) / 2;
+            let cy = (win_rc.top + win_rc.bottom) / 2;
+            let lparam = ((cy as u32 & 0xFFFF) << 16 | (cx as u32 & 0xFFFF)) as LPARAM;
+
+            // Helper thread fires re-entrant messages while TrackPopupMenu is open, then cancels the menu.
+            let hw_raw = hw as isize;
+            let blaster = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(80));
+                let h = hw_raw as HWND;
+                for _ in 0..5 {
+                    PostMessageW(h, WM_TIMER, VU_TIMER, 0);
+                    PostMessageW(h, WM_MOUSEMOVE, 0, lparam);
+                    InvalidateRect(h, null(), 0);
+                    let mut out = 0usize;
+                    SendMessageTimeoutW(h, WM_NCHITTEST, 0, lparam, SMTO_ABORTIFHUNG, 500, &mut out);
+                    thread::sleep(Duration::from_millis(25));
+                }
+                PostMessageW(h, WM_CANCELMODE, 0, 0);
+            });
+
+            // Synchronous WM_LBUTTONDOWN enters TrackPopupMenu modal loop!
+            SendMessageW(hw, WM_LBUTTONDOWN, 0, lparam);
+            blaster.join().expect("blaster thread");
+
+            assert_ne!(IsWindow(hw), 0);
+            assert!(!MODAL_OPEN.get(), "MODAL_OPEN must reset after TrackPopupMenu exits");
+            DestroyWindow(hw);
+            ST.set(None);
+            UnregisterClassW(cls.as_ptr(), hi);
+            SetThreadDesktop(original);
+            CloseDesktop(desk);
+        });
+        handle.join().expect("isolated desktop modal re-entrancy test panicked!");
+    }
 }

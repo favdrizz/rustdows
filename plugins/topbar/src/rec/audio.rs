@@ -18,7 +18,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -50,6 +50,8 @@ pub(crate) struct LiveAudioControls {
     /// Peak meter scaled `0..=1000` (divide by 1000.0 for `0.0..=1.0`).
     pub app_peak_vu: AtomicU32,
     pub mic_peak_vu: AtomicU32,
+    /// Monotonic generation token so superseded VU probes never clobber a newer probe or active session.
+    pub probe_gen: AtomicU64,
 }
 
 impl LiveAudioControls {
@@ -60,7 +62,44 @@ impl LiveAudioControls {
             mic_gain_pct: AtomicU32::new(cfg.mic_volume_pct.min(200)),
             app_peak_vu: AtomicU32::new(0),
             mic_peak_vu: AtomicU32::new(0),
+            probe_gen: AtomicU64::new(0),
         }
+    }
+
+    /// Advances the probe generation and returns the new token.
+    pub(crate) fn begin_probe(&self) -> u64 {
+        self.probe_gen.fetch_add(1, Relaxed).wrapping_add(1)
+    }
+
+    pub(crate) fn write_probe_vu(&self, generation: u64, app: u32, mic: u32) {
+        if self.probe_gen.load(Relaxed) == generation {
+            self.app_peak_vu.store(app, Relaxed);
+            self.mic_peak_vu.store(mic, Relaxed);
+        }
+    }
+
+    pub(crate) fn decay_probe_vu(&self, generation: u64, app: Option<u32>, mic: Option<u32>) {
+        if self.probe_gen.load(Relaxed) != generation {
+            return;
+        }
+        match app {
+            Some(v) => self.app_peak_vu.store(v, Relaxed),
+            None => {
+                let prev = self.app_peak_vu.load(Relaxed);
+                self.app_peak_vu.store(prev.saturating_sub(90), Relaxed);
+            }
+        }
+        match mic {
+            Some(v) => self.mic_peak_vu.store(v, Relaxed),
+            None => {
+                let prev = self.mic_peak_vu.load(Relaxed);
+                self.mic_peak_vu.store(prev.saturating_sub(90), Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn clear_probe_vu(&self, generation: u64) {
+        self.write_probe_vu(generation, 0, 0);
     }
 }
 
@@ -100,7 +139,7 @@ pub(crate) unsafe fn list_audio_target_apps() -> Vec<AppTarget> {
         let cls_s = String::from_utf16_lossy(&cls[..cn]);
         if matches!(
             cls_s.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "topbar" | "topbar_fly" | "RustdowsRec" | "RustdowsRecFrame" | "RustdowsRecStudio" | "RustdowsClip"
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "topbar" | "topbar_fly" | "RustdowsRec" | "RustdowsRecFrame" | "RustdowsRecStudio" | "RustdowsRecHost" | "RustdowsClip"
         ) {
             return true.into();
         }
@@ -525,16 +564,21 @@ pub(crate) unsafe fn probe_vu_tick(
     mic_id: &str,
     live: &LiveAudioControls,
     stop: &AtomicBool,
+    my_gen: u64,
 ) {
-    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-    let mut app_s = match app_mode {
-        AppAudioMode::TargetAppOnly => WasapiStream::open_process_loopback(target_pid),
-        AppAudioMode::FullSystem => WasapiStream::open_system_loopback(),
-        AppAudioMode::Muted => None,
+    let _com = super::ComGuard::mta();
+    let mut app_s = if stop.load(Relaxed) {
+        None
+    } else {
+        match app_mode {
+            AppAudioMode::TargetAppOnly => WasapiStream::open_process_loopback(target_pid),
+            AppAudioMode::FullSystem => WasapiStream::open_system_loopback(),
+            AppAudioMode::Muted => None,
+        }
     };
-    let mut mic_s = if mic_enabled { WasapiStream::open_mic(mic_id) } else { None };
+    let mut mic_s = if !stop.load(Relaxed) && mic_enabled { WasapiStream::open_mic(mic_id) } else { None };
     let (mut ab, mut mb) = (Vec::with_capacity(4096), Vec::with_capacity(4096));
-    while !stop.load(Relaxed) {
+    while !stop.load(Relaxed) && live.probe_gen.load(Relaxed) == my_gen {
         ab.clear();
         mb.clear();
         if let Some(s) = app_s.as_ref() {
@@ -551,22 +595,12 @@ pub(crate) unsafe fn probe_vu_tick(
         let mg = live.mic_gain_pct.load(Relaxed) as f32 / 100.0;
         let ap = ab.iter().fold(0.0f32, |m, &x| m.max(x.abs())) * ag;
         let mp = mb.iter().fold(0.0f32, |m, &x| m.max(x.abs())) * mg;
-        if !ab.is_empty() {
-            live.app_peak_vu.store((ap.min(1.0) * 1000.0).round() as u32, Relaxed);
-        } else {
-            let prev = live.app_peak_vu.load(Relaxed);
-            live.app_peak_vu.store(prev.saturating_sub(90), Relaxed);
-        }
-        if mic_enabled && !mb.is_empty() {
-            live.mic_peak_vu.store((mp.min(1.0) * 1000.0).round() as u32, Relaxed);
-        } else {
-            let prev = live.mic_peak_vu.load(Relaxed);
-            live.mic_peak_vu.store(prev.saturating_sub(90), Relaxed);
-        }
+        let app_val = (!ab.is_empty()).then(|| (ap.min(1.0) * 1000.0).round() as u32);
+        let mic_val = (mic_enabled && !mb.is_empty()).then(|| (mp.min(1.0) * 1000.0).round() as u32);
+        live.decay_probe_vu(my_gen, app_val, mic_val);
         std::thread::sleep(Duration::from_millis(33));
     }
-    live.app_peak_vu.store(0, Relaxed);
-    live.mic_peak_vu.store(0, Relaxed);
+    live.clear_probe_vu(my_gen);
 }
 
 #[cfg(test)]
@@ -619,6 +653,30 @@ mod tests {
         assert!((soft_clip(-0.8) + 0.8).abs() < 1e-6);
         assert!(soft_clip(10.0) <= 1.0 && soft_clip(10.0) > 0.99);
         assert!(soft_clip(-10.0) >= -1.0 && soft_clip(-10.0) < -0.99);
+    }
+
+    #[test]
+    fn stale_probe_generation_does_not_clobber_active_vu() {
+        let live = LiveAudioControls::from_cfg(&RecorderConfig::default());
+        let g1 = live.begin_probe();
+        assert!(g1 > 0);
+        live.write_probe_vu(g1, 700, 400);
+        assert_eq!(live.app_peak_vu.load(Relaxed), 700);
+        assert_eq!(live.mic_peak_vu.load(Relaxed), 400);
+
+        let g2 = live.begin_probe();
+        assert_ne!(g1, g2);
+        live.write_probe_vu(g2, 550, 250);
+        // A stale probe exiting late must never overwrite or clear the active probe's meters.
+        live.write_probe_vu(g1, 0, 0);
+        live.clear_probe_vu(g1);
+        assert_eq!(live.app_peak_vu.load(Relaxed), 550);
+        assert_eq!(live.mic_peak_vu.load(Relaxed), 250);
+
+        // Only the current generation clears its meters on shutdown.
+        live.clear_probe_vu(g2);
+        assert_eq!(live.app_peak_vu.load(Relaxed), 0);
+        assert_eq!(live.mic_peak_vu.load(Relaxed), 0);
     }
 
     #[test]

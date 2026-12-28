@@ -22,6 +22,7 @@ mod audio;
 pub(crate) mod cfg;
 mod gpu;
 mod hud;
+pub(crate) mod ipc;
 mod mp4;
 pub(crate) mod plan;
 mod studio;
@@ -30,7 +31,26 @@ mod wgc;
 use cfg::{AppAudioMode, CaptureMode, RecorderConfig};
 use plan::Rt;
 
-pub(crate) use studio::open_studio;
+/// RAII guard pairing `CoInitializeEx` with `CoUninitialize` (only when init succeeded, never on `RPC_E_CHANGED_MODE`).
+pub(super) struct ComGuard(bool);
+
+impl ComGuard {
+    pub(super) unsafe fn sta() -> Self {
+        Self(windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok())
+    }
+
+    pub(super) unsafe fn mta() -> Self {
+        Self(windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
 
 /// A finished recording: its file, and why it ended when nobody stopped it.
 pub(crate) type Film = (String, Option<String>);
@@ -41,11 +61,28 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static ACTIVE_LIVE: Mutex<Option<Arc<audio::LiveAudioControls>>> = Mutex::new(None);
 
-pub(crate) fn running() -> bool {
+/// True when running inside the main `topbar.exe` taskbar shell (not the isolated recorder host or standalone CLI).
+fn use_isolated_host() -> bool {
+    !ipc::is_host_process() && BAR.load(Relaxed) != 0
+}
+
+pub(crate) fn open_studio() {
+    if use_isolated_host() {
+        unsafe { ipc::spawn_or_focus_studio() };
+    } else {
+        studio::open_studio_local();
+    }
+}
+
+pub(super) fn running_local() -> bool {
     RUNNING.load(Relaxed)
 }
 
-pub(crate) fn stop() {
+pub(crate) fn running() -> bool {
+    RUNNING.load(Relaxed) || ipc::remote_running()
+}
+
+pub(super) fn stop_local() {
     if let Ok(g) = ACTIVE_STOP.lock() {
         if let Some(s) = g.as_ref() {
             s.store(true, Relaxed);
@@ -53,13 +90,28 @@ pub(crate) fn stop() {
     }
 }
 
-/// Toggles microphone mute during an active recording (e.g. `Ctrl+Shift+M`).
-pub(crate) fn toggle_mic_mute() {
+pub(crate) fn stop() {
+    stop_local();
+    if use_isolated_host() {
+        unsafe { ipc::send_stop_to_host() };
+    }
+}
+
+pub(super) fn toggle_mic_mute_local() {
     if let Ok(g) = ACTIVE_LIVE.lock() {
         if let Some(l) = g.as_ref() {
             let prev = l.mic_muted.load(Relaxed);
             l.mic_muted.store(!prev, Relaxed);
         }
+    }
+}
+
+/// Toggles microphone mute during an active recording (e.g. `Ctrl+Shift+M`).
+pub(crate) fn toggle_mic_mute() {
+    if use_isolated_host() {
+        unsafe { ipc::send_mic_mute_to_host() };
+    } else {
+        toggle_mic_mute_local();
     }
 }
 
@@ -74,8 +126,19 @@ pub(crate) fn finish() {
     }
 }
 
-/// Backward-compatible region recording entry point used by `clip.rs` (inherits FPS/quality/codec/mic from `RecorderConfig`).
+/// Region recording entry point used by `clip.rs` (inherits FPS/quality/codec/mic from `RecorderConfig`).
 pub(crate) fn start(r: Rt, sound_flag: bool) {
+    if use_isolated_host() {
+        if running() {
+            return;
+        }
+        unsafe { ipc::spawn_region(r, sound_flag) };
+    } else {
+        start_local(r, sound_flag);
+    }
+}
+
+pub(super) fn start_local(r: Rt, sound_flag: bool) {
     let mut c = RecorderConfig::load();
     c.mode = CaptureMode::Region;
     if !sound_flag {
@@ -107,6 +170,9 @@ pub(crate) fn start_configured(
     if let Ok(mut g) = ACTIVE_LIVE.lock() {
         *g = Some(live.clone());
     }
+    if ipc::is_host_process() {
+        unsafe { ipc::notify_bar_state(true) };
+    }
     let fps = cfg.fps.resolve(monitor_hz);
     thread::spawn(move || {
         let result = unsafe { session(cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, stop_flag, live) };
@@ -116,11 +182,23 @@ pub(crate) fn start_configured(
         if let Ok(mut g) = ACTIVE_LIVE.lock() {
             *g = None;
         }
-        if let Ok(mut d) = DONE.lock() {
-            *d = Some(result);
+        if ipc::is_host_process() {
+            unsafe {
+                ipc::notify_bar_done(&result);
+                ipc::notify_bar_state(false);
+            }
+            RUNNING.store(false, Relaxed);
+            ipc::notify_host_idle();
+        } else {
+            if let Ok(mut d) = DONE.lock() {
+                *d = Some(result);
+            }
+            RUNNING.store(false, Relaxed);
+            let bar = BAR.load(Relaxed) as HWND;
+            if !bar.is_null() {
+                unsafe { PostMessageW(bar, SNIP, 7, 0) };
+            }
         }
-        RUNNING.store(false, Relaxed);
-        unsafe { PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 7, 0) };
     });
 }
 
@@ -390,7 +468,7 @@ unsafe fn capture(
     live: Arc<audio::LiveAudioControls>,
 ) -> Result<Option<String>, String> {
     SetThreadDpiAwarenessContext(-4isize as _);
-    let _ = CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    let _com = ComGuard::mta();
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     let Some(mf) = mp4::Mf::load() else {
         return Err(t!("В этой Windows нет Media Foundation: установите Media Feature Pack", "This Windows has no Media Foundation: install the Media Feature Pack", tr: "Bu Windows'ta Media Foundation bulunamadı: Media Feature Pack yükleyin", zh: "此 Windows 缺少 Media Foundation：请安装媒体功能包", tw: "此 Windows 缺少 Media Foundation：請安裝媒體功能套件", uk: "У цій Windows немає Media Foundation: установіть Media Feature Pack").into());

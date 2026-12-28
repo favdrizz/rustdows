@@ -72,6 +72,14 @@ thread_local! {
     static CLICK_COLOR: Cell<u32> = const { Cell::new(0) };
 }
 
+fn try_with_hud<R>(f: impl FnOnce(&HudShared) -> R) -> Option<R> {
+    HUD_SHARED.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(f)))
+}
+
+fn try_with_hud_mut<R>(f: impl FnOnce(&mut HudShared) -> R) -> Option<R> {
+    HUD_SHARED.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
 unsafe fn ui_font(dpi: i32, px: i32, weight: i32) -> HFONT {
     CreateFontW(-px * dpi / 96, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, crate::wide(ui_face()).as_ptr())
 }
@@ -329,16 +337,16 @@ unsafe fn paint_hud(hw: HWND) {
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT as i32);
 
-    let (time, paused, saving, fps, mic_muted) = HUD_SHARED.with_borrow(|s| match s {
-        Some(sh) => (
+    let (time, paused, saving, fps, mic_muted) = try_with_hud(|sh| {
+        (
             sh.time_100ns.load(Relaxed),
             sh.paused.load(Relaxed),
             sh.stop.load(Relaxed),
             sh.fps.load(Relaxed),
             sh.live.mic_muted.load(Relaxed),
-        ),
-        None => (0, false, false, 60, false),
-    });
+        )
+    })
+    .unwrap_or((0, false, false, 60, false));
     let f = ui_font(ui.dpi, 13, 600);
     let fs = ui_font(ui.dpi, 11, 500);
     let fi = ico_font(ui.dpi, 13);
@@ -437,8 +445,7 @@ unsafe extern "system" fn pill_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PAINT => paint_hud(hw),
         WM_TIMER if wp == 1 => { InvalidateRect(hw, null(), 0); }
         WM_TIMER if wp == RING_TIMER => {
-            let show = HUD_SHARED.with_borrow_mut(|s| {
-                let sh = s.as_mut()?;
+            let show = try_with_hud_mut(|sh| {
                 if !sh.click_ring || sh.click_hwnd.is_null() {
                     return None;
                 }
@@ -452,7 +459,8 @@ unsafe extern "system" fn pill_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else {
                     None
                 }
-            });
+            })
+            .flatten();
             if let Some((cw, col)) = show {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
@@ -465,11 +473,9 @@ unsafe extern "system" fn pill_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == CLICK_HIDE_TIMER => {
             KillTimer(hw, CLICK_HIDE_TIMER);
-            HUD_SHARED.with_borrow(|s| {
-                if let Some(sh) = s.as_ref() && !sh.click_hwnd.is_null() {
-                    ShowWindow(sh.click_hwnd, SW_HIDE);
-                }
-            });
+            if let Some(cw) = try_with_hud(|sh| sh.click_hwnd).filter(|cw| !cw.is_null()) {
+                ShowWindow(cw, SW_HIDE);
+            }
         }
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_NCHITTEST => {
@@ -499,23 +505,21 @@ unsafe extern "system" fn pill_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
             match hit_btn(HUD_UI.get(), x, y) {
-                1 => HUD_SHARED.with_borrow(|s| {
-                    if let Some(sh) = s.as_ref() {
+                1 => {
+                    try_with_hud(|sh| {
                         let prev = sh.paused.load(Relaxed);
                         sh.paused.store(!prev, Relaxed);
-                    }
-                }),
-                2 => HUD_SHARED.with_borrow(|s| {
-                    if let Some(sh) = s.as_ref() {
+                    });
+                }
+                2 => {
+                    try_with_hud(|sh| {
                         let prev = sh.live.mic_muted.load(Relaxed);
                         sh.live.mic_muted.store(!prev, Relaxed);
-                    }
-                }),
-                3 => HUD_SHARED.with_borrow(|s| {
-                    if let Some(sh) = s.as_ref() {
-                        sh.stop.store(true, Relaxed);
-                    }
-                }),
+                    });
+                }
+                3 => {
+                    try_with_hud(|sh| sh.stop.store(true, Relaxed));
+                }
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
@@ -524,11 +528,7 @@ unsafe extern "system" fn pill_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DestroyWindow(hw);
         }
         WM_ENDSESSION if wp != 0 => {
-            HUD_SHARED.with_borrow(|s| {
-                if let Some(sh) = s.as_ref() {
-                    sh.stop.store(true, Relaxed);
-                }
-            });
+            try_with_hud(|sh| sh.stop.store(true, Relaxed));
             let mut m: MSG = zeroed();
             for _ in 0..80 {
                 if PeekMessageW(&mut m, hw, OVER_MSG, OVER_MSG, PM_REMOVE) != 0 {
@@ -539,11 +539,15 @@ unsafe extern "system" fn pill_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DestroyWindow(hw);
         }
         WM_DESTROY => {
-            HUD_SHARED.with_borrow_mut(|s| {
-                if let Some(sh) = s.take() && !sh.click_hwnd.is_null() {
-                    DestroyWindow(sh.click_hwnd);
-                }
+            let click_hw = HUD_SHARED.with(|c| {
+                c.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut s| s.take())
+                    .map_or(null_mut(), |sh| sh.click_hwnd)
             });
+            if !click_hw.is_null() {
+                DestroyWindow(click_hw);
+            }
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hw, msg, wp, lp),
