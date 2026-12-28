@@ -2,6 +2,19 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.5
+
+### Fixed
+- **Eliminated Oxid Start Menu lag, flaky search typing, and mis-centered opening position (`topbar`, `rustdows-common`):**
+  - **Left-Corner Start Anchoring (`fly.rs`):** Added `start_anchored_left(mac, start_left, align_left)` so in Oxid style (where the Windows Start icon always sits at the far-left corner of the dock) — as well as classic `start_left` / `align_left` taskbars and secondary monitors (`place_at_bar_x`) — the Start menu opens anchored cleanly above the corner Start icon instead of jumping to the center of the screen.
+  - **Zero-Stutter Batched Painting & Non-Blocking Icons (`dwrite.rs`, `fly/draw/mac.rs`, `fly/draw.rs`, `fly/appicons.rs`, `fly/start.rs`, `liquid.rs`):**
+    - Added `dwrite::batch_scope(dc, clip)` so all ~55 Start menu text & glyph strings render in **1** Direct2D `BindDC/BeginDraw/EndDraw` pass instead of ~47–56 separate GDI↔D2D flushes per frame.
+    - Replaced synchronous `lnk_icon_at` disk/COM icon loads inside `mac_start` `WM_PAINT` with non-blocking `cached_icon()` + priority favorites pre-warming in `enqueue_missing_icons()`.
+    - Cached all 3 previously per-frame `CreateFontW/DeleteObject` Start fonts in `cached_fly_fonts`, added O(1) `VIEW_CACHE` inside `filtered()`, coalesced `WM_MOUSEMOVE` hover repaints to native display VSync (`vsync::Slot::FlyPaint`), and enabled half-res (`f = 2`) Liquid Glass panel blur across all DPIs (`4×` faster Start opening on 1080p 100% DPI).
+  - **Synchronized Search Focus & Zero Dropped First Keystrokes (`fly.rs`, `run.rs`, `fg.rs`, `mac.rs`):**
+    - Moved `force_fg(hw)` + `SetFocus(hw)` *before* synchronous `RedrawWindow` on Start open, strengthened `fg::force` with `AllowSetForegroundWindow(ASFW_ANY)` + `SetActiveWindow` + `SetFocus`, added non-closing initial focus reclaim (`RECLAIM_CLOSE_ON_FAIL`), click-to-focus in `WM_LBUTTONDOWN` + `WM_MOUSEACTIVATE` + `WM_ACTIVATE`, and synced `VK_DELETE` / `WM_APP_APPS` / Oxid Search pill (`fly::typed()` + Turkish `"Ara"`).
+    - Fixed `kb_hook` races in `run.rs`: guarded `note_typing_dismiss()` with `!fly::start_open_atomic()` and added an `80 ms` synthetic Win-release grace window (`should_swallow_stuck_win`) so rapid typing right after pressing `Win` never gets swallowed.
+
 ## v0.9.4
 
 ### Fixed

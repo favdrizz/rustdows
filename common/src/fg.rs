@@ -12,11 +12,11 @@ use windows_sys::Win32::{
     Foundation::HWND,
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
-        Input::KeyboardAndMouse::SetFocus,
+        Input::KeyboardAndMouse::{SetActiveWindow, SetFocus},
         WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-            SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-            SwitchToThisWindow,
+            AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+            GetWindowThreadProcessId, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE,
+            SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
         },
     },
 };
@@ -30,7 +30,9 @@ pub fn force(h: HWND) {
     }
     unsafe {
         // a click on our own window already gives us the right; attaching while its button is down would hand it back
+        let _ = AllowSetForegroundWindow(u32::MAX);
         if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
+            SetActiveWindow(h);
             SetFocus(h);
             return;
         }
@@ -40,6 +42,8 @@ pub fn force(h: HWND) {
         let attach = ft != 0 && ft != me && AttachThreadInput(me, ft, 1) != 0;
         BringWindowToTop(h);
         SetForegroundWindow(h);
+        SetActiveWindow(h);
+        SetFocus(h);
         if attach {
             AttachThreadInput(me, ft, 0);
         }
@@ -101,8 +105,9 @@ pub fn force_restore_async(h: HWND) {
 /// The receiving side of `WM_FORCE`, for a window proc: take the foreground, then let the caller continue.
 pub fn take_foreground(h: HWND) {
     unsafe {
-        SetForegroundWindow(h);
         BringWindowToTop(h);
+        SetForegroundWindow(h);
+        SetActiveWindow(h);
         SetFocus(h);
     }
 }

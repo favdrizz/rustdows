@@ -18,11 +18,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
-    ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -277,9 +277,91 @@ impl Drop for Kept {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BatchState {
+    dc: isize,
+    clip: RECT,
+    premul: bool,
+}
+
 thread_local! {
     static ENGINE: RefCell<Kept> = const { RefCell::new(Kept(None)) };
     static PREMULTIPLIED: Cell<bool> = const { Cell::new(false) };
+    static BATCH: Cell<Option<BatchState>> = const { Cell::new(None) };
+}
+
+/// RAII guard that binds `ID2D1DCRenderTarget` and calls `BeginDraw()` once for a full panel pass,
+/// committing all `draw_text` / `draw_text_clipped` calls in a single `EndDraw()` on drop.
+/// Callers must not interleave GDI/direct-DIB pixel writes while a batch is active.
+pub struct BatchGuard(bool);
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let Some(st) = BATCH.take() else {
+            return;
+        };
+        with_engine(|slot| {
+            let Some(eng) = slot.as_mut() else {
+                return;
+            };
+            let rt = if st.premul {
+                match eng.rt_alpha.as_ref() {
+                    Some(rt) => rt,
+                    None => return,
+                }
+            } else {
+                &eng.rt_opaque
+            };
+            if unsafe { rt.EndDraw(None, None) }.is_err() {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// Opens a batched DirectWrite pass on `dc` bounded by `clip`. Returns a no-op guard if a batch
+/// is already open on this thread or if Direct2D is unavailable.
+///
+/// # Safety
+/// `dc` must remain valid until the returned `BatchGuard` is dropped, and no GDI/DIB writes may
+/// target `dc` while the guard is alive.
+pub unsafe fn batch_scope(dc: HDC, clip: RECT) -> BatchGuard {
+    if BATCH.get().is_some() || dc.is_null() || clip.right <= clip.left || clip.bottom <= clip.top {
+        return BatchGuard(false);
+    }
+    let premul = PREMULTIPLIED.get();
+    let wrc = WRECT { left: clip.left, top: clip.top, right: clip.right, bottom: clip.bottom };
+    let started = with_engine(|slot| {
+        let Some(eng) = slot.as_mut() else {
+            return false;
+        };
+        let rt = if premul {
+            match eng.rt_alpha.as_ref() {
+                Some(rt) => rt,
+                None => return false,
+            }
+        } else {
+            &eng.rt_opaque
+        };
+        if unsafe { rt.BindDC(WHDC(dc as _), &wrc) }.is_err() {
+            *slot = None;
+            return false;
+        }
+        unsafe { rt.BeginDraw() };
+        true
+    });
+    if started {
+        BATCH.set(Some(BatchState { dc: dc as isize, clip, premul }));
+    }
+    BatchGuard(started)
+}
+
+/// Returns `true` while a `batch_scope` is active for `dc` on the current thread.
+pub fn is_batch_active(dc: HDC) -> bool {
+    BATCH.get().is_some_and(|b| b.dc == dc as isize)
 }
 
 fn with_engine<R>(f: impl FnOnce(&mut Option<Engine>) -> R) -> R {
@@ -384,6 +466,7 @@ pub unsafe fn draw_text_clipped(
         bottom: (r.bottom - clip.top) as f32,
     };
     let opts = draw_options(parsed.no_clip);
+    let batched = BATCH.get().filter(|b| b.dc == dc as isize && b.premul == premul);
 
     let ok = with_engine(|slot| {
         let Some(eng) = slot.as_mut() else {
@@ -402,6 +485,32 @@ pub unsafe fn draw_text_clipped(
         } else {
             (&eng.rt_opaque, &eng.brush_opaque)
         };
+        if let Some(b) = batched {
+            let bdr = D2D_RECT_F {
+                left: (r.left - b.clip.left) as f32,
+                top: (r.top - b.clip.top) as f32,
+                right: (r.right - b.clip.left) as f32,
+                bottom: (r.bottom - b.clip.top) as f32,
+            };
+            let sub_clip = clip.left != r.left || clip.top != r.top || clip.right != r.right || clip.bottom != r.bottom;
+            unsafe {
+                if sub_clip {
+                    let cr_f = D2D_RECT_F {
+                        left: (clip.left - b.clip.left) as f32,
+                        top: (clip.top - b.clip.top) as f32,
+                        right: (clip.right - b.clip.left) as f32,
+                        bottom: (clip.bottom - b.clip.top) as f32,
+                    };
+                    rt.PushAxisAlignedClip(&cr_f, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                brush.SetColor(&d2d_col);
+                rt.DrawText(&utf16, &fmt, &bdr, brush, opts, DWRITE_MEASURING_MODE_NATURAL);
+                if sub_clip {
+                    rt.PopAxisAlignedClip();
+                }
+            }
+            return true;
+        }
         if unsafe { rt.BindDC(WHDC(dc as _), &wrc) }.is_err() {
             *slot = None;
             return false;
@@ -632,5 +741,48 @@ mod tests {
         assert!(r.abs() < 1e-6);
         assert!((g - 128.0 / 255.0).abs() < 1e-6);
         assert!((b - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn batch_scope_renders_multiple_strings_in_single_pass() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 200,
+                biHeight: -100,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..zeroed()
+            };
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bmp.is_null() && !bits.is_null());
+            let old_bmp = SelectObject(dc, bmp);
+            let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            let font = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            let old_f = SelectObject(dc, font);
+            let full = RECT { left: 0, top: 0, right: 200, bottom: 100 };
+            {
+                let _batch = batch_scope(dc, full);
+                assert!(is_batch_active(dc));
+                assert!(draw_text(dc, "VALORANT", RECT { left: 10, top: 10, right: 190, bottom: 36 }, 0x00FF_FFFF, FLAG_SINGLELINE | FLAG_VCENTER));
+                assert!(draw_text(dc, "Rustdows Studio", RECT { left: 10, top: 44, right: 190, bottom: 72 }, 0x0080_C0FF, FLAG_SINGLELINE | FLAG_VCENTER | FLAG_END_ELLIPSIS));
+            }
+            assert!(!is_batch_active(dc));
+            let px = std::slice::from_raw_parts(bits as *const u32, 200 * 100);
+            assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) != 0), "batched DirectWrite pass must paint visible glyphs");
+            SelectObject(dc, old_f);
+            SelectObject(dc, old_bmp);
+            DeleteObject(font);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
     }
 }

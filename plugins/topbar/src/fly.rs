@@ -152,6 +152,7 @@ thread_local! {
     static FH: Cell<HWND> = const { Cell::new(null_mut()) };
     static DEACT: Cell<(Option<Kind>, u64)> = const { Cell::new((None, 0)) }; // panel closed by losing focus, and when
     static RECLAIM_TRIES: Cell<u8> = const { Cell::new(0) };
+    static RECLAIM_CLOSE_ON_FAIL: Cell<bool> = const { Cell::new(true) };
     static CAL: Cell<(i32, i32)> = const { Cell::new((2026, 1)) };
     static SELDAY: Cell<(i32, i32, i32)> = const { Cell::new((0, 0, 0)) }; // the day clicked in the month; 0 = today
     static REM_TEXT: RefCell<String> = const { RefCell::new(String::new()) }; // the reminder being typed
@@ -350,6 +351,11 @@ pub fn has_text_input() -> bool {
 
 pub fn any_open() -> bool {
     FLY.get().is_some()
+}
+
+/// Lock-free cross-thread check for whether our Start flyout is currently open (safe to read from `kb_hook`).
+pub(crate) fn start_open_atomic() -> bool {
+    START_HW.load(Relaxed) != 0
 }
 
 pub(crate) fn current_hwnd() -> Option<HWND> {
@@ -1116,6 +1122,22 @@ unsafe fn at_bar(bar: HWND, f: impl FnOnce(RECT)) {
     SetThreadDpiAwarenessContext(ctx);
 }
 
+/// Whether Start should anchor to the left edge of its bar rather than centering over it:
+/// in Oxid style the Windows Start icon always sits at the far-left corner of the dock;
+/// in classic bars it sits on the left whenever `start_left` or `align_left` is enabled.
+fn start_anchored_left(mac: bool, start_left: bool, align_left: bool) -> bool {
+    mac || start_left || align_left
+}
+
+fn place_at_bar_x(bar_left: i32, bar_right: i32, w: i32, k: Kind, start_left: bool, margin: i32) -> i32 {
+    let bar_w = (bar_right - bar_left).max(1);
+    match k {
+        Kind::Start if start_left => bar_left.max(margin),
+        Kind::Start => bar_left + (bar_w - w) / 2,
+        _ => bar_right - w - margin,
+    }
+}
+
 unsafe fn place_at_bar(k: Kind, bar: RECT, top: bool) {
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
@@ -1123,7 +1145,9 @@ unsafe fn place_at_bar(k: Kind, bar: RECT, top: bool) {
     // Start's height comes from the room on this monitor, not on the main one (a taller monitor showed fewer rows)
     BAR_ROOM.set(if !known { 0 } else if top { mi.rcMonitor.bottom - bar.bottom - sc(16) } else { bar.top - mi.rcMonitor.top - sc(16) }.max(1));
     let (w, h) = (sc(size(k).0), sc(size(k).1));
-    let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
+    let ml = if known { mi.rcMonitor.left } else { bar.left };
+    let left_anchor = start_anchored_left(crate::mac(), i18n::style::start_left(), i18n::style::align_left());
+    let x = ml + place_at_bar_x(bar.left - ml, bar.right - ml, w, k, left_anchor, sc(8));
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
     // a shorter monitor than the main one: keep the top (Start's search field) on it, the bar may cover the bottom (#474)
     let y = if known { y.max(mi.rcMonitor.top + sc(8)) } else { y };
@@ -1379,8 +1403,9 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
                 let br = map_coord(sys_bx + sys_bw, sys_mon[0], sys_mon[2], ml, mr);
                 let bw = (br - bx).max(1);
                 let menu_x = map_coord(MENU_X.get(), sys_mon[0], sys_mon[2], ml, mr) - w / 2;
+                let left_anchor = start_anchored_left(crate::mac(), i18n::style::start_left(), i18n::style::align_left());
                 // Win7 Start hugs the screen's left edge; the other flyouts keep their 8 px air.
-                ml + flyout_x(k, w, sw, bx - ml, bw, i18n::style::start_left() || i18n::style::align_left(), menu_x - ml, if w7 { 0 } else { sc(8) })
+                ml + flyout_x(k, w, sw, bx - ml, bw, left_anchor, menu_x - ml, if w7 { 0 } else { sc(8) })
             };
             // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
             // showed on a side bar (#271)
@@ -1442,6 +1467,13 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         if hw.is_null() { return; }
         crate::liquid::note("open: window made");
         ShowWindow(hw, SW_SHOW);
+        // Take keyboard focus immediately BEFORE any synchronous paint/glass render so early search keystrokes never drop.
+        if !quiet {
+            force_fg(hw);
+            if k == Kind::Start {
+                SetFocus(hw);
+            }
+        }
         crate::liquid::note("open: shown");
         if let Some(job) = catalog {
             job.join().unwrap();
@@ -1455,8 +1487,14 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
             // until its once-a-second refresh came round: up to a second of nothing after the click.
             RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
         }
-        if !quiet {
+        if !quiet && k == Kind::Start && (GetForegroundWindow() != hw || GetFocus() != hw) {
             force_fg(hw);
+            SetFocus(hw);
+            if GetForegroundWindow() != hw || GetFocus() != hw {
+                RECLAIM_CLOSE_ON_FAIL.set(false);
+                RECLAIM_TRIES.set(12);
+                SetTimer(hw, RECLAIM_TIMER, 15, None);
+            }
         }
         crate::liquid::note("open: focused");
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Cal) {
@@ -2059,7 +2097,31 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         WM_APP_APPS => {
+            if k == Kind::Start {
+                let n = filtered().len();
+                if n == 0 {
+                    SEL.set(0);
+                    SCROLL.set(0);
+                } else {
+                    if SEL.get() >= n {
+                        SEL.set(n - 1);
+                    }
+                    if crate::mac() {
+                        SCROLL.set(SCROLL.get().min(scroll_max()));
+                    } else {
+                        clamp_start_scroll(size(Kind::Start).0);
+                    }
+                }
+            }
             InvalidateRect(hw, null(), 0);
+        }
+        WM_MOUSEACTIVATE => return MA_ACTIVATE as LRESULT,
+        WM_ACTIVATE if wp & 0xffff != 0 => {
+            if k == Kind::Start {
+                SetFocus(hw);
+                KillTimer(hw, RECLAIM_TIMER);
+                RECLAIM_TRIES.set(0);
+            }
         }
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
@@ -2067,9 +2129,10 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if k == Kind::Start && OPEN_PIN_GROUP.get().is_none() && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
                 SetTimer(hw, 6, 150, None);
             } else if crate::run::suppressing_stock_start()
-                && (crate::run::is_stock_start(GetForegroundWindow()) || now_us().saturating_sub(T0.get()) < 200_000)
+                && (crate::run::is_stock_start(GetForegroundWindow()) || now_us().saturating_sub(T0.get()) < 250_000)
             {
-                RECLAIM_TRIES.set(8);
+                RECLAIM_CLOSE_ON_FAIL.set(true);
+                RECLAIM_TRIES.set(10);
                 SetTimer(hw, RECLAIM_TIMER, 15, None);
             } else {
                 DEACT.set((Some(k), now_ms()));
@@ -2092,16 +2155,26 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             let fg = GetForegroundWindow();
             if fg == hw {
+                if k == Kind::Start && GetFocus() != hw {
+                    SetFocus(hw);
+                }
                 KillTimer(hw, RECLAIM_TIMER);
                 RECLAIM_TRIES.set(0);
-            } else if (crate::run::is_stock_start(fg) || now_us().saturating_sub(T0.get()) < 200_000) && RECLAIM_TRIES.get() > 0 {
+            } else if RECLAIM_TRIES.get() > 0
+                && (!RECLAIM_CLOSE_ON_FAIL.get() || crate::run::is_stock_start(fg) || now_us().saturating_sub(T0.get()) < 250_000)
+            {
                 RECLAIM_TRIES.set(RECLAIM_TRIES.get() - 1);
                 force_fg(hw);
+                if k == Kind::Start {
+                    SetFocus(hw);
+                }
             } else {
                 KillTimer(hw, RECLAIM_TIMER);
                 RECLAIM_TRIES.set(0);
-                DEACT.set((Some(k), now_ms()));
-                close();
+                if RECLAIM_CLOSE_ON_FAIL.get() {
+                    DEACT.set((Some(k), now_ms()));
+                    close();
+                }
             }
         }
         WM_DROPFILES => on_files(hw, wp as HDROP),
@@ -2183,11 +2256,19 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             {
                 let o = act_at(k, x, y).map(|a| a.1);
                 if OVER.replace(o) != o {
-                    InvalidateRect(hw, null(), 0);
+                    vsync::request(hw, vsync::Slot::FlyPaint);
                 }
             }
         }
         WM_LBUTTONDOWN => {
+            if k == Kind::Start && !PREVIEW.load(Relaxed) {
+                if GetForegroundWindow() != hw {
+                    force_fg(hw);
+                }
+                if GetFocus() != hw {
+                    SetFocus(hw);
+                }
+            }
             if k == Kind::Start && crate::mac()
                 && let Some((track, _)) = mac_scrollbar_rect(size(Kind::Start).0)
                 && x >= track.left - sc(6) && x <= track.right + sc(6)
@@ -2453,6 +2534,7 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if ime::query_key(wp as u16) {
                 CHOSEN.set(false);
                 query_changed(hw);
+                repaint_bar();
             }
             InvalidateRect(hw, null(), 0);
         }
@@ -2975,6 +3057,88 @@ mod flyout_pos_tests {
         // Narrow bar (240 px) and screen narrower than flyout: stays on screen without panicking
         assert_eq!(flyout_x(Kind::Quick, 360, 1920, 840, 240, false, 0, 8), 720);
         assert_eq!(flyout_x(Kind::Start, 520, 400, 0, 400, false, 0, 8), 8);
+    }
+
+    #[test]
+    fn oxid_start_anchors_to_left_corner_of_bar_not_center() {
+        use super::{place_at_bar_x, start_anchored_left};
+        // In Oxid style, the Windows Start icon always sits at the far left corner of the bar,
+        // even when start_left / align_left are false — so Start must anchor to bar_x, not center.
+        assert!(start_anchored_left(true, false, false));
+        assert!(start_anchored_left(false, true, false));
+        assert!(start_anchored_left(false, false, true));
+        assert!(!start_anchored_left(false, false, false));
+
+        // Live Oxid dock [334, 1585) on 1920px screen: Start (500 px) opens flush at x=334, not center (709).
+        let left_anchor = start_anchored_left(true, false, false);
+        assert_eq!(flyout_x(Kind::Start, 500, 1920, 334, 1251, left_anchor, 0, 8), 334);
+        // Full-width Oxid or left-aligned bar [0, 1920): Start opens at left margin x=8.
+        assert_eq!(flyout_x(Kind::Start, 500, 1920, 0, 1920, left_anchor, 0, 8), 8);
+        // Secondary monitor bar follows the exact same rule.
+        assert_eq!(place_at_bar_x(0, 1920, 500, Kind::Start, true, 8), 8);
+        assert_eq!(place_at_bar_x(334, 1585, 500, Kind::Start, true, 8), 334);
+        assert_eq!(place_at_bar_x(0, 1920, 500, Kind::Start, false, 8), 710);
+        assert_eq!(place_at_bar_x(0, 1920, 360, Kind::Quick, true, 8), 1552);
+    }
+
+    #[test]
+    fn start_search_typing_and_wm_app_apps_stay_in_sync() {
+        use super::*;
+        use windows_sys::Win32::System::StationsAndDesktops::*;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::Input::Ime::ImmDisableIME;
+        let handle = std::thread::spawn(|| unsafe {
+            let orig = GetThreadDesktop(GetCurrentThreadId());
+            let dname = wide(&format!("RustdowsStartSyncTest-{}", std::process::id()));
+            let desk = CreateDesktopW(dname.as_ptr(), null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null());
+            assert!(!desk.is_null());
+            assert_ne!(SetThreadDesktop(desk), 0);
+            ImmDisableIME(GetCurrentThreadId());
+            SetProcessDPIAware();
+            init(GetModuleHandleW(null()));
+            {
+                let mut apps = APPS.lock().unwrap();
+                apps.clear();
+                for name in ["VALORANT", "Rustdows Studio", "Brave", "Discord", "Visual Studio Code", "Ayarlar"] {
+                    apps.push(AppEntry::new(name.into(), wide(&format!(r"C:\Apps\{name}.lnk")), false));
+                }
+                APPS_GEN.fetch_add(1, Release);
+            }
+            LAST_APPS_LOAD.store(now_ms(), Relaxed);
+            PREVIEW.store(true, Relaxed);
+            toggle(Kind::Start);
+            assert!(is_open(Kind::Start));
+            let hw = FH.get();
+            assert!(!hw.is_null());
+
+            // Type "val" into Start search and verify live filtering + query text.
+            for ch in ['v', 'a', 'l'] {
+                SendMessageW(hw, WM_CHAR, ch as usize, 0);
+            }
+            assert_eq!(typed().as_deref(), Some("val"));
+            assert!(!filtered().is_empty());
+
+            // Simulate background app catalog refresh while typing: QUERY must persist and SEL stays clamped.
+            SEL.set(999);
+            SendMessageW(hw, WM_APP_APPS, 0, 0);
+            assert_eq!(typed().as_deref(), Some("val"));
+            assert!(SEL.get() < filtered().len());
+
+            // Paint 20 full frames and verify steady-state batched paint is fast (no synchronous icon blocking).
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                RedrawWindow(hw, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+            }
+            let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            println!("START_PAINT_AVG_MS={avg_ms:.2}");
+            assert!(avg_ms < 25.0, "Start menu paint too slow: {avg_ms:.2} ms/frame");
+
+            close_now();
+            PREVIEW.store(false, Relaxed);
+            SetThreadDesktop(orig);
+            CloseDesktop(desk);
+        });
+        handle.join().expect("isolated Start sync test panicked");
     }
 
     #[test]

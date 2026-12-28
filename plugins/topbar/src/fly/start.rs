@@ -1111,12 +1111,39 @@ mod windows_recent_tests {
 }
 
 pub(super) fn filtered() -> Vec<usize> {
+    thread_local! {
+        static VIEW_CACHE: RefCell<Option<((u64, u64, u64, u64, u64), Vec<usize>, Seg)>> = const { RefCell::new(None) };
+    }
+    let cfg = i18n::style::glass_cfg();
+    let mac = crate::mac();
+    let recent = if mac { cfg.recent as usize } else { 0 };
+    let win_recent_mode = if mac { 0u64 } else { crate::start_recent_layout() as u64 };
+    let win_recent_len = if mac { 0u64 } else { WINDOWS_RECENT.with_borrow(|r| r.len() as u64) };
+    let key = (
+        QUERY_GEN.get(),
+        APPS_GEN.load(Acquire),
+        PINNED_GEN.get(),
+        OPEN_GROUP_GEN.get(),
+        (crate::RECENT_GEN.load(Relaxed) << 16)
+            | ((win_recent_len & 0xFF) << 8)
+            | ((recent as u64 & 0x1F) << 3)
+            | ((win_recent_mode & 0x3) << 1)
+            | u64::from(cfg.favorites && mac),
+    );
+    if mac && let Some((v, seg)) = VIEW_CACHE.with_borrow(|c| c.as_ref().filter(|(k, ..)| *k == key).map(|(_, v, s)| (v.clone(), *s))) {
+        SEG.set(seg);
+        return v;
+    }
+
     let (mut all, mut seg) = filtered_all();
-    if !crate::mac() {
+    if !mac {
         (all, seg) = windows_recent(all);
     }
-    if !(crate::mac() && i18n::style::glass_cfg().favorites) || !QUERY.with_borrow(|q| q.is_empty()) {
+    if !(mac && cfg.favorites) || !QUERY.with_borrow(|q| q.is_empty()) {
         SEG.set(seg);
+        if mac {
+            VIEW_CACHE.set(Some((key, all.clone(), seg)));
+        }
         return all;
     }
     // the macOS style shows the favourites as tiles over the list: the list does not repeat them
@@ -1126,8 +1153,11 @@ pub(super) fn filtered() -> Vec<usize> {
     let keep: Vec<bool> = all.iter().map(|&i| a.get(i).is_none_or(|x| !names.contains(&x.lower.as_str()))).collect();
     // the recent apps move up by the rows that went from before them, and lose the ones that went from among them
     let kept = |from: usize, to: usize| keep[from.min(keep.len())..to.min(keep.len())].iter().filter(|k| **k).count();
-    SEG.set(Seg { at: kept(0, seg.at), n: kept(seg.at, seg.at + seg.n), new: kept(seg.at, seg.at + seg.new) });
-    all.into_iter().zip(keep).filter(|k| k.1).map(|k| k.0).collect()
+    let final_seg = Seg { at: kept(0, seg.at), n: kept(seg.at, seg.at + seg.n), new: kept(seg.at, seg.at + seg.new) };
+    SEG.set(final_seg);
+    let out: Vec<usize> = all.into_iter().zip(keep).filter(|k| k.1).map(|k| k.0).collect();
+    VIEW_CACHE.set(Some((key, out.clone(), final_seg)));
+    out
 }
 
 /// The list as Rustdows shows it: what matches the typed text, or the pinned apps and then the rest.

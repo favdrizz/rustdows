@@ -15,6 +15,7 @@ static SWALLOWED_L: AtomicBool = AtomicBool::new(false);
 static CHORD_NEEDS_E8: AtomicBool = AtomicBool::new(false);
 static SENDINPUT_BLOCKED: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_STOCK_START_UNTIL: AtomicU64 = AtomicU64::new(0);
+static WIN_RELEASE_GRACE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static WIN_HELD: AtomicU32 = AtomicU32::new(0); // Win+key still down: auto-repeat must not re-fire the action
 pub(super) static PREV_DESKTOP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -150,6 +151,13 @@ unsafe fn suppress_start() {
 /// The Win keys Windows still holds down although their release already went by.
 fn stuck_win(seen: u8, system: u8) -> u8 {
     system & !seen
+}
+
+/// Decides whether a key press that discovered a stuck Win modifier should be swallowed:
+/// never eat the user's first typed search letter right after tapping Win (while the async `kb-synth`
+/// thread finishes releasing Win) or while our Start menu is open for searching.
+fn should_swallow_stuck_win(stuck: u8, now_ms: u64, grace_until: u64, start_open: bool) -> bool {
+    stuck != 0 && !start_open && now_ms > grace_until
 }
 
 /// Tracks LWin (1) and RWin (2) from events the hook sees; Win+L clears them because the release goes to the Secure Desktop.
@@ -427,7 +435,8 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             WIN_ALONE.store(false, Relaxed);
         }
         // Typing in a full-screen chat/app immediately dismisses a revealed Oxid dock so it never blocks message inputs.
-        if down0 && !SWITCHING.load(Relaxed) && !taskview::is_open() && !crate::hist::is_open() {
+        // Never trigger dock dismiss while typing inside our own Start search box.
+        if down0 && !SWITCHING.load(Relaxed) && !taskview::is_open() && !crate::hist::is_open() && !fly::start_open_atomic() {
             let win_held = GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0 || WIN_DOWN.load(Relaxed) != 0;
             let ctrl_held = GetAsyncKeyState(VK_CONTROL as i32) < 0;
             let alt_held = GetAsyncKeyState(VK_MENU as i32) < 0 || (k.flags & LLKHF_ALTDOWN != 0);
@@ -445,7 +454,8 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
         } else if !matches!(k.vkCode as u16, VK_LWIN | VK_RWIN) && down0 && k.flags & LLKHF_INJECTED == 0 {
             // a lost release leaves Win held: typing G then opened the Game Bar (#308). Win+V's panel steals the keyboard
             // while Win is mid-release and can leave it held the same way: swallow the key that catches the stuck state, so
-            // it is not read as a Win+shortcut (typing e opened Explorer, Win+E) while the release lands.
+            // it is not read as a Win+shortcut (typing e opened Explorer, Win+E) while the release lands — EXCEPT right after
+            // tapping Win to open Start (async kb-synth release race) or while Start is already open for search typing.
             let sys = (GetAsyncKeyState(VK_LWIN as i32) < 0) as u8 | ((GetAsyncKeyState(VK_RWIN as i32) < 0) as u8) << 1;
             let stuck = stuck_win(next_win, sys);
             if stuck != 0 {
@@ -454,7 +464,9 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                         queue_release(vk, true);
                     }
                 }
-                return 1;
+                if should_swallow_stuck_win(stuck, now_ms(), WIN_RELEASE_GRACE_UNTIL.load(Relaxed), fly::start_open_atomic()) {
+                    return 1;
+                }
             }
         }
         if k.flags & LLKHF_INJECTED == 0 {
@@ -818,6 +830,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 } else if SWALLOWED_WIN.fetch_and(!win_bit, Relaxed) & win_bit != 0 {
                     if WIN_ALONE.swap(false, Relaxed) {
                         note_suppress(false);
+                        WIN_RELEASE_GRACE_UNTIL.store(now_ms().saturating_add(80), Relaxed);
                         PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
                     }
                     CHORD_NEEDS_E8.store(false, Relaxed);
@@ -832,6 +845,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     let queued = queue_release(k.vkCode as u16, true);
                     if queued {
                         note_suppress(true);
+                        WIN_RELEASE_GRACE_UNTIL.store(now_ms().saturating_add(80), Relaxed);
                         PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0);
                         return 1; // otherwise (UIPI/blocked, queue full, or worker unavailable) let the real release through without double Start
                     }
@@ -1187,6 +1201,19 @@ mod tests {
         assert!(std::ptr::fn_addr_eq(shortcut_action(true), primary));
         assert!(!std::ptr::fn_addr_eq(shortcut_action(false), primary));
         assert!(!std::ptr::fn_addr_eq(shortcut_action(true), all));
+    }
+
+    #[test]
+    fn stuck_win_does_not_swallow_typing_during_release_grace() {
+        use super::should_swallow_stuck_win;
+        // Normal stuck Win outside Start/grace window is still released & swallowed.
+        assert!(should_swallow_stuck_win(1, 1000, 0, false));
+        // Inside the synthetic Win-up grace window right after opening Start, never eat the user's first typed letter.
+        assert!(!should_swallow_stuck_win(1, 1020, 1080, false));
+        // While Start is open, never eat user search keystrokes as stuck Win.
+        assert!(!should_swallow_stuck_win(1, 5000, 0, true));
+        // No stuck Win -> never swallow.
+        assert!(!should_swallow_stuck_win(0, 5000, 0, false));
     }
 }
 

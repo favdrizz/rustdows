@@ -87,10 +87,10 @@ pub(super) unsafe fn fill_outline_alpha(dc: HDC, rc: RECT, fill_argb: u32, strok
 
 thread_local! {
     static FLY_FRAME: Cell<FrameBuf> = const { Cell::new(FrameBuf::EMPTY) };
-    static FLY_FONTS: Cell<([HFONT; 10], u64)> = const { Cell::new(([null_mut(); 10], 0)) };
+    static FLY_FONTS: Cell<([HFONT; 13], u64)> = const { Cell::new(([null_mut(); 13], 0)) };
 }
 
-unsafe fn cached_fly_fonts(cal_mz: bool) -> [HFONT; 10] {
+unsafe fn cached_fly_fonts(cal_mz: bool) -> [HFONT; 13] {
     let ui = ui_face();
     let gf = rustdows_common::style::icon_face();
     let key = key_of((SCALE.get().to_bits(), ui, gf, cal_mz));
@@ -116,6 +116,9 @@ unsafe fn cached_fly_fonts(cal_mz: bool) -> [HFONT; 10] {
         font(&gface, 11, 400), // 7 f_gs
         font(&face, 12, 600),  // 8 f_label
         font(&face, 11, 400),  // 9 f_tiny
+        font(&face, 20, 400),  // 10 f_search
+        font(&gface, 18, 400), // 11 f_search_glyph
+        font(&gface, 14, 400), // 12 f_link_glyph
     ];
     FLY_FONTS.set((fonts, key));
     fonts
@@ -160,7 +163,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     drop(_pb);
     let _pc = crate::liquid::Span::new("  p-content");
     SetBkMode(dc, TRANSPARENT as i32);
-    let [f_txt, f_small, f_glyph, f_title, _f_big, f_semi, _f_head, f_gs, f_label, f_tiny] = cached_fly_fonts(k == Kind::Cal);
+    let [f_txt, f_small, f_glyph, f_title, _f_big, f_semi, _f_head, f_gs, f_label, f_tiny, f_search, f_search_glyph, f_link_glyph] = cached_fly_fonts(k == Kind::Cal);
     let of = SelectObject(dc, f_txt);
     let (w, h) = size(k);
     // hover highlight that fades; the key is the element's position (flyout keys start at 1_000_000)
@@ -176,7 +179,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
         Kind::Menu => paint_menu(dc, k, w, f_txt, f_small, f_glyph, f_title, f_semi, f_gs),
         Kind::Tools => paint_tools(dc, w, h, f_glyph),
         Kind::Start if style() == i18n::style::Style::Win7 => paint_start_win7(dc, k, w, h, f_txt, f_small, f_glyph, f_semi, f_title),
-        Kind::Start if crate::mac() => mac_start(dc, w, h, &hot, [f_txt, f_small, f_glyph, f_gs, f_semi]),
+        Kind::Start if crate::mac() => mac_start(dc, cr, w, h, &hot, [f_txt, f_small, f_glyph, f_gs, f_semi, f_search, f_search_glyph, f_link_glyph]),
         Kind::Start => paint_start(dc, k, w, h, f_txt, f_small, f_glyph, f_semi, f_title, f_label),
     }
 

@@ -661,8 +661,8 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
             // The glass is rendered small and stretched: it is a blur, so nothing is lost, and a panel opens in a
             // fraction of the time (a third of the size is a ninth of the pixels to upload, render and read back).
             // The bar is rendered pixel for pixel: its bend and its rim are fine detail. A panel is a deep blur:
-            // rendered at half size and stretched it looks the same and opens in a quarter of the time.
-            let f = if mat == Mat::Panel && crate::SCALE.get() >= 2.0 { 2 } else { 1 };
+            // rendered at half size and stretched it looks identical and opens in a quarter of the time on every DPI.
+            let f = if mat == Mat::Panel { 2 } else { 1 };
             let (lw, lh) = ((sw + f - 1) / f, (sh + f - 1) / f);
             let mut glass = None;
             if use_gpu {

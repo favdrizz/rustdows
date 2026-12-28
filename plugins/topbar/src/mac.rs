@@ -1012,10 +1012,16 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     }
     if sw > 0 && pill {
         let r = RECT { left: sx, top: pad + sc(6), right: sx + sw, bottom: pad + h - sc(6) };
-        field(dc, r, hv(SEARCH, hot == SEARCH) + press_t(SEARCH), (r.bottom - r.top) / 2);
-        magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32, ink, 0.6);
+        let typed = fly::typed().filter(|s| !s.is_empty());
+        field(dc, r, hv(SEARCH, hot == SEARCH || typed.is_some()) + press_t(SEARCH), (r.bottom - r.top) / 2);
+        magnifier(dc, (r.left + sc(19)) as f32, mid as f32, sc(13) as f32, ink, if typed.is_some() { 0.9 } else { 0.6 });
         SelectObject(dc, f_txt);
-        text(dc, t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", tw: "搜尋", uk: "Пошук"), RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, pal().dim, DT_LEFT);
+        let placeholder = t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索", tr: "Ara", tw: "搜尋", uk: "Пошук");
+        let (lbl, col) = match typed.as_deref() {
+            Some(q) => (q, pal().text),
+            None => (placeholder, pal().dim),
+        };
+        text(dc, lbl, RECT { left: r.left + sc(34), right: r.right - sc(10), ..r }, col, DT_LEFT | DT_END_ELLIPSIS);
     }
     if n > 1 {
         divider(dc, apps_x0() - divider_room() / 2, pad, h);
