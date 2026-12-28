@@ -923,19 +923,29 @@ unsafe fn capture(
     };
     let want_audio = cfg.app_audio != AppAudioMode::Muted || cfg.mic_enabled;
 
-    let result = open_source(&mf, cfg, target_hwnd, r, monitor_hmon, fps, want_audio, path).and_then(|(mut source, encoder)| {
-        let mut audio_eng = audio::AudioEngine::open(cfg, audio_pid, path, live);
-        let recorded = record(&mut source, &mut audio_eng, &encoder, r, unlimited, cfg.show_cursor, until, paused, time_100ns, fps_atom);
-        audio_eng.finish();
-        let closed = encoder.finish();
-        match (recorded, closed) {
-            (Err(why), Err(_)) => Err(why.message()),
-            (Ok(()), Err(why)) => Err(why),
-            (recorded, Ok(())) => Ok(recorded.err().map(|e| e.message())),
+    // Warm WASAPI streams BEFORE grabbing video frame 0 so frame 0 (pts=0) and audio sample 0 start together
+    // without a 50–150 ms post-frame-0 activation gap.
+    let mut audio_eng = audio::AudioEngine::open(cfg, audio_pid, path, live);
+    let result = match open_source(&mf, cfg, target_hwnd, r, monitor_hmon, fps, want_audio, path) {
+        Ok((mut source, encoder)) => {
+            let recorded = record(&mut source, &mut audio_eng, &encoder, r, unlimited, cfg.show_cursor, until, paused, time_100ns, fps_atom);
+            audio_eng.finish();
+            let closed = encoder.finish();
+            match (recorded, closed) {
+                (Err(why), Err(_)) => Err(why.message()),
+                (Ok(()), Err(why)) => Err(why),
+                (recorded, Ok(())) => Ok(recorded.err().map(|e| e.message())),
+            }
         }
-    });
+        Err(e) => {
+            audio_eng.finish();
+            let _ = std::fs::remove_file(library::companion_mic_wav(path));
+            Err(e)
+        }
+    };
     if result.is_err() {
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(library::companion_mic_wav(path));
     }
     result
 }
@@ -959,7 +969,7 @@ unsafe fn record(
     audio_eng.flush_preroll();
     let fps = encoder.fps.max(1);
     let (begin, mut clock) = (Instant::now(), plan::Clock::default());
-    let (mut last, mut written, mut pcm) = (0i64, 0i64, Vec::with_capacity(4096));
+    let (mut last, mut written) = (0i64, 0i64);
     let mut fps_win_start = 0i64;
     let mut fps_win_frames = 0u32;
     let mut was_paused = false;
@@ -999,20 +1009,10 @@ unsafe fn record(
                 }
             }
         }
-        if want_audio {
-            audio_eng.pump(p, &mut pcm);
-            if !p {
-                let hole = plan::silence(now, written + pcm.len() as i64 / 4);
-                pcm.resize(pcm.len() + hole as usize * 4, 0);
-                if !pcm.is_empty() {
-                    let frames = pcm.len() as i64 / 4;
-                    let chunk = std::mem::replace(&mut pcm, Vec::with_capacity(4096));
-                    if !encoder.send_audio(chunk, written) {
-                        break;
-                    }
-                    written += frames;
-                }
-            }
+        if want_audio
+            && !audio_eng.pump_to_clock(now, p, false, &mut written, |chunk, from| encoder.send_audio(chunk, from))
+        {
+            break;
         }
         let next_100ns = if p {
             250_000 // 25 ms idle poll while paused
@@ -1027,6 +1027,11 @@ unsafe fn record(
                 None => thread::sleep(Duration::from_nanos(wait as u64 * 100)),
             }
         }
+    }
+    // Flush the remaining ~20 ms jitter cushion up to the exact end of the final video frame on Stop.
+    if want_audio && !encoder.has_failed() {
+        let final_video_end = ((last + 1) * 10_000_000 / fps as i64).max(time_100ns.load(Relaxed));
+        let _ = audio_eng.pump_to_clock(final_video_end, false, true, &mut written, |chunk, from| encoder.send_audio(chunk, from));
     }
     Ok(())
 }
@@ -1150,10 +1155,16 @@ mod tests {
                 let startup_ms = t_spawn.elapsed().as_secs_f64() * 1000.0;
                 let hevc = enc.used_hevc;
                 let total_frames = (fps as i64) * 2; // 2.0 s steady-state stream
-                let total_audio = plan::HZ * 2;
                 let t_steady = Instant::now();
-                let audio_chunk_frames = (plan::HZ / fps as i64).max(1);
                 let mut audio_written = 0i64;
+                let mut app_fifo = audio::SourceFifo::new();
+                let mut mic_fifo = audio::SourceFifo::new();
+                let mut gate_state = audio::GateState::default();
+                let (mut ab, mut mb, mut sb) = (Vec::new(), Vec::new(), Vec::new());
+                let mut app_phase = 0usize;
+                let mut mic_phase = 0usize;
+                let mut next_app_100ns = 0i64;
+                let mut next_mic_100ns = 50_000i64; // 5 ms async hardware interrupt offset!
                 for n in 1..total_frames {
                     while !enc.has_video_capacity() {
                         thread::sleep(Duration::from_micros(200));
@@ -1162,18 +1173,89 @@ mod tests {
                         tex: mp4::SendCom(textures[(n as usize) % 4].clone()),
                         n,
                     }));
-                    let target_audio = ((n + 1) * plan::HZ / fps as i64).min(total_audio);
-                    let need = (target_audio - audio_written).max(audio_chunk_frames.min(total_audio - audio_written));
-                    if need > 0 {
-                        let pcm = vec![0u8; need as usize * 4];
-                        assert!(enc.send_audio(pcm, audio_written));
-                        audio_written += need;
+                    let now_100ns = n * 10_000_000 / fps as i64;
+                    while next_app_100ns <= now_100ns {
+                        let mut pkt = Vec::with_capacity(960);
+                        for _ in 0..480 {
+                            let s = 0.42 * (2.0 * std::f32::consts::PI * 440.0 * app_phase as f32 / 48_000.0).sin();
+                            pkt.extend_from_slice(&[s, s]);
+                            app_phase += 1;
+                        }
+                        app_fifo.push_stereo(&pkt);
+                        next_app_100ns += 100_000;
                     }
+                    while next_mic_100ns <= now_100ns {
+                        let mut pkt = Vec::with_capacity(960);
+                        for _ in 0..480 {
+                            let s = 0.34 * (2.0 * std::f32::consts::PI * 700.0 * mic_phase as f32 / 48_000.0).sin();
+                            pkt.extend_from_slice(&[s, s]);
+                            mic_phase += 1;
+                        }
+                        mic_fifo.push_stereo(&pkt);
+                        next_mic_100ns += 100_000;
+                    }
+                    assert!(audio::emit_clocked_blocks(
+                        &mut app_fifo,
+                        &mut mic_fifo,
+                        true,
+                        true,
+                        now_100ns,
+                        false,
+                        1.0,
+                        1.0,
+                        false,
+                        cfg::NoiseGate::Off,
+                        &mut gate_state,
+                        &mut ab,
+                        &mut mb,
+                        &mut sb,
+                        None,
+                        None,
+                        &mut audio_written,
+                        &mut |pcm, from| enc.send_audio(pcm, from),
+                    ));
                 }
-                if audio_written < total_audio {
-                    let rem = total_audio - audio_written;
-                    assert!(enc.send_audio(vec![0u8; rem as usize * 4], audio_written));
+                // Feed final 10 ms up to t = 2.000s and flush remaining cushion!
+                while next_app_100ns <= 20_000_000 {
+                    let mut pkt = Vec::with_capacity(960);
+                    for _ in 0..480 {
+                        let s = 0.42 * (2.0 * std::f32::consts::PI * 440.0 * app_phase as f32 / 48_000.0).sin();
+                        pkt.extend_from_slice(&[s, s]);
+                        app_phase += 1;
+                    }
+                    app_fifo.push_stereo(&pkt);
+                    next_app_100ns += 100_000;
                 }
+                while next_mic_100ns <= 20_000_000 {
+                    let mut pkt = Vec::with_capacity(960);
+                    for _ in 0..480 {
+                        let s = 0.34 * (2.0 * std::f32::consts::PI * 700.0 * mic_phase as f32 / 48_000.0).sin();
+                        pkt.extend_from_slice(&[s, s]);
+                        mic_phase += 1;
+                    }
+                    mic_fifo.push_stereo(&pkt);
+                    next_mic_100ns += 100_000;
+                }
+                assert!(audio::emit_clocked_blocks(
+                    &mut app_fifo,
+                    &mut mic_fifo,
+                    true,
+                    true,
+                    20_000_000,
+                    true,
+                    1.0,
+                    1.0,
+                    false,
+                    cfg::NoiseGate::Off,
+                    &mut gate_state,
+                    &mut ab,
+                    &mut mb,
+                    &mut sb,
+                    None,
+                    None,
+                    &mut audio_written,
+                    &mut |pcm, from| enc.send_audio(pcm, from),
+                ));
                 let t_fin = Instant::now();
                 enc.finish().expect("async encoder finish");
                 let steady_ms = t_steady.elapsed().as_secs_f64() * 1000.0;
@@ -1185,6 +1267,26 @@ mod tests {
                 let vid_dur = (film.end as f64 / 10_000_000.0) + (1.0 / fps as f64);
                 let aud_dur = film.sound as f64 / plan::HZ as f64;
                 let av_diff = (vid_dur - aud_dur).abs();
+                // Count silent 10 ms chop transitions across steady-state decoded AAC audio (skip AAC priming first/last 40 ms).
+                let total_10ms = film.pcm.len() / 960;
+                let mut chop_transitions = 0usize;
+                let mut silent_10ms = 0usize;
+                let mut prev_loud = None::<bool>;
+                for w_idx in 4..total_10ms.saturating_sub(4) {
+                    let peak = film.pcm[w_idx * 960..(w_idx + 1) * 960]
+                        .iter()
+                        .map(|&v| (v as i32).abs())
+                        .max()
+                        .unwrap_or(0);
+                    let loud = peak > 4_000;
+                    if !loud {
+                        silent_10ms += 1;
+                    }
+                    if let Some(pl) = prev_loud && pl != loud {
+                        chop_transitions += 1;
+                    }
+                    prev_loud = Some(loud);
+                }
                 let mut sum_err = 0u64;
                 let mut count = 0u64;
                 for y in (0..h as usize).step_by(4) {
@@ -1198,7 +1300,7 @@ mod tests {
                 }
                 let mae = sum_err as f64 / count as f64;
                 println!(
-                    "QUALITY {fps} FPS (hevc={hevc}) ASYNC+AUDIO: size={:?}, frames={}, target={} Mbps, actual={:.1} Mbps, startup={startup_ms:.0}ms, steady={avg_frame_ms:.2}ms/f (fin={fin_ms:.0}ms), vid={vid_dur:.3}s, aud={aud_dur:.3}s, |d|={av_diff:.3}s, MAE={mae:.2}/255",
+                    "QUALITY {fps} FPS (hevc={hevc}) ASYNC+DUAL-AUDIO: size={:?}, frames={}, target={} Mbps, actual={:.1} Mbps, startup={startup_ms:.0}ms, steady={avg_frame_ms:.2}ms/f (fin={fin_ms:.0}ms), vid={vid_dur:.3}s, aud={aud_dur:.3}s, |d|={av_diff:.3}s, silent10ms={silent_10ms}, chops={chop_transitions}, MAE={mae:.2}/255",
                     film.size,
                     film.frames,
                     bps / 1_000_000,
@@ -1209,7 +1311,9 @@ mod tests {
                 assert!(film.size.1 >= h as usize, "height shrunk to {}", film.size.1);
                 assert_eq!(film.frames, total_frames as usize);
                 assert!(avg_frame_ms < 4.5, "real-time NVENC too slow at {fps} FPS: {avg_frame_ms:.2} ms/frame");
-                assert!(av_diff < 0.15, "A/V duration desync too large: {av_diff:.3}s (vid={vid_dur:.3}s, aud={aud_dur:.3}s)");
+                assert!(av_diff < 0.06, "A/V duration desync too large: {av_diff:.3}s (vid={vid_dur:.3}s, aud={aud_dur:.3}s)");
+                assert_eq!(silent_10ms, 0, "decoded AAC audio had {silent_10ms} silent 10ms chop holes!");
+                assert_eq!(chop_transitions, 0, "decoded AAC audio had {chop_transitions} chop transitions!");
                 assert!(actual_bps >= 12_000_000, "actual bitrate too low: {:.1} Mbps", actual_bps as f64 / 1_000_000.0);
                 assert!(mae < 6.0, "pixel error too high: {mae:.2}/255");
             }

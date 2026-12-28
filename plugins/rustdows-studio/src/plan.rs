@@ -110,6 +110,7 @@ impl Clock {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn silence(now: i64, written: i64) -> i64 {
     let behind = now * HZ / 10_000_000 - written;
     if behind > HZ * 70 / 1000 { behind - HZ * 20 / 1000 } else { 0 }

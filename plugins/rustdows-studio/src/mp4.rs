@@ -174,6 +174,14 @@ pub(super) fn time_of(n: i64, fps: u32) -> i64 {
     n * 10_000_000 / fps.max(1) as i64
 }
 
+/// Exact contiguous `(sample_time_100ns, duration_100ns)` for `frames` stereo audio samples starting at `from`.
+/// Eliminates 100 ns integer-truncation drift across `1024`-frame AAC blocks (`t0(k+1) == t0(k) + dur(k)` always).
+pub(super) fn audio_sample_span(from: i64, frames: i64) -> (i64, i64) {
+    let t0 = (from as i128 * 10_000_000 / HZ as i128) as i64;
+    let t1 = ((from + frames.max(0)) as i128 * 10_000_000 / HZ as i128) as i64;
+    (t0, (t1 - t0).max(1))
+}
+
 pub(super) struct Mp4<'a> {
     mf: &'a Mf,
     out: IMFSinkWriter,
@@ -306,8 +314,12 @@ impl<'a> Mp4<'a> {
 
     pub(super) unsafe fn sound(&self, pcm: &[u8], from: i64) -> Result<()> {
         let Some(i) = self.audio else { return Ok(()) };
-        let at = |n: i64| n * 10_000_000 / HZ;
-        self.write(i, pcm, at(from), at(pcm.len() as i64 / 4).max(1))
+        let frames = pcm.len() as i64 / 4;
+        if frames <= 0 {
+            return Ok(());
+        }
+        let (t0, dur) = audio_sample_span(from, frames);
+        self.write(i, pcm, t0, dur)
     }
 
     pub(super) unsafe fn finish(self) -> Result<()> {
@@ -319,6 +331,7 @@ impl<'a> Mp4<'a> {
 pub(super) struct Played {
     pub(super) size: (usize, usize),
     pub(super) px: Vec<u8>,
+    pub(super) pcm: Vec<i16>,
     pub(super) end: i64,
     pub(super) frames: usize,
     pub(super) sound: usize,
@@ -337,7 +350,7 @@ pub(super) unsafe fn play(mf: &Mf, path: &Path, at: i64) -> Result<Played> {
     r.SetCurrentMediaType(VIDEO, None, &mf.kind(&MFMediaType_Video, &MFVideoFormat_RGB32)?)?;
     let t = r.GetCurrentMediaType(VIDEO)?;
     let wh = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
-    let mut out = Played { size: ((wh >> 32) as usize, wh as u32 as usize), px: Vec::new(), end: 0, frames: 0, sound: 0 };
+    let mut out = Played { size: ((wh >> 32) as usize, wh as u32 as usize), px: Vec::new(), pcm: Vec::new(), end: 0, frames: 0, sound: 0 };
     let next = |stream: u32| -> Result<Option<(i64, Vec<u8>)>> {
         loop {
             let (mut flags, mut time, mut s) = (0u32, 0i64, None);
@@ -370,7 +383,31 @@ pub(super) unsafe fn play(mf: &Mf, path: &Path, at: i64) -> Result<Played> {
     if r.SetCurrentMediaType(AUDIO, None, &mf.kind(&MFMediaType_Audio, &MFAudioFormat_PCM)?).is_ok() {
         while let Some((_, pcm)) = next(AUDIO)? {
             out.sound += pcm.len() / 4;
+            for ch in pcm.chunks_exact(2) {
+                out.pcm.push(i16::from_le_bytes([ch[0], ch[1]]));
+            }
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aac_timestamps_have_zero_cumulative_rounding_gaps() {
+        let mut from = 0i64;
+        let mut expected_t0 = 0i64;
+        for _ in 0..5_000 {
+            let (t0, dur) = audio_sample_span(from, 1024);
+            assert_eq!(t0, expected_t0, "timestamp gap/overlap at sample {from}");
+            assert!(dur == 213_333 || dur == 213_334, "unexpected 1024-frame duration {dur}");
+            expected_t0 = t0 + dur;
+            from += 1024;
+        }
+        // 3072 frames @ 48 kHz == exact 64.0000 ms (640_000 * 100ns)
+        let (t_3072, _) = audio_sample_span(3072, 1024);
+        assert_eq!(t_3072, 640_000);
+    }
 }

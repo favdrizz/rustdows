@@ -539,12 +539,14 @@ fn stop_probe_and_wait() {
 }
 
 fn audio_target_pid(s: &StudioState) -> u32 {
-    if s.cfg.mode == CaptureMode::Window && s.selected_audio_app == 0 {
-        s.windows.get(s.selected_win).map_or(0, |w| w.pid)
-    } else if s.selected_audio_app > 0 {
+    if s.selected_audio_app > 0 {
         s.windows.get(s.selected_audio_app - 1).map_or(0, |w| w.pid)
+    } else if s.cfg.mode == CaptureMode::Window {
+        s.windows.get(s.selected_win).map_or(0, |w| w.pid)
     } else {
-        s.windows.first().map_or(0, |w| w.pid)
+        // In Full Monitor / Region mode with "Auto" (0), 0 falls back cleanly to Full System audio
+        // instead of silently isolating whatever random background/IDE window sat first in Z-order.
+        0
     }
 }
 
@@ -612,6 +614,7 @@ unsafe fn run_studio() {
     GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
     let dpi = dpi.max(96) as i32;
 
+    let initial_win = windows.iter().position(|w| w.is_fullscreen_like).unwrap_or(0);
     let mut st = StudioState {
         hwnd: 0,
         dpi,
@@ -620,7 +623,7 @@ unsafe fn run_studio() {
         monitors,
         windows,
         mics,
-        selected_win: 0,
+        selected_win: initial_win,
         selected_audio_app: 0,
         live,
         probe_stop: Arc::new(AtomicBool::new(false)),
@@ -786,7 +789,7 @@ unsafe fn paint_studio(hw: HWND) {
         crate::fill_round(dc, px(198, dpi) as f32, px(17, dpi) as f32, px(46, dpi) as f32, px(17, dpi) as f32, px(6, dpi) as f32, rgb(42, 46, 62), 1.0);
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(145, 202, 255));
-        DrawTextW(dc, crate::wide("v0.9.4").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        DrawTextW(dc, crate::wide("v0.9.7").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(140, 146, 164));
@@ -1064,17 +1067,39 @@ unsafe fn paint_studio(hw: HWND) {
                 }
 
                 if s.cfg.app_audio == AppAudioMode::TargetAppOnly {
-                    let target_w = if s.selected_audio_app == 0 && s.cfg.mode == CaptureMode::Window {
-                        s.windows.get(s.selected_win)
-                    } else if s.selected_audio_app > 0 {
-                        s.windows.get(s.selected_audio_app - 1)
+                    let (albl, aico) = if s.selected_audio_app > 0 {
+                        if let Some(w) = s.windows.get(s.selected_audio_app - 1) {
+                            (format!("{} (PID {})", w.exe, w.pid), s.icons.get_for_window(w.hwnd, &w.exe))
+                        } else {
+                            (t!("Выберите программу", "Select app", tr: "Program seç", tw: "選擇程式").into(), None)
+                        }
+                    } else if s.cfg.mode == CaptureMode::Window {
+                        if let Some(w) = s.windows.get(s.selected_win) {
+                            (
+                                format!(
+                                    "{}: {} (PID {})",
+                                    t!("Авто", "Auto", tr: "Otomatik", tw: "自動"),
+                                    w.exe,
+                                    w.pid
+                                ),
+                                s.icons.get_for_window(w.hwnd, &w.exe),
+                            )
+                        } else {
+                            (t!("Выберите программу", "Select app", tr: "Program seç", tw: "選擇程式").into(), None)
+                        }
                     } else {
-                        s.windows.first()
-                    };
-                    let (albl, aico) = if let Some(w) = target_w {
-                        (format!("{} (PID {})", w.exe, w.pid), s.icons.get_for_window(w.hwnd, &w.exe))
-                    } else {
-                        (t!("Выберите программу", "Select app", tr: "Program seç", tw: "選擇程式").into(), None)
+                        (
+                            t!(
+                                "Авто: весь звук (нажмите для выбора игры)",
+                                "Auto: full audio (click to isolate 1 app)",
+                                tr: "Otomatik: Tüm sesler (tek oyun seçmek için tıkla)",
+                                zh: "自动：全部声音（点击可仅录单个程序）",
+                                tw: "自動：全部音訊（點擊可單獨指定程式）",
+                                uk: "Авто: увесь звук (натисніть для вибору гри)"
+                            )
+                            .into(),
+                            None,
+                        )
                     };
                     let (rc, h) = push(&mut hits, r_dpi(480, 137, 888, 163, dpi), Hit::AudioAppPick);
                     widgets::draw_icon_dropdown(dc, rc, aico, "\u{E767}", &albl, None, h, dpi, f_sm, f_xs, f_ico);
@@ -2504,8 +2529,8 @@ mod tests {
                 MonitorInfo { hmon: 2, label: "2 (2560×1440)".into(), rect: (1920, 0, 4480, 1440), hz: 144 },
             ],
             windows: vec![
-                AppTarget { hwnd: 101, pid: 1001, title: "VALORANT".into(), exe: "valorant".into(), is_iconic: true },
-                AppTarget { hwnd: 102, pid: 1002, title: "Discord".into(), exe: "discord".into(), is_iconic: false },
+                AppTarget { hwnd: 101, pid: 1001, title: "VALORANT".into(), exe: "valorant".into(), is_iconic: true, is_fullscreen_like: true },
+                AppTarget { hwnd: 102, pid: 1002, title: "Discord".into(), exe: "discord".into(), is_iconic: false, is_fullscreen_like: false },
             ],
             mics: vec![
                 AudioDev { id: "mic-1".into(), name: "HyperX QuadCast".into(), default: true },
@@ -2589,6 +2614,25 @@ mod tests {
         assert!(vu_changed(&mut last, (120, 0, false, false, 0)));
         assert!(!vu_changed(&mut last, (120, 0, false, false, 0)));
         assert!(vu_changed(&mut last, (120, 0, true, false, 1)));
+    }
+
+    #[test]
+    fn audio_target_pid_uses_system_fallback_on_monitor_auto_and_isolates_explicit_or_window() {
+        let mut st = test_state();
+        // Monitor mode + Auto (0) -> 0 (Full System audio, never random first Z-order window!)
+        st.cfg.mode = CaptureMode::Monitor;
+        st.selected_audio_app = 0;
+        assert_eq!(audio_target_pid(&st), 0);
+
+        // Monitor mode + explicit app selected (2 = Discord PID 1002) -> isolates PID 1002!
+        st.selected_audio_app = 2;
+        assert_eq!(audio_target_pid(&st), 1002);
+
+        // Window mode + Auto (0) -> isolates the recorded window (selected_win 0 = VALORANT PID 1001)!
+        st.cfg.mode = CaptureMode::Window;
+        st.selected_win = 0;
+        st.selected_audio_app = 0;
+        assert_eq!(audio_target_pid(&st), 1001);
     }
 
     #[test]

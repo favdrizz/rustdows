@@ -239,7 +239,7 @@ impl Default for RecorderConfig {
             fps: FpsChoice::Fps60,
             quality: QualityPreset::ScreenIdentical,
             codec: VideoCodec::AutoHevc,
-            app_audio: AppAudioMode::TargetAppOnly,
+            app_audio: AppAudioMode::FullSystem,
             app_volume_pct: 100,
             mic_enabled: false,
             mic_device_id: String::new(),
@@ -288,7 +288,7 @@ impl RecorderConfig {
                 self.fps = FpsChoice::Unlimited;
                 self.quality = QualityPreset::ScreenIdentical;
                 self.codec = VideoCodec::AutoHevc;
-                self.app_audio = AppAudioMode::TargetAppOnly;
+                self.app_audio = AppAudioMode::FullSystem;
                 self.app_muted = false;
                 self.hide_hud_in_video = true;
                 self.hide_yellow_border = true;

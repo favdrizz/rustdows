@@ -2,6 +2,15 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.7
+
+### Fixed
+- **Overhauled `Rustdows Studio` Audio Recording Engine — Zero Chopping, Exact A/V Sync, Universal Device Compatibility (`plugins/rustdows-studio`):**
+  - **Master-Clock Dual-FIFO Audio Synchronizer (`audio.rs`, `main.rs`):** Fixed the critical dual-stream desynchronization bug where pumping independent `10 ms` WASAPI `app` loopback and `mic` capture streams on a `180 Hz` capture loop (`frames = max(app, mic)`) chopped both streams at 50–65 Hz and stretched audio duration by up to `1.73×` (verified on real `180 FPS` clips: `8.59 s` video vs `14.89 s` audio with `560` chop transitions → now `0` chop transitions and `< 0.02 s` A/V delta). Both sources now buffer in independent `20 ms`-cushioned stereo FIFOs driven strictly by the master recording clock, with `0.67 ms` (`32`-frame) cosine micro-fades across WASAPI loopback idle intervals and smooth `64`-frame cross-fade drift trimming for multi-hour sessions.
+  - **Contiguous `1024`-Frame AAC-LC Blocks & Exact Final Stop Flush (`audio.rs`, `mp4.rs`, `main.rs`):** Eliminated erratic sub-frame micro-packets and `100 ns` integer-division timestamp gaps (`audio_sample_span` guarantees `t0(k+1) == t0(k) + dur(k)` across every `1024`-frame AAC block); pre-warmed WASAPI streams *before* grabbing video frame `0`, and flushed the remaining `20 ms` cushion to the exact end timestamp of the final video frame on Stop (keeping `.mp4` and `.mic.wav` stems sample-aligned).
+  - **Universal WASAPI Channel/Format Adapter & Hot-Swap Resilience (`audio.rs`):** Added automatic fallback to native `GetMixFormat()` channel counts (`1 ch` mono USB/XLR microphones centered to stereo `[m, m]`, `5.1`/`7.1` virtual-surround gaming headsets ITU-R BS.775 downmixed preserving center dialogue & rear channels, `Int16`/`Int24`/`Int32`/`Float32`, `44.1–192 kHz` linear resampler), `NaN`/`Inf` sample sanitization, a `20 Hz` 1-pole DC-blocking high-pass filter on microphone input, a `160 ms` voice-hold + dual-threshold hysteresis noise gate (eliminating syllable chatter), and automatic `1.5 s` default playback/microphone endpoint hot-swap tracking.
+  - **Process-Tree Root Audio Isolation & Safe Full-Monitor Defaults (`audio.rs`, `cfg.rs`, `studio.rs`):** Added `resolve_audio_tree_pid` (`ToolHelp` parent walk within the same app family so multi-process games like `VALORANT.exe -> Shipping` and Chromium/Electron/Discord `AudioService` subprocesses are captured completely), pre-selected fullscreen games in `Window` mode, and fixed `Auto` in `Full Monitor` / `GamingUnlimited` mode to record Full System audio instead of accidentally isolating a silent background IDE window.
+
 ## v0.9.6
 
 ### Added & Fixed

@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "rustdows"
-version = "0.9.6"
+version = "0.9.7"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "rustdows-studio"
-version = "0.9.4"
+version = "0.9.7"
 dependencies = [
  "embed-resource",
  "rustdows-common",
