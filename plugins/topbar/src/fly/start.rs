@@ -8,6 +8,8 @@ pub(super) struct AppEntry {
     pub(super) name: String,
     pub(super) lower: String,
     pub(super) initials: String,
+    pub(super) folded: String,
+    pub(super) folded_initials: String,
     pub(super) pinyin: Vec<(String, String)>, // (full pinyin, initials) per reading of a name with Han characters: 音乐 -> yinle/yl, yinyue/yy
     pub(super) path: Vec<u16>,
     pub(super) path_str: String,
@@ -61,12 +63,14 @@ impl AppEntry {
     pub(super) fn new(name: String, path: Vec<u16>, loose: bool) -> Self {
         let lower = name.to_lowercase();
         let initials: String = lower.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect();
+        let folded = rustdows_common::apps::tr_fold(&name);
+        let folded_initials = rustdows_common::apps::initials(&folded);
         let pinyin = pinyin_keys(&name);
         let path_str = wstr(&path);
         let is_store = path_str.starts_with("shell:");
         let is_group = path_str.starts_with(GROUP);
         let group = group_of(&path_str).map(str::to_string);
-        Self { name, lower, initials, pinyin, path, path_str, is_store, is_group, loose, group }
+        Self { name, lower, initials, folded, folded_initials, pinyin, path, path_str, is_store, is_group, loose, group }
     }
 }
 
@@ -194,6 +198,30 @@ pub(super) unsafe fn link_go(i: usize) {
     match to {
         "!term" => crate::open_terminal(),
         "!run" => crate::run_box(),
+        "!recorder" => crate::rec::open_studio(),
+        "shell:MyComputerFolder" => {
+            if let Some(exe) = crate::file_manager::replacement() {
+                crate::open_file_manager(&exe, false);
+            } else {
+                open(&wide(to));
+            }
+        }
+        "taskmgr.exe" => {
+            let tm = std::env::current_exe().ok().map(|p| p.with_file_name("rtaskmgr-win32.exe")).filter(|p| p.is_file())
+                .or_else(|| std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rtaskmgr\rtaskmgr-win32.exe")).filter(|p| p.is_file()));
+            match tm {
+                Some(exe) => { let _ = rustdows_common::launch::executable_args(&exe, &[]); }
+                None => open(&wide(to)),
+            }
+        }
+        "ms-settings:" => {
+            let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+            if !shift && let Some(exe) = crate::rustdows_settings() {
+                let _ = rustdows_common::launch::executable_args(&exe, &[]);
+            } else {
+                open(&wide(to));
+            }
+        }
         _ => match to.strip_prefix("folder:") {
             // the user's own folder, wherever it was moved to: as a path, so the file manager in use opens it
             Some(name) => {
@@ -257,8 +285,8 @@ fn born_of(path: &str) -> u64 {
 }
 /// Rows of favourites: one, and more when more apps are pinned than a row holds.
 fn fav_rows() -> i32 { favorites().len().div_ceil(FAV_N).clamp(1, FAV_ROWS) as i32 }
-pub(super) const FAV_H: i32 = 104; // the first row, with the room for the hairline under the tiles
-pub(super) const FAV_ROW: i32 = 96; // every further row
+pub(super) const FAV_H: i32 = 112; // the first row, with room for 2-line labels and hairline under the tiles
+pub(super) const FAV_ROW: i32 = 104; // every further row
 pub(super) const FAV_N: usize = 6; // tiles in a row
 const FAV_ROWS: usize = 4;
 pub(super) fn fav_on() -> bool {
@@ -283,15 +311,16 @@ pub(super) fn favs_lead() -> bool {
 /// six as the settings ask for (two unless changed); more pins than those hold open further rows, up to four
 /// (indices into APPS; folders are left out).
 pub(super) fn favorites() -> Vec<usize> {
-    // asked for on every layout and every pointer move: worked out a few times a second at most
-    thread_local! { static LAST: RefCell<(u64, usize, Vec<usize>)> = const { RefCell::new((0, 0, Vec::new())) }; }
+    // Cache invalidated immediately on pin/app/recent changes (not just APPS.len()).
+    thread_local! { static LAST: RefCell<(u64, u64, u64, u64, usize, Vec<usize>)> = const { RefCell::new((0, 0, 0, 0, 0, Vec::new())) }; }
     let n = APPS.lock().unwrap().len();
+    let (pg, ag, rg) = (PINNED_GEN.get(), APPS_GEN.load(Acquire), crate::RECENT_GEN.load(Relaxed));
     let now = unsafe { now_ms() };
-    if let Some(v) = LAST.with_borrow(|l| (now.saturating_sub(l.0) < 400 && l.1 == n).then(|| l.2.clone())) {
+    if let Some(v) = LAST.with_borrow(|l| (now.saturating_sub(l.0) < 400 && l.1 == pg && l.2 == ag && l.3 == rg && l.4 == n).then(|| l.5.clone())) {
         return v;
     }
     let v = favorites_now();
-    LAST.set((now, n, v.clone()));
+    LAST.set((now, pg, ag, rg, n, v.clone()));
     v
 }
 
@@ -316,6 +345,24 @@ pub(super) fn pin_alive(p: &str) -> bool {
     p.starts_with("shell:") || std::path::Path::new(p).exists()
 }
 
+/// Filters stale legacy `WinRust` Start Menu shortcuts that should not appear alongside `Rustdows`.
+pub(super) fn is_stale_winrust_lnk(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "winrust disk" | "winrust settings" | "winrust shortcuts" | "winrust updater")
+}
+
+/// Filters helper/updater/uninstaller companions from automatic Most-Used tiles (never hides user-pinned items).
+pub(super) fn is_auto_fav_noise(lower_name: &str, all_lower_names: &[&str]) -> bool {
+    if ["uninstall", "updater", "helper", "crashpad"].iter().any(|w| lower_name.contains(w)) {
+        return true;
+    }
+    if let Some(base) = lower_name.strip_suffix(" manager").map(str::trim) {
+        if !base.is_empty() && all_lower_names.contains(&base) {
+            return true;
+        }
+    }
+    false
+}
+
 fn favorites_now() -> Vec<usize> {
     let pinned: Vec<String> = lock_pins().all_paths().into_iter().filter(|p| pin_alive(p)).map(str::to_string).collect();
     // names first: looking one up reads the Start menu's name table, which is not to be held together with APPS
@@ -335,24 +382,33 @@ fn favorites_now() -> Vec<usize> {
     let stem = |a: &AppEntry| {
         if a.is_store { a.lower.clone() } else { std::path::Path::new(&a.path_str).file_stem().unwrap_or_default().to_string_lossy().to_lowercase() }
     };
+    let all_names: Vec<&str> = apps.iter().map(|a| a.lower.as_str()).collect();
     let mut used: Vec<(u32, usize)> = apps
         .iter()
         .enumerate()
-        .filter(|(i, a)| i18n::style::glass_cfg().mostused && !a.is_group && !v.contains(i))
+        .filter(|(i, a)| i18n::style::glass_cfg().mostused && !a.is_group && !v.contains(i) && !is_auto_fav_noise(&a.lower, &all_names))
         .map(|(i, a)| (crate::uses(&stem(a)), i))
         .filter(|(n, _)| *n > 0)
         .collect();
     used.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let pins = v.len();
     v.extend(used.into_iter().map(|(_, i)| i));
-    // one tile per app: a pin and a Start menu shortcut of the same name are the same app here
+    // One tile per app: deduplicate by name AND by resolved shortcut target `.exe` (with no args).
+    let seen_targets = LNK_SEEN.lock().unwrap().clone().unwrap_or_default();
     let mut seen: Vec<String> = vec![];
+    let mut seen_exe: HashSet<String> = HashSet::new();
     let (mut at, mut kept_pins) = (0, 0usize);
     v.retain(|&i| {
         let pin = at < pins;
         at += 1;
         let n = apps[i].lower.clone();
-        let keep = !seen.contains(&n) && { seen.push(n); true };
+        let exe_key = seen_targets.get(&apps[i].path).and_then(|(t, args)| (!t.is_empty() && !*args).then(|| t.clone()));
+        let dup_exe = exe_key.as_ref().is_some_and(|e| seen_exe.contains(e));
+        let keep = !seen.contains(&n) && !dup_exe && {
+            seen.push(n);
+            if let Some(e) = exe_key { seen_exe.insert(e); }
+            true
+        };
         kept_pins += (keep && pin) as usize;
         keep
     });
@@ -475,6 +531,9 @@ pub fn load_apps() {
             } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("appref-ms")) {
                 // .appref-ms: a ClickOnce app's Start entry (it has no .lnk, and the Apps folder ids below skip it)
                 let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                if is_stale_winrust_lnk(&name) {
+                    continue;
+                }
                 let entry = AppEntry::new(rustdows_common::tables::start_name(&name).to_owned(), wide(&p.to_string_lossy()), false);
                 if !entry.lower.contains("uninstall") {
                     // On Windows the directory enumeration already returned these timestamps.
@@ -592,9 +651,41 @@ pub fn load_apps() {
             }
         });
     }
-    *LNK_SEEN.lock().unwrap() = Some(links);
     v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
     v.dedup_by(|a, b| a.lower == b.lower);
+    // Deduplicate shortcuts pointing at the exact same target .exe with no arguments (keeps shallower path).
+    let mut exe_keep = std::collections::HashMap::<String, usize>::new();
+    let mut drop_idx = HashSet::<usize>::new();
+    for (i, a) in v.iter().enumerate() {
+        if a.is_store || a.is_group || !a.path_str.to_ascii_lowercase().ends_with(".lnk") {
+            continue;
+        }
+        let Some((t, args)) = links.get(&a.path) else { continue };
+        if t.is_empty() || *args || !t.ends_with(".exe") {
+            continue;
+        }
+        let depth = a.path_str.bytes().filter(|&b| b == b'\\').count();
+        if let Some(&prev) = exe_keep.get(t) {
+            let prev_depth = v[prev].path_str.bytes().filter(|&b| b == b'\\').count();
+            if depth < prev_depth {
+                drop_idx.insert(prev);
+                exe_keep.insert(t.clone(), i);
+            } else {
+                drop_idx.insert(i);
+            }
+        } else {
+            exe_keep.insert(t.clone(), i);
+        }
+    }
+    if !drop_idx.is_empty() {
+        let mut idx = 0;
+        v.retain(|_| {
+            let keep = !drop_idx.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+    *LNK_SEEN.lock().unwrap() = Some(links);
     // a row for every Start menu folder with several apps in it (#273): "group:<folder>" opens and closes it
     let mut count = std::collections::BTreeMap::<String, u32>::new();
     v.iter().filter_map(|a| a.group.clone()).for_each(|g| *count.entry(g).or_default() += 1);
@@ -799,8 +890,8 @@ pub(super) unsafe fn on_files(hw: HWND, hd: HDROP) {
     DragFinish(hd);
     note(&match added.len() {
         0 => t!("Уже в Пуске", "Already in Start", ja: "すでにスタートにあります", pt: "Já está no Iniciar", zh: "已在开始菜单中", es: "Ya está en Inicio", de: "Bereits im Start", fr: "Déjà dans Démarrer", tr: "Zaten Başlat'ta", tw: "已在開始功能表中", uk: "Уже в «Пуску»").to_string(),
-        1 => rustdows_common::tf!("Added to Start: {}", "Added to Start: {}", tw: "已將「{}」釘選到「開始」", uk: "Додано до Пуску: {}", added[0]),
-        n => rustdows_common::tf!("Added {n} items to Start", "Added {n} items to Start", tw: "已將 {n} 個項目釘選到「開始」", uk: "Додано елементів до Пуску: {n}"),
+        1 => rustdows_common::tf!("Added to Start: {}", "Added to Start: {}", tr: "Başlat'a eklendi: {}", tw: "已將「{}」釘選到「開始」", uk: "Додано до Пуску: {}", added[0]),
+        n => rustdows_common::tf!("Added {n} items to Start", "Added {n} items to Start", tr: "Başlat'a {n} öğe eklendi", tw: "已將 {n} 個項目釘選到「開始」", uk: "Додано елементів до Пуску: {n}"),
     });
     KillTimer(hw, 6);
     InvalidateRect(hw, null(), 0);
@@ -1094,7 +1185,9 @@ fn filtered_all() -> (Vec<usize>, Seg) {
     } else {
         // typed in the wrong layout: those matches come after the direct ones
         let fq = flip_layout(&q);
+        let qf = rustdows_common::apps::tr_fold(&q);
         let q_chars = q.chars().count();
+        let qf_chars = qf.chars().count();
         let fq_chars = fq.chars().count();
         let same_layout = fq == q;
         let mut v: Vec<(u8, u32, u8, usize)> = rustdows_common::usage::with(|usage_map| apps
@@ -1102,8 +1195,9 @@ fn filtered_all() -> (Vec<usize>, Seg) {
             .enumerate()
             .filter(|(_, a)| !a.is_group)
             .filter_map(|(i, a)| {
-                // a Chinese name's pinyin (full and initials) matches after its own letters
+                // Direct match, Turkish-folded match (İ/I/ı/i, ğ/ü/ş/ö/ç), pinyin, then flipped keyboard layout.
                 let s = score_pre(&a.lower, &a.initials, &q, q_chars)
+                    .or_else(|| score_pre(&a.folded, &a.folded_initials, &qf, qf_chars))
                     .or_else(|| a.pinyin.iter().filter_map(|(full, ini)| score_pre(full, ini, &q, q_chars)).min().map(|s| s + 4))
                     .or_else(|| if same_layout { None } else { score_pre(&a.lower, &a.initials, &fq, fq_chars).map(|s| s + 4) })?;
                 let u = usage_map.get(&a.lower).copied().unwrap_or(0);
@@ -1237,5 +1331,18 @@ mod pinyin_tests {
         assert_eq!(score_pre(full, ini, "weixin", 6), Some(0));
         assert_eq!(score_pre(full, ini, "wx", 2), Some(2));
         assert_eq!(score_pre(full, ini, "xin", 3), Some(3));
+    }
+
+    #[test]
+    fn stale_winrust_and_auto_fav_noise_are_filtered() {
+        assert!(is_stale_winrust_lnk("WinRust Settings"));
+        assert!(is_stale_winrust_lnk("winrust disk"));
+        assert!(is_stale_winrust_lnk("WinRust Shortcuts"));
+        assert!(!is_stale_winrust_lnk("Rustdows Settings"));
+        let all = ["antigravity", "antigravity manager", "brave"];
+        assert!(is_auto_fav_noise("antigravity manager", &all));
+        assert!(is_auto_fav_noise("discord updater", &all));
+        assert!(!is_auto_fav_noise("antigravity", &all));
+        assert!(!is_auto_fav_noise("task manager", &all));
     }
 }

@@ -67,6 +67,7 @@ enum Act {
     NetOff(usize), // Disconnect of network i (shown on the connected row's hover)
     Ctx(u8), // an item of the Wi-Fi panel's right-click menu
     Settings(&'static str),
+    Recorder,
     Menu(u8),
     MenuClose(u8), // the × of a closable menu row
     MenuHead, // the menu's header when the caller gave it an action (#713)
@@ -171,6 +172,7 @@ thread_local! {
     static FILTER_CACHE: RefCell<Option<((u64, u64, u64, u64, u64), Vec<usize>, Seg)>> = const { RefCell::new(None) };
     static SEG: Cell<Seg> = const { Cell::new(Seg { at: 0, n: 0, new: 0 }) }; // the recent apps in the list as it is shown
     static SCROLL: Cell<usize> = const { Cell::new(0) };
+    static SCROLL_DRAG: Cell<bool> = const { Cell::new(false) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
     static ICON_RETRY: RefCell<HashSet<Vec<u16>>> = RefCell::new(HashSet::new()); // paths whose icon failed once: retried once
@@ -512,6 +514,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 v.push((r(QM, y + 4, QM + 32, y + 36), Act::Mute));
                 v.push((row(y), Act::VolSlide));
                 v.push((out_row(w, y + 44), Act::Outputs));
+                v.push((r(w - QM - 36 - 8 - 36, h - QM - 36, w - QM - 36 - 8, h - QM), Act::Recorder));
                 v.push((r(w - QM - 36, h - QM - 36, w - QM, h - QM), Act::Settings("ms-settings:")));
                 return v;
             }
@@ -524,6 +527,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v.push((r(64, y, w - 64, y + 40), Act::VolSlide));
             v.push((r(w - 60, y, w - 24, y + 40), Act::Mixer));
             v.push((r(24, y + 44, w - 24, y + 44 + OUTPUT_H), Act::Outputs));
+            v.push((r(w - 54 - 8 - 40, h - 50, w - 54 - 8, h - 10), Act::Recorder));
             v.push((r(w - 54, h - 50, w - 14, h - 10), Act::Settings("ms-settings:")));
             v
         }
@@ -742,6 +746,40 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
     }
+}
+
+/// Track and thumb rects for the Oxid Start app-list scrollbar (in physical px). None when all rows fit.
+pub(super) fn mac_scrollbar_rect(w: i32) -> Option<(RECT, RECT)> {
+    if !crate::mac() {
+        return None;
+    }
+    let total = filtered().len();
+    let vis = start_rows();
+    if total <= vis || vis == 0 {
+        return None;
+    }
+    let max_s = scroll_max();
+    if max_s == 0 {
+        return None;
+    }
+    let right = if links_on() { w - SIDE_W - 10 } else { w - 6 };
+    let track = r(right - 4, list_y() + 4, right, list_y() + row_h() * vis as i32 - 4);
+    let th = (track.bottom - track.top).max(1);
+    let thumb_h = (th * vis as i32 / total as i32).max(sc(28)).min(th);
+    let frac = (SCROLL.get().min(max_s) as f32 / max_s as f32).clamp(0.0, 1.0);
+    let thumb_y = track.top + ((th - thumb_h) as f32 * frac).round() as i32;
+    let thumb = RECT { left: track.left, top: thumb_y, right: track.right, bottom: thumb_y + thumb_h };
+    Some((track, thumb))
+}
+
+unsafe fn scroll_mac_to_y(y: i32, w: i32) {
+    let Some((track, thumb)) = mac_scrollbar_rect(w) else { return };
+    let usable = (track.bottom - track.top - (thumb.bottom - thumb.top)).max(1) as f32;
+    let frac = ((y - track.top - (thumb.bottom - thumb.top) / 2) as f32 / usable).clamp(0.0, 1.0);
+    let max_s = scroll_max();
+    let st = start_step().max(1);
+    let row = ((frac * max_s as f32) / st as f32).round() as usize * st;
+    SCROLL.set(row.min(max_s));
 }
 
 fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
@@ -1424,7 +1462,7 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
-        if animate || glass {
+        if animate {
             vsync::request(hw, vsync::Slot::FlyAnim);
         }
     }
@@ -1701,6 +1739,10 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::Settings(u) => {
             open(&wide(u));
             close();
+        }
+        Act::Recorder => {
+            close();
+            crate::rec::open_studio();
         }
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
         Act::Link(i) => {
@@ -2091,11 +2133,17 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_CAPTURECHANGED => {
             end_group_rename_drag();
             cancel_pin_drag(false);
+            SCROLL_DRAG.set(false);
             TILE_GRAB.set(None); // the button came up elsewhere: the tile must not stay stuck to the pointer
             InvalidateRect(hw, null(), 0);
         }
         WM_MOUSEMOVE => {
             handle_group_rename_move(hw, wp, x);
+            if SCROLL_DRAG.get() && k == Kind::Start {
+                scroll_mac_to_y(y, size(Kind::Start).0);
+                InvalidateRect(hw, null(), 0);
+                return 0;
+            }
             if let Some((t, down, _)) = TILE_GRAB.get() {
                 TILE_GRAB.set(Some((t, down, (x, y))));
                 InvalidateRect(hw, null(), 0);
@@ -2130,7 +2178,9 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if changed {
                     InvalidateRect(hw, null(), 0);
                 }
-            } else if !PIN_DRAG.get().is_some_and(|d| d.active) && now_us().saturating_sub(T0.get()) >= 160_000 {
+            } else if !PIN_DRAG.get().is_some_and(|d| d.active)
+                && (crate::mac() || !rustdows_common::motion::enabled() || now_us().saturating_sub(T0.get()) >= 160_000)
+            {
                 let o = act_at(k, x, y).map(|a| a.1);
                 if OVER.replace(o) != o {
                     InvalidateRect(hw, null(), 0);
@@ -2138,6 +2188,17 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         WM_LBUTTONDOWN => {
+            if k == Kind::Start && crate::mac()
+                && let Some((track, _)) = mac_scrollbar_rect(size(Kind::Start).0)
+                && x >= track.left - sc(6) && x <= track.right + sc(6)
+                && y >= track.top && y <= track.bottom
+            {
+                SCROLL_DRAG.set(true);
+                SetCapture(hw);
+                scroll_mac_to_y(y, size(Kind::Start).0);
+                InvalidateRect(hw, null(), 0);
+                return 0;
+            }
             let hit = act_at(k, x, y);
             if CTX.with_borrow(|c| c.is_some()) && !matches!(hit, Some((_, Act::Ctx(_)))) {
                 CTX.set(None); // a click beside the open menu only closes it
@@ -2228,6 +2289,10 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_LBUTTONUP => {
             end_group_rename_drag();
+            if SCROLL_DRAG.replace(false) {
+                ReleaseCapture();
+                InvalidateRect(hw, null(), 0);
+            }
             if let Some(d) = PIN_DRAG.take() {
                 finish_pin_drag(hw, d, x, y);
             }
@@ -2268,7 +2333,7 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if k == Kind::Start {
                 let up = (wp >> 16) as i16 > 0;
                 if crate::mac() {
-                    let st = if grid() { GRID_COLS } else { 2 };
+                    let st = if grid() { GRID_COLS } else { 1 };
                     SCROLL.set(if up { SCROLL.get().saturating_sub(st) } else { (SCROLL.get() + st).min(scroll_max()) });
                     InvalidateRect(hw, null(), 0);
                 } else if style() == i18n::style::Style::Win7 && !(OPEN_PIN_GROUP.get().is_some() && QUERY.with_borrow(|q| q.is_empty())) {

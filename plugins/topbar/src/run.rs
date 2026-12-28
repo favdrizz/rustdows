@@ -557,6 +557,12 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     }
                 }
             }
+            if crate::rec::running() && k.vkCode == 0x4D && held(VK_CONTROL) && held(VK_SHIFT) && !held_win() && !held(VK_MENU) {
+                if down0 {
+                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 13, 0); // Ctrl+Shift+M toggles mic mute while recording
+                }
+                return 1;
+            }
             if crate::snip::records(opt(Opt::NoSnip) != 0, sc::cached(Action::BarRecord), cur, k.vkCode) {
                 if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
                     eat_win();

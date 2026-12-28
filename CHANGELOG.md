@@ -2,6 +2,24 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.0
+
+### Added
+- **Rustdows Recorder Studio (`topbar`, `rustdows-common`):**
+  - Dedicated pure-Rust Screen Recorder Studio window (`Win+Shift+R`, Start Menu `"Ekran Kaydedici"`, Quick Settings footer Recorder button, `Win+Shift+S` Video `"Stüdyo"`, and `topbar.exe --recorder`).
+  - **Capture Sources:** Isolated application/game window or full monitor via `Windows.Graphics.Capture` (with border-hide and cursor toggles plus resize-safe `ID3D11VideoProcessor` blitting), and custom region capture via zero-copy DXGI Desktop Duplication backed by a pre-allocated **6-surface D3D11 ring pool**.
+  - **High-FPS & Screen-Identical Quality:** `30 / 60 / 120 / Monitor Native Hz` high-resolution waitable timer pacing (`CreateWaitableTimerExW`), dynamic bitrate scaling (`Screen-identical` / `High` / `Balanced`), `BT.709` color signaling, `MF_MT_MINIMUM_DISPLAY_APERTURE` exact cropping, and automatic hardware **HEVC (H.265)** MFT encoding with **H.264 High Level 5.2** fallback — zero NVIDIA GeForce Experience / ShadowPlay dependency, 100% anti-cheat / Vanguard safe.
+  - **Per-Application Audio Isolation & Optional Microphone:** `ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK)` isolates only the selected app's audio (and child subprocesses), alongside full-system loopback or muted modes. Microphone capture is strictly opt-in (never opens an `eCapture` device while off) and includes device selection, independent `0–150%` app / `0–200%` mic gain sliders, live VU meters, smooth noise gate (`Off` / `Low` / `Medium`), soft-clip Float32 mixer, `Ctrl+Shift+M` live mic mute, and optional separate `.mic.wav` stem recording.
+  - **Floating HUD & Extras:** Draggable recording capsule with live timer, FPS readout, Pause/Resume, Mic Mute, and Stop; optional `3s`/`5s` countdown, hook-free mouse click-highlight ring, `WDA_EXCLUDEFROMCAPTURE` hiding, and persistent output folder / settings in `%APPDATA%\Rustdows\recorder.txt`.
+
+### Fixed
+- **Oxid Start Menu Overhaul (`topbar`, `rustdows-common`, `rustdows`):**
+  - Completed missing Turkish (`tr:`) localization across Start search, section headers, badges, power labels, tooltips, and menus (`"Uygulamalarda ara"`, `"Sabitlenenler"`, `"Son kullanılanlar"`, `"Tüm uygulamalar"`, `"Yeni"`, `"Ekran Kaydedici"`, etc.).
+  - Added Turkish-aware search folding (`tr_fold`: `İ/I/ı/i -> i`, `ğ/ü/ş/ö/ç`) in `common/src/apps.rs` and `fly/start.rs`.
+  - Fixed Oxid Start's 12 px vertical jump on open (misaligning Liquid Glass backdrop refraction) and removed the 160 ms hover freeze.
+  - Fixed `favorites()` cache key to invalidate instantly on `PINNED_GEN` / `APPS_GEN` / `RECENT_GEN` changes; filtered stale legacy `WinRust {Disk,Settings,Shortcuts,Updater}.lnk` (and added automatic cleanup in `src/update/mod.rs`); deduplicated shortcuts pointing at the same `.exe` target; filtered helper/updater/manager companions from auto-populated Most-Used tiles.
+  - Switched Start icon loading to high-resolution `PrivateExtractIconsW` / `.lnk` `GetIconLocation` + `icon_hq::draw_scaled` Lanczos-2 rendering, wrapped Favorites labels cleanly onto 2 lines, added a draggable 4 px rounded scrollbar, and routed Start's right-column tools directly to `rust-explorer`, `rtaskmgr-win32`, `rust-settings` (Shift for Windows Settings), and `Rustdows Recorder Studio`.
+
 ## v0.8.15
 
 ### Fixed

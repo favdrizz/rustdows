@@ -286,6 +286,7 @@ pub fn text(l: Lang, en: &str) -> Option<&'static str> {
             "Pictures" => "Resimler",
             "Music" => "Müzik",
             "Videos" => "Videolar",
+            "Screen Recorder" => "Ekran Kaydedici",
             "Settings" => "Ayarlar",
             "Installed apps" => "Yüklü uygulamalar",
             "Network" => "Ağ",

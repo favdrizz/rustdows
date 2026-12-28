@@ -151,6 +151,15 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
             SelectObject(dc, f_semi);
             text(dc, &format!("{pct}%"), r(54, h - 48, 98, h - 12), pal().text, DT_LEFT);
         }
+        let rec_rc = r(w - 54 - 8 - 40, h - 50, w - 54 - 8, h - 10);
+        let hr = over == Some(Act::Recorder);
+        let ron = crate::rec::running();
+        panel(dc, rec_rc, if ron { BAD } else { card }, edge(card), sc(40));
+        if !ron {
+            g(Act::Recorder, inset(rec_rc, 1), card, if hr { mix(card, BAD, 0.18) } else { mix(card, pal().text, 0.08) }, sc(38));
+        }
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E7C8}", rec_rc, if ron { on_accent() } else if hr { BAD } else { pal().text }, DT_CENTER);
         let gear = r(w - 54, h - 50, w - 14, h - 10);
         let hg = over == Some(Act::Settings("ms-settings:"));
         panel(dc, gear, card, edge(card), sc(40));

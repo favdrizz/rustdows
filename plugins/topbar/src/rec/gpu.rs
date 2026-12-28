@@ -1,13 +1,12 @@
-//! Screen recording: the screen taken and handed to the encoder without leaving the graphics card (Desktop Duplication).
-//! Copying a 4K screen through GDI takes ~80 ms, so only this one gives 30 pictures a second there.
-//! `open` says no when the region is not on one upright monitor or the card cannot do it: `Screen` (GDI) is used then.
+//! Screen recording: D3D11 zero-copy capture (Desktop Duplication + 6-surface ring pool + BT.709 VideoProcessor).
+//! `open` returns `None` when a region spans monitors, is rotated, or the driver refuses duplication.
 use super::{mp4::Mf, plan::Rt};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::RECT,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
@@ -18,23 +17,125 @@ use windows::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
-const PATCH: i32 = 256; // the largest pointer Windows draws
+const PATCH: i32 = 256; // largest pointer Windows draws
+const RING_LEN: usize = 6; // pre-allocated GPU surfaces so 120/180 FPS never stalls on CreateTexture2D
+
+/// Pre-allocated ring buffer of BGRA default textures passed to the Media Foundation hardware encoder.
+pub(super) struct RingPool {
+    textures: Vec<ID3D11Texture2D>,
+    next: usize,
+}
+
+impl RingPool {
+    pub(super) unsafe fn new(device: &ID3D11Device, size: (i32, i32)) -> Result<Self> {
+        let mut textures = Vec::with_capacity(RING_LEN);
+        for _ in 0..RING_LEN {
+            textures.push(texture(device, size, 0)?);
+        }
+        Ok(Self { textures, next: 0 })
+    }
+
+    pub(super) fn take(&mut self) -> ID3D11Texture2D {
+        let t = self.textures[self.next].clone();
+        self.next = (self.next + 1) % self.textures.len();
+        t
+    }
+}
+
+/// Hardware D3D11 VideoProcessor scaler with BT.709 color accuracy for arbitrary window/monitor resizes.
+pub(super) struct VideoBlitter {
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    vp: ID3D11VideoProcessor,
+    in_size: (u32, u32),
+    out_size: (u32, u32),
+}
+
+impl VideoBlitter {
+    pub(super) unsafe fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext, in_size: (u32, u32), out_size: (u32, u32)) -> Result<Self> {
+        let vdev: ID3D11VideoDevice = device.cast()?;
+        let vctx: ID3D11VideoContext = ctx.cast()?;
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            InputWidth: in_size.0.max(2),
+            InputHeight: in_size.1.max(2),
+            OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+            OutputWidth: out_size.0.max(2),
+            OutputHeight: out_size.1.max(2),
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = vdev.CreateVideoProcessorEnumerator(&desc)?;
+        let vp = vdev.CreateVideoProcessor(&enumerator, 0)?;
+        // Set full-range BT.709 RGB color space on input/output so text and colors stay screen-identical.
+        let cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+        vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &cs);
+        vctx.VideoProcessorSetOutputColorSpace(&vp, &cs);
+        Ok(Self { vdev, vctx, enumerator, vp, in_size, out_size })
+    }
+
+    pub(super) unsafe fn blit(&mut self, device: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
+        let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+        src.GetDesc(&mut sdesc);
+        let sw = sdesc.Width.max(2);
+        let sh = sdesc.Height.max(2);
+        if (sw, sh) != self.in_size {
+            *self = Self::new(device, ctx, (sw, sh), self.out_size)?;
+        }
+        // Letterbox preserving aspect ratio inside the fixed encoder surface.
+        let (ow, oh) = (self.out_size.0 as f64, self.out_size.1 as f64);
+        let scale = (ow / sw as f64).min(oh / sh as f64);
+        let dw = ((sw as f64 * scale).round() as i32).clamp(2, self.out_size.0 as i32);
+        let dh = ((sh as f64 * scale).round() as i32).clamp(2, self.out_size.1 as i32);
+        let dx = (self.out_size.0 as i32 - dw) / 2;
+        let dy = (self.out_size.1 as i32 - dh) / 2;
+
+        let src_rect = RECT { left: 0, top: 0, right: sw as i32, bottom: sh as i32 };
+        let dst_rect = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
+        let bg = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
+        self.vctx.VideoProcessorSetOutputBackgroundColor(&self.vp, false, &bg);
+        self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&src_rect));
+        self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 0, true, Some(&dst_rect));
+        self.vctx.VideoProcessorSetOutputTargetRect(&self.vp, true, Some(&RECT { left: 0, top: 0, right: self.out_size.0 as i32, bottom: self.out_size.1 as i32 }));
+
+        let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+        };
+        let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+        };
+        let mut iv = None;
+        let mut ov = None;
+        self.vdev.CreateVideoProcessorInputView(src, &self.enumerator, &ivd, Some(&mut iv))?;
+        self.vdev.CreateVideoProcessorOutputView(dst, &self.enumerator, &ovd, Some(&mut ov))?;
+        let iv = iv.ok_or_else(windows::core::Error::empty)?;
+        let ov = ov.ok_or_else(windows::core::Error::empty)?;
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(Some(iv.clone())), ..Default::default() };
+        let res = self.vctx.VideoProcessorBlt(&self.vp, &ov, 0, &[stream]);
+        drop(iv);
+        res
+    }
+}
 
 pub(super) struct Gpu {
-    device: ID3D11Device,
-    ctx: ID3D11DeviceContext,
+    pub(super) device: ID3D11Device,
+    pub(super) ctx: ID3D11DeviceContext,
     output: IDXGIOutput1,
-    frames: Option<IDXGIOutputDuplication>, // None: lost (an admin prompt, the lock screen, a new display mode)
+    frames: Option<IDXGIOutputDuplication>, // None: lost (UAC, lock screen, mode change)
     tried: Instant,
-    from: (i32, i32), // the region's corner on its monitor
+    from: (i32, i32),
     monitor: (u32, u32),
     size: (i32, i32),
-    last: ID3D11Texture2D,  // the region as it was last seen, without the pointer
-    patch: ID3D11Texture2D, // GDI can draw on this one: the piece of the picture under the pointer
+    last: ID3D11Texture2D,
+    ring: RingPool,
+    patch: ID3D11Texture2D,
     pub(super) manager: IMFDXGIDeviceManager,
 }
 
-/// The monitor that holds all of `r`, and the card that drives it.
 unsafe fn output_of(r: Rt) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
     let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
     for a in 0.. {
@@ -44,7 +145,6 @@ unsafe fn output_of(r: Rt) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
             let Ok(d) = output.GetDesc() else { continue };
             let m = d.DesktopCoordinates;
             if r.0 >= m.left && r.1 >= m.top && r.2 <= m.right && r.3 <= m.bottom {
-                // a turned monitor is delivered unturned
                 let upright = d.Rotation == DXGI_MODE_ROTATION_IDENTITY || d.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
                 return if upright { Some((adapter, output.cast().ok()?, m)) } else { None };
             }
@@ -53,21 +153,36 @@ unsafe fn output_of(r: Rt) -> Option<(IDXGIAdapter1, IDXGIOutput1, RECT)> {
     None
 }
 
-unsafe fn create_device(adapter: &IDXGIAdapter1) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
-    // looked up by hand: the bar must not load Direct3D at every start
+pub(super) unsafe fn create_device(adapter: Option<&IDXGIAdapter1>) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
     let dll = LoadLibraryExW(crate::wide("d3d11.dll").as_ptr(), std::ptr::null_mut(), 0x800);
     if dll.is_null() {
         return None;
     }
-    type Create = unsafe extern "system" fn(*mut std::ffi::c_void, i32, isize, u32, *const i32, u32, u32, *mut Option<ID3D11Device>, *mut i32, *mut Option<ID3D11DeviceContext>) -> windows::core::HRESULT;
+    type Create = unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        i32,
+        isize,
+        u32,
+        *const i32,
+        u32,
+        u32,
+        *mut Option<ID3D11Device>,
+        *mut i32,
+        *mut Option<ID3D11DeviceContext>,
+    ) -> windows::core::HRESULT;
     let create: Create = std::mem::transmute(GetProcAddress(dll, c"D3D11CreateDevice".as_ptr().cast())?);
     let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     let level = D3D_FEATURE_LEVEL_11_0.0;
     let (mut device, mut ctx) = (None, None);
-    create(adapter.as_raw(), D3D_DRIVER_TYPE_UNKNOWN.0, 0, flags.0, &level, 1, D3D11_SDK_VERSION, &mut device, std::ptr::null_mut(), &mut ctx).ok().ok()?;
+    let (raw_adapter, drv) = match adapter {
+        Some(a) => (a.as_raw(), D3D_DRIVER_TYPE_UNKNOWN.0),
+        None => (std::ptr::null_mut(), D3D_DRIVER_TYPE_HARDWARE.0),
+    };
+    create(raw_adapter, drv, 0, flags.0, &level, 1, D3D11_SDK_VERSION, &mut device, std::ptr::null_mut(), &mut ctx).ok().ok()?;
     let (device, ctx) = (device?, ctx?);
-    // the encoder uses the device from its own threads
-    let _ = ctx.cast::<ID3D11Multithread>().ok()?.SetMultithreadProtected(true);
+    if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
     Some((device, ctx))
 }
 
@@ -79,30 +194,27 @@ impl Gpu {
     pub(super) unsafe fn open(mf: &Mf, r: Rt, size: (i32, i32)) -> Option<Gpu> {
         let mut g = Gpu::prepare(mf, r, size)?;
         g.frames = Some(g.output.DuplicateOutput(&g.device).ok()?);
-        // the first one is the whole screen as it is; some drivers announce an empty one before it
         (0..5).any(|_| g.update(200)).then_some(g)
     }
 
-    /// Everything but the screen itself (the lock screen refuses that).
     pub(super) unsafe fn prepare(mf: &Mf, r: Rt, size: (i32, i32)) -> Option<Gpu> {
         if size != ((r.2 - r.0) & !1, (r.3 - r.1) & !1) {
-            return None; // has to be scaled down
+            return None;
         }
         let (adapter, output, m) = output_of(r)?;
-        let (device, ctx) = create_device(&adapter)?;
+        let (device, ctx) = create_device(Some(&adapter))?;
         let manager = mf.device_manager(&device).ok()?;
         let last = texture(&device, size, 0).ok()?;
+        let ring = RingPool::new(&device, size).ok()?;
         let patch = texture(&device, (PATCH, PATCH), D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32).ok()?;
         let monitor = ((m.right - m.left) as u32, (m.bottom - m.top) as u32);
-        Some(Gpu { device, ctx, output, frames: None, tried: Instant::now(), from: (r.0 - m.left, r.1 - m.top), monitor, size, last, patch, manager })
+        Some(Gpu { device, ctx, output, frames: None, tried: Instant::now(), from: (r.0 - m.left, r.1 - m.top), monitor, size, last, ring, patch, manager })
     }
 
-    /// Takes what changed on the screen into `last`. False when nothing did.
     unsafe fn update(&mut self, wait_ms: u32) -> bool {
         let Some(frames) = self.frames.clone() else {
             if self.tried.elapsed() > Duration::from_millis(250) {
                 self.tried = Instant::now();
-                // another display mode: the region may lie outside, so the last picture stays until it is as before
                 self.frames = self.output.DuplicateOutput(&self.device).ok().filter(|f| {
                     let d = f.GetDesc().ModeDesc;
                     (d.Width, d.Height) == self.monitor
@@ -118,7 +230,6 @@ impl Gpu {
             return false;
         }
         let mut new = false;
-        // LastPresentTime 0: only the pointer moved
         if info.LastPresentTime != 0 {
             if let Some(t) = res.and_then(|r: IDXGIResource| r.cast::<ID3D11Texture2D>().ok()) {
                 self.ctx.CopySubresourceRegion(&self.last, 0, 0, 0, 0, &t, 0, Some(&area(self.from.0, self.from.1, self.size.0, self.size.1)));
@@ -131,48 +242,45 @@ impl Gpu {
         new
     }
 
-    /// The region as it is now, in a texture of its own: the encoder keeps it for as long as it needs.
-    /// `pointer`: the pointer to draw, and where its picture begins in the region.
+    /// Copies the latest frame into the next pre-allocated ring surface (zero per-frame GPU allocation).
     pub(super) unsafe fn grab(&mut self, pointer: Option<(HCURSOR, i32, i32)>) -> Result<ID3D11Texture2D> {
         self.update(0);
-        let t = texture(&self.device, self.size, 0)?;
+        let t = self.ring.take();
         self.ctx.CopyResource(&t, &self.last);
         if let Some((cursor, x, y)) = pointer {
-            self.draw_pointer(&t, cursor, x, y)?;
+            draw_pointer(&self.ctx, &self.patch, &t, self.size, cursor, x, y)?;
         }
         Ok(t)
     }
 
-    /// A picture from memory, for the test of the colours.
     #[cfg(test)]
     pub(super) unsafe fn upload(&self, px: &[u8]) -> Result<ID3D11Texture2D> {
         let t = texture(&self.device, self.size, 0)?;
         self.ctx.UpdateSubresource(&t, 0, None, px.as_ptr().cast(), self.size.0 as u32 * 4, 0);
         Ok(t)
     }
-
-    /// The piece under the pointer goes to `patch`, GDI draws there (it knows every kind of pointer), and it goes back.
-    unsafe fn draw_pointer(&self, t: &ID3D11Texture2D, cursor: HCURSOR, x: i32, y: i32) -> Result<()> {
-        use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
-        let (l, u) = (x.max(0), y.max(0));
-        let (w, h) = ((x + PATCH).min(self.size.0) - l, (y + PATCH).min(self.size.1) - u);
-        if w <= 0 || h <= 0 {
-            return Ok(());
-        }
-        self.ctx.CopySubresourceRegion(&self.patch, 0, 0, 0, 0, t, 0, Some(&area(l, u, w, h)));
-        let s: IDXGISurface1 = self.patch.cast()?;
-        let dc = s.GetDC(false)?;
-        let _ = DrawIconEx(dc, x - l, y - u, cursor.into(), 0, 0, 0, None, DI_NORMAL);
-        s.ReleaseDC(None)?;
-        self.ctx.CopySubresourceRegion(t, 0, l as u32, u as u32, 0, &self.patch, 0, Some(&area(0, 0, w, h)));
-        Ok(())
-    }
 }
 
-unsafe fn texture(device: &ID3D11Device, size: (i32, i32), misc: u32) -> Result<ID3D11Texture2D> {
+pub(super) unsafe fn draw_pointer(ctx: &ID3D11DeviceContext, patch: &ID3D11Texture2D, t: &ID3D11Texture2D, size: (i32, i32), cursor: HCURSOR, x: i32, y: i32) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+    let (l, u) = (x.max(0), y.max(0));
+    let (w, h) = ((x + PATCH).min(size.0) - l, (y + PATCH).min(size.1) - u);
+    if w <= 0 || h <= 0 {
+        return Ok(());
+    }
+    ctx.CopySubresourceRegion(patch, 0, 0, 0, 0, t, 0, Some(&area(l, u, w, h)));
+    let s: IDXGISurface1 = patch.cast()?;
+    let dc = s.GetDC(false)?;
+    let _ = DrawIconEx(dc, x - l, y - u, cursor.into(), 0, 0, 0, None, DI_NORMAL);
+    s.ReleaseDC(None)?;
+    ctx.CopySubresourceRegion(t, 0, l as u32, u as u32, 0, patch, 0, Some(&area(0, 0, w, h)));
+    Ok(())
+}
+
+pub(super) unsafe fn texture(device: &ID3D11Device, size: (i32, i32), misc: u32) -> Result<ID3D11Texture2D> {
     let d = D3D11_TEXTURE2D_DESC {
-        Width: size.0 as u32,
-        Height: size.1 as u32,
+        Width: size.0.max(2) as u32,
+        Height: size.1.max(2) as u32,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,

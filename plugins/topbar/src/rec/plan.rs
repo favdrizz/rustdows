@@ -1,12 +1,15 @@
-//! Screen recording: sizes, rates, the clock and where its little window goes (pure: host-tested).
+//! Screen recording: sizes, dynamic FPS/bitrate planning, pause-aware clock and HUD geometry (pure: host-tested).
+
+use super::cfg::{QualityPreset, VideoCodec};
 
 pub(crate) type Rt = (i32, i32, i32, i32); // left, top, right, bottom
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const FPS: i64 = 30;
-pub(crate) const HZ: i64 = 48_000; // sound: 16-bit stereo at this rate
+pub(crate) const HZ: i64 = 48_000; // sound: 48 kHz stereo
 /// Smaller pictures are refused by some graphics cards' encoders.
 pub(crate) const MIN_SIDE: i32 = 160;
-const MAX_W: i32 = 4096; // H.264 level 5.2, what Windows' own encoder takes
+const MAX_W: i32 = 4096; // H.264 level 5.2 / HEVC hardware limit
 const MAX_H: i32 = 2304;
 
 /// `r` at least MIN_SIDE a side (grown around its middle) and inside `bounds`.
@@ -28,18 +31,51 @@ pub(crate) fn video_size(w: i32, h: i32) -> (i32, i32) {
     (even(w), even(h))
 }
 
-/// Bits per second for a picture of this size: sharp text without huge files.
+/// Dynamic bitrate scaled by pixel count, frame rate, quality preset and codec efficiency.
+/// `ScreenIdentical` gives near-lossless clarity (1080p60 ≈ 60 Mbps, 1080p120 ≈ 95 Mbps, 1080p180 ≈ 125 Mbps).
+pub(crate) fn bitrate_for(w: i32, h: i32, fps: u32, quality: QualityPreset, codec: VideoCodec) -> u32 {
+    let pixels = (w.max(2) as f64) * (h.max(2) as f64);
+    let base_1080 = 1920.0 * 1080.0;
+    let res_scale = (pixels / base_1080).powf(0.82).clamp(0.18, 2.4);
+    // Perceptual sub-linear fps scaling so 120/180 fps stay sharp without wasting disk linearly.
+    let fps_scale = (fps.max(15) as f64 / 60.0).powf(0.67).clamp(0.55, 2.3);
+    let preset_mbps = match quality {
+        QualityPreset::ScreenIdentical => 60.0,
+        QualityPreset::High => 32.0,
+        QualityPreset::Balanced => 16.0,
+    };
+    let codec_mul = match codec {
+        VideoCodec::AutoHevc => 0.85,
+        VideoCodec::H264 => 1.0,
+    };
+    let bps = preset_mbps * 1_000_000.0 * res_scale * fps_scale * codec_mul;
+    let (lo, hi) = match quality {
+        QualityPreset::ScreenIdentical => (8_000_000.0, 180_000_000.0),
+        QualityPreset::High => (5_000_000.0, 95_000_000.0),
+        QualityPreset::Balanced => (2_500_000.0, 45_000_000.0),
+    };
+    bps.clamp(lo, hi).round() as u32
+}
+
+/// Legacy H.264 30 FPS bitrate helper kept for existing pure tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn bitrate(w: i32, h: i32) -> u32 {
     (w as i64 * h as i64 * FPS / 10).clamp(2_000_000, 25_000_000) as u32
 }
 
+/// H.264 level (`MF_MT_MPEG2_LEVEL`): 5.2 for high refresh rate (>60 fps) or large frames (>1080p), else 5.1.
+pub(crate) fn h264_level(w: i32, h: i32, fps: u32) -> u32 {
+    if fps > 60 || w > 1920 || h > 1080 { 52 } else { 51 }
+}
+
 const GAP: i64 = 30_000_000; // 3 s
 
-/// Time in the recording, in 100 ns. A gap (the computer slept) is left out: nobody wants hours of a still picture.
+/// Time in the recording, in 100 ns. Skips sleep gaps and paused intervals cleanly.
 #[derive(Default)]
 pub(crate) struct Clock {
     last: i64,
     now: i64,
+    paused: bool,
 }
 
 impl Clock {
@@ -47,10 +83,21 @@ impl Clock {
     pub(crate) fn tick(&mut self, real: i64) -> i64 {
         let d = real - self.last;
         self.last = real;
-        if (0..GAP).contains(&d) {
+        if !self.paused && (0..GAP).contains(&d) {
             self.now += d;
         }
         self.now
+    }
+
+    pub(crate) fn set_paused(&mut self, real: i64, paused: bool) {
+        self.tick(real);
+        self.paused = paused;
+        self.last = real;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
     }
 }
 
@@ -108,6 +155,35 @@ mod tests {
         assert_eq!(bitrate(160, 160), 2_000_000);
         assert_eq!(bitrate(1920, 1080), 6_220_800);
         assert_eq!(bitrate(4096, 2304), 25_000_000);
+    }
+
+    #[test]
+    fn dynamic_bitrate_scales_for_60_120_180_fps_and_presets() {
+        let b60 = bitrate_for(1920, 1080, 60, QualityPreset::ScreenIdentical, VideoCodec::H264);
+        let b120 = bitrate_for(1920, 1080, 120, QualityPreset::ScreenIdentical, VideoCodec::H264);
+        let b180 = bitrate_for(1920, 1080, 180, QualityPreset::ScreenIdentical, VideoCodec::H264);
+        let b1440 = bitrate_for(2560, 1440, 120, QualityPreset::ScreenIdentical, VideoCodec::H264);
+        let bal = bitrate_for(1920, 1080, 60, QualityPreset::Balanced, VideoCodec::AutoHevc);
+        assert_eq!(b60, 60_000_000);
+        assert!(b120 > 90_000_000 && b120 < 105_000_000);
+        assert!(b180 > 120_000_000 && b180 < 135_000_000);
+        assert!(b1440 > b120 && b1440 <= 180_000_000);
+        assert!(bal < b60 / 3);
+        assert_eq!(h264_level(1920, 1080, 120), 52);
+        assert_eq!(h264_level(1920, 1080, 60), 51);
+        assert_eq!(h264_level(2560, 1440, 60), 52);
+    }
+
+    #[test]
+    fn clock_pauses_and_resumes_cleanly() {
+        let mut c = Clock::default();
+        assert_eq!(c.tick(10_000_000), 10_000_000);
+        c.set_paused(15_000_000, true);
+        assert!(c.is_paused());
+        assert_eq!(c.tick(25_000_000), 15_000_000);
+        c.set_paused(30_000_000, false);
+        assert!(!c.is_paused());
+        assert_eq!(c.tick(35_000_000), 20_000_000);
     }
 
     #[test]

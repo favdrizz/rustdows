@@ -170,13 +170,34 @@ pub(super) unsafe fn lnk_target(lnk: &[u16]) -> String {
 /// via COM if `item_icon` returns null.
 pub(super) unsafe fn lnk_icon_at(lnk: &[u16], px: i32) -> HICON {
     let raw = wstr_of(lnk);
+    let load_px = crate::icon_hq::source_load_px(px);
+    if raw.to_ascii_lowercase().ends_with(".lnk") {
+        let target = lnk_target(lnk);
+        let msix = msix_exe_icon(&target);
+        if !msix.is_null() {
+            return msix;
+        }
+        // Check explicit high-res .ico / .exe icon location first (e.g. MSI installers like frame-rust).
+        if let Some((ic_path, ic_idx)) = lnk_icon_location(lnk) {
+            let ic = extract_icon_at(&ic_path, ic_idx, load_px);
+            if !ic.is_null() {
+                return ic;
+            }
+        }
+        if !target.is_empty() {
+            let ic = extract_exe_icon(&target, load_px);
+            if !ic.is_null() {
+                return ic;
+            }
+        }
+    }
     let resolved = resolve_cmd(&raw);
-    let ic = item_icon(&resolved, px);
+    let ic = item_icon(&resolved, load_px);
     if !ic.is_null() {
         return ic;
     }
     if resolved != raw {
-        let ic = item_icon(&raw, px);
+        let ic = item_icon(&raw, load_px);
         if !ic.is_null() {
             return ic;
         }
@@ -184,7 +205,11 @@ pub(super) unsafe fn lnk_icon_at(lnk: &[u16], px: i32) -> HICON {
     let target = lnk_target(lnk);
     let mut icon: HICON = null_mut();
     if !target.is_empty() {
-        let ic = item_icon(&target, px);
+        let ic = extract_exe_icon(&target, load_px);
+        if !ic.is_null() {
+            return ic;
+        }
+        let ic = item_icon(&target, load_px);
         if !ic.is_null() {
             return ic;
         }
@@ -196,6 +221,53 @@ pub(super) unsafe fn lnk_icon_at(lnk: &[u16], px: i32) -> HICON {
         icon = sfi.hIcon;
     }
     icon
+}
+
+unsafe fn lnk_icon_location(lnk: &[u16]) -> Option<(String, i32)> {
+    let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+    sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
+    let mut b = [0u16; 520];
+    let mut idx = 0i32;
+    sl.GetIconLocation(&mut b, &mut idx).ok()?;
+    let s = expand_env(&wstr_of(&b));
+    if s.is_empty() || !std::path::Path::new(&s).is_file() {
+        return None;
+    }
+    Some((s, idx))
+}
+
+unsafe fn extract_icon_at(file: &str, idx: i32, px: i32) -> HICON {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrivateExtractIconsW(
+            sz_file_name: *const u16,
+            n_icon_index: i32,
+            cx_icon: i32,
+            cy_icon: i32,
+            phicon: *mut HICON,
+            piconid: *mut u32,
+            n_icons: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    if px <= 0 || file.is_empty() || file.to_ascii_lowercase().contains(r"\windowsapps\") {
+        return null_mut();
+    }
+    if file.to_ascii_lowercase().ends_with(".ico") {
+        let h = LoadImageW(null_mut(), wide(file).as_ptr(), IMAGE_ICON, px, px, LR_LOADFROMFILE);
+        if !h.is_null() {
+            return h as HICON;
+        }
+    }
+    let wpath = wide(file);
+    let mut icon: HICON = null_mut();
+    let mut id: u32 = 0;
+    let got = PrivateExtractIconsW(wpath.as_ptr(), idx, px, px, &mut icon, &mut id, 1, 0);
+    if got > 0 && got != u32::MAX && !icon.is_null() {
+        icon
+    } else {
+        null_mut()
+    }
 }
 
 /// Extracts an executable's own icon directly from its PE resource table (`PrivateExtractIconsW`) at `px×px`,

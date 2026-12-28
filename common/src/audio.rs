@@ -21,6 +21,15 @@ pub fn default_device(mic: bool) -> Option<IMMDevice> {
     unsafe { enumerator()?.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole).ok() }
 }
 
+/// Looks up an active audio endpoint by its WASAPI device ID (`Dev::id`).
+pub fn device_by_id(id: &str) -> Option<IMMDevice> {
+    if id.is_empty() {
+        return None;
+    }
+    let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
+    unsafe { enumerator()?.GetDevice(PCWSTR(w.as_ptr())).ok() }
+}
+
 pub struct Dev {
     pub id: String,
     pub name: String,

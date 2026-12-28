@@ -761,9 +761,15 @@ fn register_watch_task() -> Result<(), String> {
 }
 
 fn enable() -> Result<(), String> {
-    // Retire any legacy upstream WinRust updater task so it can never overwrite Rustdows binaries.
+    // Retire any legacy upstream WinRust updater task and stale WinRust Start Menu shortcuts.
     let _ = crate::task::stop("WinRust-update");
     let _ = crate::task::delete("WinRust-update");
+    if let Some(pd) = env::var_os("ProgramData") {
+        let dir = PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs");
+        for stale in ["WinRust Disk.lnk", "WinRust Settings.lnk", "WinRust Shortcuts.lnk"] {
+            let _ = fs::remove_file(dir.join(stale));
+        }
+    }
     let me = env::current_exe().map_err(|e| e.to_string())?;
     fs::create_dir_all(home()).map_err(|e| e.to_string())?;
     let same = me.canonicalize().ok().zip(self_exe().canonicalize().ok()).is_some_and(|(a, b)| a == b);

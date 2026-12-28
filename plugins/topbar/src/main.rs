@@ -255,6 +255,7 @@ const WIN_EMOJI: u32 = WM_APP + 23; // not 22: that is START_CHANGED // posted b
 const EXPLORER_GONE: u32 = WM_APP + 24; // posted by watch_explorer: the process of explorer's taskbar ended
 const CLOSE_HOST: u32 = WM_APP + 27; // sent by close_bar: wp 0 = release host for Explorer, 1 = restore after rollback
 const HOST_TIMER: usize = 45; // tray host gone with explorer: is the new explorer the shell yet (host_back)
+static OPEN_REC_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
 
@@ -1302,8 +1303,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         SNIP if wp == 4 => upload_notice(hwnd),
         SNIP if wp == 2 => clip_notice(hwnd),
         SNIP if wp == 5 => clip::text_notice(hwnd), // OCR of the selection: copied, or why not
+        msg if msg == OPEN_REC_MSG.load(Relaxed) && msg != 0 => rec::open_studio(),
         SNIP if wp == 7 => rec_notice(hwnd),
-        SNIP if wp == 6 && rec::running() => rec::stop(), // Win+Shift+R again
+        SNIP if wp == 12 => rec::open_studio(),
+        SNIP if wp == 13 => rec::toggle_mic_mute(),
+        SNIP if wp == 6 => {
+            if rec::running() {
+                rec::stop(); // Win+Shift+R again stops active recording
+            } else {
+                rec::open_studio(); // Win+Shift+R opens Rustdows Recorder Studio
+            }
+        }
         SNIP => {
             // the screen is copied as it is now: an open menu is in the picture, and the dimmed copy then covers
             // everything of ours (the desktop corner would take the selection's first click)
@@ -1637,6 +1647,25 @@ fn main() {
             screenshot();
             return;
         }
+        // `topbar --recorder`: open Rustdows Recorder Studio (forwards to the running bar if present, UIPI-safe).
+        if std::env::args().any(|a| a == "--recorder") {
+            let open_msg = RegisterWindowMessageW(wide("RustdowsOpenRecorder").as_ptr());
+            let existing = FindWindowW(wide("topbar").as_ptr(), wide("topbar").as_ptr());
+            if !existing.is_null() && open_msg != 0 && PostMessageW(existing, open_msg, 0, 0) != 0 {
+                return;
+            }
+            init_dpi_awareness();
+            rustdows_common::style::load_private_fonts();
+            let (mut tok, mut inp): (usize, GdiplusStartupInput) = (0, zeroed());
+            inp.GdiplusVersion = 1;
+            GdiplusStartup(&mut tok, &inp, null_mut());
+            rec::open_studio();
+            thread::sleep(std::time::Duration::from_millis(120));
+            while !FindWindowW(wide("RustdowsRecStudio").as_ptr(), null()).is_null() || rec::running() {
+                thread::sleep(std::time::Duration::from_millis(80));
+            }
+            return;
+        }
         // `topbar --clip [video]`: the clipper of Win+Shift+S without a bar, until it and a recording it started are done
         if std::env::args().any(|a| a == "--clip") {
             SetProcessDPIAware();
@@ -1776,6 +1805,9 @@ fn main() {
         ChangeWindowMessageFilterEx(hwnd, SH_MSG.get(), MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, CALLBACK, MSGFLT_ALLOW, null_mut());
         ChangeWindowMessageFilterEx(hwnd, TB_MSG.get(), MSGFLT_ALLOW, null_mut()); // explorer restarted (it runs unelevated)
+        let open_rec_msg = RegisterWindowMessageW(wide("RustdowsOpenRecorder").as_ptr());
+        OPEN_REC_MSG.store(open_rec_msg, Relaxed);
+        ChangeWindowMessageFilterEx(hwnd, open_rec_msg, MSGFLT_ALLOW, null_mut()); // allow unelevated `topbar --recorder`
         ChangeWindowMessageFilterEx(hwnd, i18n::style::msg(), MSGFLT_ALLOW, null_mut()); // unelevated Settings style broadcasts
         drop_target::install(hwnd); // OLE drops: a file on an app's button opens with it; WM_DROPFILES stays as well
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());

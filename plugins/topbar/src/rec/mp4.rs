@@ -1,16 +1,24 @@
-//! Screen recording: the MP4 file (H.264 and AAC) through Media Foundation, Windows' own encoders.
-use super::plan::{FPS, HZ, bitrate};
+//! Screen recording: MP4 writer (Hardware HEVC / H.264 High Level 5.2 + BT.709 + AAC 192 kbps)
+//! through standard Windows Media Foundation. Zero NVIDIA GeForce Experience / NVENC DLL dependency.
+use super::{
+    cfg::VideoCodec,
+    plan::{HZ, h264_level},
+};
 use std::{ffi::c_void, path::Path, ptr::null_mut};
 use windows::{
-    Win32::{Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D}, Media::MediaFoundation::*},
+    Win32::{
+        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
+        Media::MediaFoundation::*,
+    },
     core::{GUID, HRESULT, Interface, PCWSTR, Result},
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
+/// Windows Media Foundation AAC MFT maximum supported bitrate (24_000 B/s = 192 kbps @ 48 kHz stereo).
+pub(super) const AAC_BYTES_PER_SEC: u32 = 24_000;
+
 type Create = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
 
-/// The few free functions, looked up by hand: the "N" editions of Windows have no Media Foundation, and an import of a
-/// missing DLL would keep the whole bar from starting there.
 pub(super) struct Mf {
     media_type: Create,
     sample: Create,
@@ -22,7 +30,6 @@ pub(super) struct Mf {
     shutdown: unsafe extern "system" fn() -> HRESULT,
 }
 
-/// Calls a "create" function and takes the object it returns.
 unsafe fn made<T: Interface>(f: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Result<T> {
     let mut p = null_mut();
     f(&mut p).ok()?;
@@ -31,7 +38,6 @@ unsafe fn made<T: Interface>(f: impl FnOnce(*mut *mut c_void) -> HRESULT) -> Res
 
 impl Mf {
     pub(super) unsafe fn load() -> Option<Mf> {
-        // from System32 only: the bar runs elevated
         let dll = |name: &str| LoadLibraryExW(crate::wide(name).as_ptr(), null_mut(), 0x800);
         let (plat, rw) = (dll("mfplat.dll"), dll("mfreadwrite.dll"));
         if plat.is_null() || rw.is_null() {
@@ -49,13 +55,12 @@ impl Mf {
             shutdown: std::mem::transmute(GetProcAddress(plat, c"MFShutdown".as_ptr().cast())?),
         };
         if startup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
-            std::mem::forget(mf); // nothing to shut down
+            std::mem::forget(mf);
             return None;
         }
         Some(mf)
     }
 
-    /// What shares the graphics card between the recorder and the encoder.
     pub(super) unsafe fn device_manager(&self, device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
         let mut token = 0;
         let m: IMFDXGIDeviceManager = made(|p| (self.manager)(&mut token, p))?;
@@ -70,12 +75,25 @@ impl Mf {
         Ok(t)
     }
 
-    unsafe fn picture(&self, sub: &GUID, w: i32, h: i32) -> Result<IMFMediaType> {
+    unsafe fn picture(&self, sub: &GUID, w: i32, h: i32, fps: u32) -> Result<IMFMediaType> {
         let t = self.kind(&MFMediaType_Video, sub)?;
         t.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?;
-        t.SetUINT64(&MF_MT_FRAME_RATE, (FPS as u64) << 32 | 1)?;
+        t.SetUINT64(&MF_MT_FRAME_RATE, (fps.max(1) as u64) << 32 | 1)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1 << 32 | 1)?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        // Accurate BT.709 color signaling so encoded desktop/game colors match the display.
+        let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        // Set exact display aperture so HEVC/H.264 16px CTU padding (e.g. 1080 -> 1088) crops cleanly on playback.
+        let area = MFVideoArea {
+            OffsetX: MFOffset { fract: 0, value: 0 },
+            OffsetY: MFOffset { fract: 0, value: 0 },
+            Area: windows::Win32::Foundation::SIZE { cx: w, cy: h },
+        };
+        let bytes = std::slice::from_raw_parts((&area as *const MFVideoArea).cast::<u8>(), std::mem::size_of::<MFVideoArea>());
+        let _ = t.SetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes);
+        let _ = t.SetBlob(&MF_MT_GEOMETRIC_APERTURE, bytes);
         Ok(t)
     }
 
@@ -94,54 +112,90 @@ impl Drop for Mf {
     }
 }
 
-/// When picture number `n` is shown, 100 ns.
-fn time_of(n: i64) -> i64 {
-    n * 10_000_000 / FPS
+pub(super) fn time_of(n: i64, fps: u32) -> i64 {
+    n * 10_000_000 / fps.max(1) as i64
 }
 
-/// One file being written.
 pub(super) struct Mp4<'a> {
     mf: &'a Mf,
     out: IMFSinkWriter,
     video: u32,
     audio: Option<u32>,
+    fps: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) used_hevc: bool,
 }
 
 impl<'a> Mp4<'a> {
-    /// `gpu`: let the graphics card encode, and take pictures that are on it (`frame_on_gpu`). Pictures are `w` x `h` (even) 32-bit BGRX, the top row first.
-    pub(super) unsafe fn create(mf: &'a Mf, path: &Path, w: i32, h: i32, sound: bool, gpu: Option<&IMFDXGIDeviceManager>) -> Result<Mp4<'a>> {
-        let a: IMFAttributes = made(|p| (mf.attributes)(p, 2))?;
+    /// Creates an MP4 sink writer. With `VideoCodec::AutoHevc`, prefers hardware HEVC and falls back
+    /// transparently to H.264 High Profile Level 5.2 if no HEVC MFT accepts the stream.
+    pub(super) unsafe fn create(
+        mf: &'a Mf,
+        path: &Path,
+        w: i32,
+        h: i32,
+        fps: u32,
+        bitrate_bps: u32,
+        codec: VideoCodec,
+        sound: bool,
+        gpu: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<Mp4<'a>> {
+        if codec == VideoCodec::AutoHevc && gpu.is_some() {
+            if let Ok(m) = Self::create_with(mf, path, w, h, fps, bitrate_bps, true, sound, gpu) {
+                return Ok(m);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        Self::create_with(mf, path, w, h, fps, bitrate_bps, false, sound, gpu)
+    }
+
+    unsafe fn create_with(
+        mf: &'a Mf,
+        path: &Path,
+        w: i32,
+        h: i32,
+        fps: u32,
+        bitrate_bps: u32,
+        hevc: bool,
+        sound: bool,
+        gpu: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<Mp4<'a>> {
+        let a: IMFAttributes = made(|p| (mf.attributes)(p, 3))?;
         if let Some(gpu) = gpu {
             a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             a.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, gpu)?;
         }
+        let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
         let url = crate::wide(&path.to_string_lossy());
         let out: IMFSinkWriter = made(|p| (mf.writer)(PCWSTR(url.as_ptr()), null_mut(), a.as_raw(), p))?;
 
-        let coded = mf.picture(&MFVideoFormat_H264, w, h)?;
-        coded.SetUINT32(&MF_MT_AVG_BITRATE, bitrate(w, h))?;
-        coded.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?; // High
+        let subtype = if hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 };
+        let coded = mf.picture(subtype, w, h, fps)?;
+        coded.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
+        if !hevc {
+            coded.SetUINT32(&MF_MT_MPEG2_PROFILE, 100)?; // High
+            coded.SetUINT32(&MF_MT_MPEG2_LEVEL, h264_level(w, h, fps))?; // 5.2 for >60fps or >1080p
+        }
         let video = out.AddStream(&coded)?;
-        let raw = mf.picture(&MFVideoFormat_RGB32, w, h)?;
-        raw.SetUINT32(&MF_MT_DEFAULT_STRIDE, w as u32 * 4)?; // positive: the top row first
+        let raw = mf.picture(&MFVideoFormat_RGB32, w, h, fps)?;
+        raw.SetUINT32(&MF_MT_DEFAULT_STRIDE, w as u32 * 4)?;
         out.SetInputMediaType(video, &raw, None)?;
 
         let mut audio = None;
         if sound {
-            let coded = mf.sound(&MFAudioFormat_AAC)?;
-            coded.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 20_000)?; // 160 kbit/s
-            let i = out.AddStream(&coded)?;
-            let raw = mf.sound(&MFAudioFormat_PCM)?;
-            raw.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            raw.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, HZ as u32 * 4)?;
-            out.SetInputMediaType(i, &raw, None)?;
+            let coded_a = mf.sound(&MFAudioFormat_AAC)?;
+            coded_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SEC)?; // 192 kbps (max valid MF AAC)
+            let i = out.AddStream(&coded_a)?;
+            let raw_a = mf.sound(&MFAudioFormat_PCM)?;
+            raw_a.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            raw_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, HZ as u32 * 4)?;
+            out.SetInputMediaType(i, &raw_a, None)?;
             audio = Some(i);
         }
         out.BeginWriting()?;
-        Ok(Mp4 { mf, out, video, audio })
+        Ok(Mp4 { mf, out, video, audio, fps: fps.max(1), used_hevc: hevc })
     }
 
-    /// Times in 100 ns.
     unsafe fn write(&self, stream: u32, data: &[u8], at: i64, len: i64) -> Result<()> {
         let b: IMFMediaBuffer = made(|p| (self.mf.buffer)(data.len() as u32, p))?;
         let mut to = null_mut();
@@ -160,32 +214,31 @@ impl<'a> Mp4<'a> {
         self.out.WriteSample(stream, &s)
     }
 
-    /// Picture number `n`, counted at FPS.
     pub(super) unsafe fn frame(&self, px: &[u8], n: i64) -> Result<()> {
-        self.write(self.video, px, time_of(n), time_of(n + 1) - time_of(n))
+        let t0 = time_of(n, self.fps);
+        let t1 = time_of(n + 1, self.fps);
+        self.write(self.video, px, t0, (t1 - t0).max(1))
     }
 
     pub(super) unsafe fn frame_on_gpu(&self, t: &ID3D11Texture2D, n: i64) -> Result<()> {
         let b: IMFMediaBuffer = made(|p| (self.mf.surface)(&ID3D11Texture2D::IID, t.as_raw(), 0, 0, p))?;
         b.SetCurrentLength(b.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
-        self.send(self.video, &b, time_of(n), time_of(n + 1) - time_of(n))
+        let t0 = time_of(n, self.fps);
+        let t1 = time_of(n + 1, self.fps);
+        self.send(self.video, &b, t0, (t1 - t0).max(1))
     }
 
-    /// 16-bit stereo, `from` sound frames after the start.
     pub(super) unsafe fn sound(&self, pcm: &[u8], from: i64) -> Result<()> {
         let Some(i) = self.audio else { return Ok(()) };
         let at = |n: i64| n * 10_000_000 / HZ;
-        self.write(i, pcm, at(from), at(pcm.len() as i64 / 4))
+        self.write(i, pcm, at(from), at(pcm.len() as i64 / 4).max(1))
     }
 
-    /// Writes the index: without it no player opens the file.
     pub(super) unsafe fn finish(self) -> Result<()> {
         self.out.Finalize()
     }
 }
 
-/// Reads a file back, for the recording tests: its size, the picture shown at `at` (100 ns) as BGRX from the top row, the
-/// time of the last picture, how many there are, and how many sound frames.
 #[cfg(test)]
 pub(super) struct Played {
     pub(super) size: (usize, usize),
@@ -233,7 +286,6 @@ pub(super) unsafe fn play(mf: &Mf, path: &Path, at: i64) -> Result<Played> {
         out.end = time;
         out.frames += 1;
     }
-    // the decoder hands out whole blocks of 16 pixels: the picture is their upper left part
     let ((w, h), up) = (out.size, |v: usize| v.next_multiple_of(16));
     if out.px.len() == up(w) * up(h) * 4 {
         out.px = out.px.chunks(up(w) * 4).take(h).flat_map(|row| &row[..w * 4]).copied().collect();

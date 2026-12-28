@@ -173,6 +173,16 @@ pub(super) unsafe fn mac_quick(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
         SelectObject(dc, f_semi);
         text(dc, &format!("{pct}%"), r(QM + 44, h - QM - 36, QM + 90, h - QM), pal().text, DT_LEFT);
     }
+    if let Some(rec) = at(Act::Recorder) {
+        let on = crate::rec::running();
+        if on {
+            fill(dc, rec, BAD, sc(18));
+        } else {
+            wash(dc, rec, if hot(Act::Recorder) { 0.18 } else { 0.09 }, sc(18));
+        }
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E7C8}", rec, if on { white } else { pal().text }, DT_CENTER);
+    }
     if let Some(gear) = at(Act::Settings("ms-settings:")) {
         wash(dc, gear, if hot(Act::Settings("ms-settings:")) { 0.18 } else { 0.09 }, sc(18));
         SelectObject(dc, f_glyph);
@@ -197,7 +207,7 @@ pub(super) unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
         SelectObject(dc, big);
         let field = r(58, 18, w - 64, 58);
         if !ime::paint(dc, &q, field) {
-            text(dc, t!("Поиск приложений", "Search apps", ja: "アプリを検索", pt: "Pesquisar apps", zh: "搜索应用", tw: "搜尋應用程式", uk: "Пошук програм"), field, mix(pal().dim, pal().bg, 0.2), DT_LEFT);
+            text(dc, t!("Поиск приложений", "Search apps", ja: "アプリを検索", pt: "Pesquisar apps", zh: "搜索应用", tr: "Uygulamalarda ara", tw: "搜尋應用程式", uk: "Пошук програм"), field, mix(pal().dim, pal().bg, 0.2), DT_LEFT);
         }
         SelectObject(dc, f_txt);
         DeleteObject(big);
@@ -219,16 +229,16 @@ pub(super) unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
         SelectObject(dc, f_glyph);
         text(dc, "\u{E719}", tile, white, DT_CENTER);
         SelectObject(dc, f_semi);
-        text(dc, t!("Магазин модов", "Mod store", ja: "MOD ストア", pt: "Loja de mods", zh: "模组商店", tw: "模組商店", uk: "Магазин модів"), RECT { left: sr.left + sc(50), top: sr.top, right: sr.right - sc(30), bottom: (sr.top + sr.bottom) / 2 + sc(1) }, pal().text, DT_LEFT);
+        text(dc, t!("Магазин модов", "Mod store", ja: "MOD ストア", pt: "Loja de mods", zh: "模组商店", tr: "Mod mağazası", tw: "模組商店", uk: "Магазин модів"), RECT { left: sr.left + sc(50), top: sr.top, right: sr.right - sc(30), bottom: (sr.top + sr.bottom) / 2 + sc(1) }, pal().text, DT_LEFT);
         SelectObject(dc, f_small);
-        text(dc, t!("Фишки от сообщества", "Features from the community", ja: "コミュニティ製の機能", pt: "Recursos da comunidade", zh: "社区制作的功能", tw: "社群製作的功能", uk: "Фішки від спільноти"), RECT { left: sr.left + sc(50), top: (sr.top + sr.bottom) / 2 - sc(1), right: sr.right - sc(30), bottom: sr.bottom }, pal().dim, DT_LEFT);
+        text(dc, t!("Фишки от сообщества", "Features from the community", ja: "コミュニティ製の機能", pt: "Recursos da comunidade", zh: "社区制作的功能", tr: "Çubuk için araçlar ve betikler", tw: "社群製作的功能", uk: "Фішки від спільноти"), RECT { left: sr.left + sc(50), top: (sr.top + sr.bottom) / 2 - sc(1), right: sr.right - sc(30), bottom: sr.bottom }, pal().dim, DT_LEFT);
         SelectObject(dc, f_gs);
         text(dc, "\u{E76C}", RECT { left: sr.right - sc(30), right: sr.right - sc(8), ..sr }, pal().dim, DT_CENTER);
     }
     let f = filtered();
     SelectObject(dc, f_txt);
     if f.is_empty() {
-        let msg = if q.is_empty() { t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有", tw: "這裡目前沒有任何項目", uk: "Тут поки порожньо") } else { t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用", tw: "找不到應用程式", uk: "Програми не знайдено") };
+        let msg = if q.is_empty() { t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有", tr: "Henüz burada bir şey yok", tw: "這裡目前沒有任何項目", uk: "Тут поки порожньо") } else { t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用", tr: "Uygulama bulunamadı", tw: "找不到應用程式", uk: "Програми не знайдено") };
         text(dc, msg, r(24, list_y() + 4, w - 24, list_y() + 40), pal().dim, DT_LEFT);
     }
     // quick access: the favourites as tiles, a hairline under them
@@ -240,14 +250,24 @@ pub(super) unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
             let Some(app) = names.get(n) else { break };
             n += 1;
             crate::mac::wash(dc, *rc, if hot(*a) { 0.09 } else { 0.0 }, sc(14));
-            let sz = sc(44);
+            let sz = sc(42);
             let ic = ICONS.with_borrow_mut(|m| *m.entry(app.1.clone()).or_insert_with(|| lnk_icon_at(&app.1, sz.max(sc(48)).max(icon_px()))));
-            let ix = (rc.left + rc.right - sz) / 2;
+            let cx = (rc.left + rc.right) as f32 * 0.5;
+            let cy = (rc.top + sc(8)) as f32 + sz as f32 * 0.5;
             if !ic.is_null() {
-                crate::mac::draw_icon(dc, ic, ix as f32, (rc.top + sc(10)) as f32, sz as f32, 0.0);
+                if !crate::icon_hq::draw_scaled(dc, ic, cx, cy, sz as f32, 0.0, None, true) {
+                    crate::mac::draw_icon(dc, ic, cx - sz as f32 * 0.5, cy - sz as f32 * 0.5, sz as f32, 0.0);
+                }
             }
             SelectObject(dc, f_small);
-            text(dc, &app.0, RECT { left: rc.left + sc(4), top: rc.top + sc(58), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, pal().text, DT_CENTER | DT_END_ELLIPSIS);
+            SetTextColor(dc, pal().text);
+            let mut lr = RECT { left: rc.left + sc(2), top: rc.top + sc(54), right: rc.right - sc(2), bottom: rc.bottom - sc(2) };
+            let flags = if app.0.contains(' ') {
+                DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX
+            } else {
+                DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
+            };
+            DrawTextW(dc, wide(&app.0).as_ptr(), -1, &mut lr, flags);
         }
         let y = fav_y() + fav_h() - 3;
         fill(dc, r(20, y, w - 20, y + 1), line, 0);
@@ -258,11 +278,11 @@ pub(super) unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
     let top = SCROLL.get();
     if cap_h() > 0 && !f.is_empty() {
         let cap = if top < seg.at {
-            t!("Закреплённые", "Pinned", tw: "已釘選", zh: "已固定", uk: "Закріплені")
+            t!("Закреплённые", "Pinned", tr: "Sabitlenenler", tw: "已釘選", zh: "已固定", uk: "Закріплені")
         } else if top < seg.at + seg.n {
-            t!("Недавние", "Recent", tw: "最近使用", zh: "最近使用", uk: "Нещодавні")
+            t!("Недавние", "Recent", tr: "Son kullanılanlar", tw: "最近使用", zh: "最近使用", uk: "Нещодавні")
         } else {
-            t!("Все приложения", "All apps", tw: "所有應用程式", zh: "所有应用", uk: "Усі програми")
+            t!("Все приложения", "All apps", tr: "Tüm uygulamalar", tw: "所有應用程式", zh: "所有应用", uk: "Усі програми")
         };
         SelectObject(dc, f_small);
         text(dc, cap, r(24, list_y() - cap_h() + 4, w - 24, list_y() - 2), pal().dim, DT_LEFT);
@@ -320,17 +340,18 @@ pub(super) unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
             text(dc, if folder == open_group { "\u{E838}" } else { "\u{E8B7}" }, icon, ink(mix(pal().accent, white, 0.15)), DT_CENTER);
         } else {
             let ic = ICONS.with_borrow_mut(|m| {
-                *m.entry(app.path.clone()).or_insert_with(|| {
-                    let t = lnk_target(&app.path);
-                    lnk_icon(&app.path, &t)
-                })
+                *m.entry(app.path.clone()).or_insert_with(|| lnk_icon_at(&app.path, sc(48).max(icon_px())))
             });
             if !ic.is_null() {
-                crate::mac::draw_icon(dc, ic, icon.left as f32, icon.top as f32, sc(24) as f32, 0.0);
+                let cx = (icon.left + icon.right) as f32 * 0.5;
+                let cy = (icon.top + icon.bottom) as f32 * 0.5;
+                if !crate::icon_hq::draw_scaled(dc, ic, cx, cy, sc(24) as f32, 0.0, None, true) {
+                    crate::mac::draw_icon(dc, ic, icon.left as f32, icon.top as f32, sc(24) as f32, 0.0);
+                }
             }
         }
         // at the right: what Enter does, or that the app is new; the name has the rest of the row
-        let kind = if chosen { "↵" } else if fresh { t!("Новое", "New", tw: "新增", zh: "新增", uk: "Нове") } else { "" };
+        let kind = if chosen { "↵" } else if fresh { t!("Новое", "New", tr: "Yeni", tw: "新增", zh: "新增", uk: "Нове") } else { "" };
         let tag = if kind.is_empty() { sc(14) } else { sc(58) };
         SelectObject(dc, f_txt);
         text(dc, &app.name, RECT { left: rc.left + sc(46), top: rc.top, right: rc.right - tag, bottom: rc.bottom }, ink(pal().text), DT_LEFT | DT_END_ELLIPSIS);
@@ -338,6 +359,11 @@ pub(super) unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
         text(dc, kind, RECT { left: rc.right - tag, top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, if chosen { mix(white, pal().accent, 0.25) } else if fresh { pal().accent } else { pal().dim }, DT_RIGHT);
     }
     drop(apps);
+    // Subtle Apple-style 4px rounded scrollbar thumb when the list scrolls.
+    if let Some((_, thumb)) = mac_scrollbar_rect(w) {
+        let alpha = if SCROLL_DRAG.get() { 0.48 } else { 0.24 };
+        crate::mac::fill_round(dc, thumb.left as f32, thumb.top as f32, (thumb.right - thumb.left) as f32, (thumb.bottom - thumb.top) as f32, (thumb.right - thumb.left) as f32 * 0.5, pal().text, alpha);
+    }
     // the foot: who is signed in (or a note), and the power buttons, quiet until pointed at
     fill(dc, r(0, h - 64, w, h - 63), line, 0);
     let update = update_at_power();
@@ -360,15 +386,15 @@ pub(super) unsafe fn mac_start(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
     SelectObject(dc, f_small);
     let note = NOTE.with_borrow(|n| n.clone());
     let hint = match CONFIRM.get() {
-        2 if update => t!("Нажмите ещё раз: обновить и перезагрузить", "Click again to update and restart", tw: "再按一下即可更新並重新啟動", zh: "再次点击以更新并重启", uk: "Натисніть ще раз: оновити та перезавантажити").to_string(),
-        3 if update => t!("Нажмите ещё раз: обновить и выключить", "Click again to update and shut down", tw: "再按一下即可更新並關機", zh: "再次点击以更新并关机", uk: "Натисніть ще раз: оновити та вимкнути").to_string(),
-        2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启", tw: "再按一下即可重新啟動", uk: "Натисніть ще раз для перезавантаження").to_string(),
-        3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机", tw: "再按一下即可關機", uk: "Натисніть ще раз для вимкнення").to_string(),
+        2 if update => t!("Нажмите ещё раз: обновить и перезагрузить", "Click again to update and restart", tr: "Güncelleştir ve yeniden başlat için tekrar tıkla", tw: "再按一下即可更新並重新啟動", zh: "再次点击以更新并重启", uk: "Натисніть ще раз: оновити та перезавантажити").to_string(),
+        3 if update => t!("Нажмите ещё раз: обновить и выключить", "Click again to update and shut down", tr: "Güncelleştir ve kapat için tekrar tıkla", tw: "再按一下即可更新並關機", zh: "再次点击以更新并关机", uk: "Натисніть ще раз: оновити та вимкнути").to_string(),
+        2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启", tr: "Yeniden başlatmak için tekrar tıkla", tw: "再按一下即可重新啟動", uk: "Натисніть ще раз для перезавантаження").to_string(),
+        3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机", tr: "Kapatmak için tekrar tıkla", tw: "再按一下即可關機", uk: "Натисніть ще раз для вимкнення").to_string(),
         _ if !note.is_empty() => note,
         // the buttons are bare icons: the one under the pointer says what it does
         _ => match rs.iter().find_map(|(_, a)| if let Act::Power(p) = *a { hot(*a).then_some(p) } else { None }) {
-            Some(2) if update => t!("Обновить и перезагрузить", "Update and restart", tw: "更新並重新啟動", zh: "更新并重启", uk: "Оновити та перезавантажити").to_string(),
-            Some(3) if update => t!("Обновить и выключить", "Update and shut down", tw: "更新並關機", zh: "更新并关机", uk: "Оновити та завершити роботу").to_string(),
+            Some(2) if update => t!("Обновить и перезагрузить", "Update and restart", tr: "Güncelleştir ve yeniden başlat", tw: "更新並重新啟動", zh: "更新并重启", uk: "Оновити та перезавантажити").to_string(),
+            Some(3) if update => t!("Обновить и выключить", "Update and shut down", tr: "Güncelleştir ve kapat", tw: "更新並關機", zh: "更新并关机", uk: "Оновити та завершити роботу").to_string(),
             Some(p) => power_face(p).1.to_string(),
             None => String::new(),
         },

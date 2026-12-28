@@ -40,6 +40,7 @@ pub(crate) enum SelAction {
     Copy,
     Clear,
     Sound, // Video: record what the computer plays too
+    Studio, // Video: open Rustdows Recorder Studio
     Record,
 }
 
@@ -296,7 +297,8 @@ pub(crate) fn sel_bar_layout(sel: Rect, bounds: Rect, top_bar: Rect, video: bool
     let btn_h = px(32, scale);
     let mut specs: Vec<(SelAction, i32, bool)> = Vec::with_capacity(14);
     if video {
-        specs.push((SelAction::Sound, px(122, scale), true));
+        specs.push((SelAction::Sound, px(122, scale), false));
+        specs.push((SelAction::Studio, px(88, scale), true));
         specs.push((SelAction::Record, px(112, scale), true));
     } else {
         specs.push((SelAction::Tool(Tool::Pen), px(34, scale), false));
@@ -583,9 +585,9 @@ mod tests {
         for has_undo in [false, true] {
             let sb = sel_bar_layout(sel, bounds, tb.bar, true, has_undo, false, 1.0);
             let acts: Vec<_> = sb.items.iter().map(|(a, _)| *a).collect();
-            assert_eq!(acts, [SelAction::Sound, SelAction::Record, SelAction::Clear]);
-            assert_eq!((sb.bar.right, sb.items[2].1.right + 6), (sel.right, sel.right));
-            assert!(sb.seps[0] > sb.items[0].1.right && sb.seps[0] < sb.items[1].1.left);
+            assert_eq!(acts, [SelAction::Sound, SelAction::Studio, SelAction::Record, SelAction::Clear]);
+            assert_eq!((sb.bar.right, sb.items[3].1.right + 6), (sel.right, sel.right));
+            assert!(sb.seps[0] > sb.items[1].1.right && sb.seps[0] < sb.items[2].1.left);
         }
     }
 

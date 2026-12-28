@@ -171,6 +171,7 @@ fn sel_item_meta(act: SelAction) -> (&'static str, &'static str) {
         SelAction::Clear => ("\u{E8BB}", ""),
         SelAction::Sound if sound_on() => ("\u{E767}", t!("Со звуком", "Sound on", ja: "音声あり", pt: "Com som", zh: "有声音", cs: "Se zvukem", es: "Con sonido", de: "Mit Ton", fr: "Avec son", tr: "Sesli", tw: "有聲音", ko: "소리 켬", uk: "Зі звуком")),
         SelAction::Sound => ("\u{E74F}", t!("Без звука", "Sound off", ja: "音声なし", pt: "Sem som", zh: "无声音", cs: "Bez zvuku", es: "Sin sonido", de: "Ohne Ton", fr: "Sans son", tr: "Sessiz", tw: "無聲音", ko: "소리 끔", uk: "Звук вимкнено")),
+        SelAction::Studio => ("\u{E713}", t!("Студия", "Studio", tr: "Stüdyo", zh: "工作室", tw: "工作室", uk: "Студія")),
         SelAction::Record => ("\u{E7C8}", t!("Записать", "Record", ja: "録画", pt: "Gravar", zh: "录制", cs: "Nahrát", es: "Grabar", de: "Aufnehmen", fr: "Enregistrer", tr: "Kaydet", tw: "錄製", ko: "녹화", uk: "Записати")),
     }
 }
@@ -1095,6 +1096,10 @@ unsafe fn handle_sel_action(hw: HWND, act: SelAction) {
         SelAction::Sound => {
             super::set_opt(super::Opt::RecNoSound, sound_on() as u32);
             InvalidateRect(hw, null(), 0);
+        }
+        SelAction::Studio => {
+            DestroyWindow(hw);
+            crate::rec::open_studio();
         }
         SelAction::Record => record(hw),
         SelAction::Copy => complete(hw, CompleteKind::Copy),

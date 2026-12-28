@@ -20,13 +20,42 @@ pub struct App {
     pub row: String,
     lower: String,
     initials: String,
+    folded: String,
+    folded_initials: String,
+}
+
+/// Folds Turkish letters and combining dot-above (`İ`/`I`/`ı`/`i` -> `i`, `ğ/ü/ş/ö/ç` -> ASCII)
+/// so Turkish and ASCII-typed queries match Turkish app names cleanly.
+pub fn tr_fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{0307}' => {}
+            'İ' | 'I' | 'ı' | 'i' => out.push('i'),
+            'Ğ' | 'ğ' => out.push('g'),
+            'Ü' | 'ü' => out.push('u'),
+            'Ş' | 'ş' => out.push('s'),
+            'Ö' | 'ö' => out.push('o'),
+            'Ç' | 'ç' => out.push('c'),
+            _ => {
+                for lc in c.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 impl App {
     fn with_row(name: String, row: String) -> Self {
         let lower = name.to_lowercase();
         let initials = initials(&lower);
-        Self { name, row, lower, initials }
+        let folded = tr_fold(&name);
+        let folded_initials = initials_of(&folded);
+        Self { name, row, lower, initials, folded, folded_initials }
     }
 
     /// An Apps folder entry, by its display name and app id.
@@ -45,7 +74,11 @@ impl App {
 
 /// The first letter of every word: "visual studio code" -> "vsc".
 pub fn initials(lower: &str) -> String {
-    lower.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect()
+    initials_of(lower)
+}
+
+fn initials_of(s: &str) -> String {
+    s.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect()
 }
 
 /// The app id of a search row made by [`App::row`]; None for a file path or any other row.
@@ -121,8 +154,29 @@ pub fn rank_level(score: u8) -> u8 {
 /// every word does on its own ("code visual").
 fn score_query(lower: &str, initials: &str, terms: &[&str]) -> Option<u8> {
     let q = terms.join(" ");
-    score_pre(lower, initials, &q, q.chars().count())
-        .or_else(|| (terms.len() > 1 && terms.iter().all(|t| score_pre(lower, initials, t, t.chars().count()).is_some())).then_some(3))
+    let direct = score_pre(lower, initials, &q, q.chars().count())
+        .or_else(|| (terms.len() > 1 && terms.iter().all(|t| score_pre(lower, initials, t, t.chars().count()).is_some())).then_some(3));
+    if direct.is_some() {
+        return direct;
+    }
+    let lf = tr_fold(lower);
+    let li = initials_of(&lf);
+    let ft: Vec<String> = terms.iter().map(|t| tr_fold(t)).collect();
+    let fq = ft.join(" ");
+    score_pre(&lf, &li, &fq, fq.chars().count())
+        .or_else(|| (ft.len() > 1 && ft.iter().all(|t| score_pre(&lf, &li, t, t.chars().count()).is_some())).then_some(3))
+}
+
+fn score_app_query(a: &App, terms: &[&str], folded_terms: &[String]) -> Option<u8> {
+    let q = terms.join(" ");
+    let direct = score_pre(&a.lower, &a.initials, &q, q.chars().count())
+        .or_else(|| (terms.len() > 1 && terms.iter().all(|t| score_pre(&a.lower, &a.initials, t, t.chars().count()).is_some())).then_some(3));
+    if direct.is_some() {
+        return direct;
+    }
+    let fq = folded_terms.join(" ");
+    score_pre(&a.folded, &a.folded_initials, &fq, fq.chars().count())
+        .or_else(|| (folded_terms.len() > 1 && folded_terms.iter().all(|t| score_pre(&a.folded, &a.folded_initials, t, t.chars().count()).is_some())).then_some(3))
 }
 
 /// The most Apps folder rows one query adds: one typed letter must not push every file off the card.
@@ -166,6 +220,7 @@ fn app_rows_in(found: &mut Vec<String>, apps: &[App], q: &str, menus: &[String],
     if terms.is_empty() {
         return vec![];
     }
+    let folded_terms: Vec<String> = terms.iter().map(|t| tr_fold(t)).collect();
     let mut rows: Vec<(u8, Reverse<u32>, u8, usize, String, String)> = vec![]; // (level, launches, score, name length, lower name, row)
     let mut i = 0;
     while i < found.len() {
@@ -183,7 +238,7 @@ fn app_rows_in(found: &mut Vec<String>, apps: &[App], q: &str, menus: &[String],
         .iter()
         .filter(|a| !rows.iter().any(|r| r.4 == a.lower || r.5.eq_ignore_ascii_case(&a.row)))
         .filter_map(|a| {
-            let s = score_query(&a.lower, &a.initials, &terms)?;
+            let s = score_app_query(a, &terms, &folded_terms)?;
             Some((rank_level(s), Reverse(uses(&a.lower)), s, a.lower.chars().count(), a.lower.clone(), a.row.clone()))
         })
         .collect();
@@ -558,5 +613,27 @@ mod tests {
         assert_eq!(s("calculator", "xyz"), None);
         assert_eq!(s("calculator", ""), None);
         assert_eq!(s("v", "v"), Some(0));
+    }
+
+    #[test]
+    fn turkish_fold_matches_turkish_and_ascii_queries() {
+        assert_eq!(tr_fold("İndirilenler"), "indirilenler");
+        assert_eq!(tr_fold("Işık"), "isik");
+        assert_eq!(tr_fold("Aygıt Yöneticisi"), "aygit yoneticisi");
+        assert_eq!(tr_fold("Görev Yöneticisi"), "gorev yoneticisi");
+        assert_eq!(tr_fold("Çöp Kutusu"), "cop kutusu");
+        let apps = vec![
+            App::new("İndirilenler", "dl"),
+            App::new("Işık", "light"),
+            App::new("Aygıt Yöneticisi", "dev"),
+            App::new("Görev Yöneticisi", "tm"),
+            App::new("Çöp Kutusu", "bin"),
+        ];
+        assert_eq!(app_rows(&mut vec![], &apps, "indir"), vec![format!("{ROW_PREFIX}dl")]);
+        assert_eq!(app_rows(&mut vec![], &apps, "isik"), vec![format!("{ROW_PREFIX}light")]);
+        assert_eq!(app_rows(&mut vec![], &apps, "aygit"), vec![format!("{ROW_PREFIX}dev")]);
+        assert_eq!(app_rows(&mut vec![], &apps, "gorev"), vec![format!("{ROW_PREFIX}tm")]);
+        assert_eq!(app_rows(&mut vec![], &apps, "cop"), vec![format!("{ROW_PREFIX}bin")]);
+        assert_eq!(app_rows(&mut vec![], &apps, "İNDİR"), vec![format!("{ROW_PREFIX}dl")]);
     }
 }
