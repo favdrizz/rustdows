@@ -248,6 +248,19 @@ impl Gpu {
         Ok(t)
     }
 
+    pub(super) unsafe fn grab_if_new(&mut self, pointer: Option<(HCURSOR, i32, i32)>, force: bool) -> Result<Option<ID3D11Texture2D>> {
+        let fresh = self.update(0);
+        if !fresh && !force {
+            return Ok(None);
+        }
+        let t = self.ring.take();
+        self.ctx.CopyResource(&t, &self.last);
+        if let Some((cursor, x, y)) = pointer {
+            draw_pointer(&self.ctx, &self.patch, &t, self.size, cursor, x, y)?;
+        }
+        Ok(Some(t))
+    }
+
     #[cfg(test)]
     pub(super) unsafe fn upload(&self, px: &[u8]) -> Result<ID3D11Texture2D> {
         let t = texture(&self.device, self.size, 0)?;

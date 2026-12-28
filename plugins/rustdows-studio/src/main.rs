@@ -46,11 +46,14 @@ mod cfg;
 mod gpu;
 mod hud;
 mod ipc;
+mod library;
 mod mp4;
 mod plan;
+mod preview;
 mod region;
 mod studio;
 mod wgc;
+mod widgets;
 
 use cfg::{AppAudioMode, CaptureMode, RecorderConfig};
 use plan::Rt;
@@ -60,7 +63,11 @@ pub(crate) type Film = (String, Option<String>);
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static ACTIVE_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static ACTIVE_PAUSED: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static ACTIVE_TIME: Mutex<Option<Arc<AtomicI64>>> = Mutex::new(None);
+static ACTIVE_FPS: Mutex<Option<Arc<AtomicU32>>> = Mutex::new(None);
 static ACTIVE_LIVE: Mutex<Option<Arc<audio::LiveAudioControls>>> = Mutex::new(None);
+static ACTIVE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -194,6 +201,42 @@ pub(crate) fn stop_local() {
     }
 }
 
+pub(crate) fn toggle_pause_local() {
+    if let Ok(g) = ACTIVE_PAUSED.lock() {
+        if let Some(p) = g.as_ref() {
+            p.store(!p.load(Relaxed), Relaxed);
+        }
+    }
+}
+
+pub(crate) fn active_is_paused() -> bool {
+    ACTIVE_PAUSED.lock().ok().and_then(|g| g.as_ref().map(|p| p.load(Relaxed))).unwrap_or(false)
+}
+
+pub(crate) fn active_elapsed_secs() -> u64 {
+    ACTIVE_TIME
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| (t.load(Relaxed).max(0) / 10_000_000) as u64))
+        .unwrap_or(0)
+}
+
+pub(crate) fn active_live_fps() -> u32 {
+    ACTIVE_FPS.lock().ok().and_then(|g| g.as_ref().map(|f| f.load(Relaxed))).unwrap_or(0)
+}
+
+pub(crate) fn active_recording_path() -> Option<PathBuf> {
+    ACTIVE_PATH.lock().ok().and_then(|g| g.clone())
+}
+
+pub(crate) fn toggle_app_mute_local() {
+    if let Ok(g) = ACTIVE_LIVE.lock() {
+        if let Some(l) = g.as_ref() {
+            l.app_muted.store(!l.app_muted.load(Relaxed), Relaxed);
+        }
+    }
+}
+
 pub(crate) fn toggle_mic_mute_local() {
     if let Ok(g) = ACTIVE_LIVE.lock() {
         if let Some(l) = g.as_ref() {
@@ -242,10 +285,30 @@ pub(crate) fn start_configured(
         *g = Some(live.clone());
     }
     unsafe { ipc::notify_bar_state(true) };
-    let fps = cfg.fps.resolve(monitor_hz);
+    let unlimited = cfg.fps.is_unlimited();
+    let fps = cfg.fps.nominal_fps(monitor_hz);
+    let auto_copy = cfg.auto_copy_clipboard;
     thread::spawn(move || {
-        let result = unsafe { session(cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, stop_flag, live) };
+        let result = unsafe { session(cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, unlimited, stop_flag, live) };
+        if let Ok(ref film) = result && auto_copy {
+            let copied = unsafe { library::copy_file_to_clipboard(null_mut(), Path::new(&film.0)) };
+            studio::notify_clip_finished(copied);
+        } else {
+            studio::notify_clip_finished(false);
+        }
         if let Ok(mut g) = ACTIVE_STOP.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = ACTIVE_PAUSED.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = ACTIVE_TIME.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = ACTIVE_FPS.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = ACTIVE_PATH.lock() {
             *g = None;
         }
         if let Ok(mut g) = ACTIVE_LIVE.lock() {
@@ -281,6 +344,7 @@ unsafe fn session(
     r: Rt,
     monitor_hmon: isize,
     fps: u32,
+    unlimited: bool,
     stop_flag: Arc<AtomicBool>,
     live: Arc<audio::LiveAudioControls>,
 ) -> Result<Film, String> {
@@ -294,7 +358,19 @@ unsafe fn session(
     let path = new_file(&cfg.output_dir)?;
     let paused = Arc::new(AtomicBool::new(false));
     let time_100ns = Arc::new(AtomicI64::new(0));
-    let fps_atom = Arc::new(AtomicU32::new(fps));
+    let fps_atom = Arc::new(AtomicU32::new(if unlimited { 0 } else { fps }));
+    if let Ok(mut g) = ACTIVE_PAUSED.lock() {
+        *g = Some(paused.clone());
+    }
+    if let Ok(mut g) = ACTIVE_TIME.lock() {
+        *g = Some(time_100ns.clone());
+    }
+    if let Ok(mut g) = ACTIVE_FPS.lock() {
+        *g = Some(fps_atom.clone());
+    }
+    if let Ok(mut g) = ACTIVE_PATH.lock() {
+        *g = Some(path.clone());
+    }
     let show_frame = cfg.mode == CaptureMode::Region;
     let (ring, pill) = hud::create_hud(
         r,
@@ -302,10 +378,11 @@ unsafe fn session(
         cfg.hide_hud_in_video,
         cfg.mic_enabled,
         cfg.click_highlight,
+        unlimited,
         stop_flag.clone(),
         paused.clone(),
         time_100ns.clone(),
-        fps_atom,
+        fps_atom.clone(),
         live.clone(),
     );
     if pill.is_null() {
@@ -314,7 +391,7 @@ unsafe fn session(
     let (file, to) = (path.clone(), pill as isize);
     let stop_w = stop_flag.clone();
     let worker = thread::spawn(move || {
-        let result = capture(&cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, &file, &stop_w, &paused, &time_100ns, live);
+        let result = capture(&cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, unlimited, &file, &stop_w, &paused, &time_100ns, &fps_atom, live);
         PostMessageW(to as HWND, hud::OVER_MSG, 0, 0);
         result
     });
@@ -440,6 +517,40 @@ impl Source {
             Source::Gdi(s) => out.frame(s.grab(show_cursor.then_some(pointer)), n),
         }
     }
+
+    unsafe fn send_if_new_at(
+        &mut self,
+        out: &mp4::Mp4,
+        pointer: &mut Pointer,
+        show_cursor: bool,
+        at_100ns: i64,
+        dur_100ns: i64,
+        force: bool,
+    ) -> windows::core::Result<bool> {
+        match self {
+            Source::Wgc(w) => {
+                if let Some(tex) = w.grab_if_new(force)? {
+                    out.frame_on_gpu_at(&tex, at_100ns, dur_100ns)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            Source::Gpu(g) => {
+                let p = if show_cursor { pointer.now() } else { None };
+                if let Some(tex) = g.grab_if_new(p, force)? {
+                    out.frame_on_gpu_at(&tex, at_100ns, dur_100ns)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            Source::Gdi(s) => {
+                out.frame_at(s.grab(show_cursor.then_some(pointer)), at_100ns, dur_100ns)?;
+                Ok(true)
+            }
+        }
+    }
 }
 
 struct HiResTimer(HANDLE);
@@ -530,10 +641,12 @@ unsafe fn capture(
     r: Rt,
     monitor_hmon: isize,
     fps: u32,
+    unlimited: bool,
     path: &Path,
     until: &AtomicBool,
     paused: &AtomicBool,
     time_100ns: &AtomicI64,
+    fps_atom: &AtomicU32,
     live: Arc<audio::LiveAudioControls>,
 ) -> Result<Option<String>, String> {
     SetThreadDpiAwarenessContext(-4isize as _);
@@ -546,7 +659,7 @@ unsafe fn capture(
     let want_audio = audio_eng.wants_audio_stream();
 
     let result = open_source(&mf, cfg, target_hwnd, r, monitor_hmon, fps, want_audio, path).and_then(|(mut source, out)| {
-        let recorded = record(&mut source, &mut audio_eng, &out, r, fps, cfg.show_cursor, until, paused, time_100ns);
+        let recorded = record(&mut source, &mut audio_eng, &out, r, fps, unlimited, cfg.show_cursor, until, paused, time_100ns, fps_atom);
         audio_eng.finish();
         let closed = out.finish();
         match (recorded, closed) {
@@ -566,15 +679,20 @@ unsafe fn record(
     out: &mp4::Mp4,
     r: Rt,
     fps: u32,
+    unlimited: bool,
     show_cursor: bool,
     until: &AtomicBool,
     paused: &AtomicBool,
     time_100ns: &AtomicI64,
+    fps_atom: &AtomicU32,
 ) -> windows::core::Result<()> {
     let mut pointer = Pointer::new(r);
     let timer = HiResTimer::new();
     let (begin, mut clock) = (Instant::now(), plan::Clock::default());
     let (mut last, mut written, mut pcm) = (0i64, 0i64, Vec::with_capacity(16384));
+    let mut last_pts_100ns = 0i64;
+    let mut fps_win_start = 0i64;
+    let mut fps_win_frames = 0u32;
     let mut was_paused = false;
     let want_audio = audio_eng.wants_audio_stream();
 
@@ -589,11 +707,34 @@ unsafe fn record(
         let now = clock.tick(real);
         time_100ns.store(now, Relaxed);
 
+        let mut emitted = false;
         if !p {
-            let n = now * fps as i64 / 10_000_000;
-            if n > last {
-                source.send(out, &mut pointer, show_cursor, n)?;
-                last = n;
+            if unlimited {
+                // Uncapped VFR: zero fixed-Hz throttle; emits every distinct GPU frame (>= 1.0 ms monotonic step)
+                // and keeps static screens alive at ~30 FPS so seek/scrub remains smooth.
+                let delta = now - last_pts_100ns;
+                if delta >= 10_000 {
+                    let force = delta >= 333_333;
+                    if source.send_if_new_at(out, &mut pointer, show_cursor, now, delta.max(10_000), force)? {
+                        last_pts_100ns = now;
+                        fps_win_frames = fps_win_frames.saturating_add(1);
+                        emitted = true;
+                        let span = now - fps_win_start;
+                        if span >= 5_000_000 {
+                            let live_fps = ((fps_win_frames as i64 * 10_000_000) / span.max(1)).clamp(1, 2000) as u32;
+                            fps_atom.store(live_fps, Relaxed);
+                            fps_win_start = now;
+                            fps_win_frames = 0;
+                        }
+                    }
+                }
+            } else {
+                let n = now * fps as i64 / 10_000_000;
+                if n > last {
+                    source.send(out, &mut pointer, show_cursor, n)?;
+                    last = n;
+                    emitted = true;
+                }
             }
         }
         if want_audio {
@@ -610,6 +751,8 @@ unsafe fn record(
         }
         let next_100ns = if p {
             250_000 // 25 ms idle poll while paused
+        } else if unlimited {
+            if emitted { 0 } else { 5_000 } // 0.5 ms high-res poll catches every GPU frame without ceiling
         } else {
             ((last + 1) * 10_000_000 / fps as i64 + 1 - now).max(5_000)
         };
@@ -727,6 +870,34 @@ mod tests {
                 assert!(actual_bps >= 15_000_000, "actual bitrate too low: {:.1} Mbps", actual_bps as f64 / 1_000_000.0);
                 assert!(mae < 6.5, "pixel error too high: {mae:.2}/255");
             }
+            // Verify Unlimited VFR high-rate burst (240 FPS variable timestamps via frame_on_gpu_at).
+            let path = std::env::temp_dir().join("rustdows-studio-quality-unlimited-vfr.mp4");
+            let _ = std::fs::remove_file(&path);
+            let g = gpu::Gpu::prepare(&mf, (0, 0, w, h), (w, h)).expect("D3D11 GPU");
+            let nom = cfg::FpsChoice::Unlimited.nominal_fps(180);
+            let bps = plan::bitrate_for(w, h, nom, cfg::QualityPreset::ScreenIdentical, cfg::VideoCodec::AutoHevc);
+            let out = mp4::Mp4::create(&mf, &path, w, h, nom, bps, cfg::VideoCodec::AutoHevc, false, Some(&g.manager)).expect("MP4 VFR create");
+            let hevc = out.used_hevc;
+            let textures: Vec<_> = px_frames.iter().map(|px| g.upload(px).expect("upload")).collect();
+            let mut at = 0i64;
+            for n in 0..240usize {
+                let dur = if n % 3 == 0 { 41_666 } else { 41_667 }; // 240 FPS VFR cadence
+                out.frame_on_gpu_at(&textures[n % 4], at, dur).expect("frame_on_gpu_at");
+                at += dur;
+            }
+            out.finish().expect("finish VFR");
+            let bytes = std::fs::metadata(&path).expect("metadata").len();
+            let actual_bps = bytes * 8;
+            let film = mp4::play(&mf, &path, 0).expect("play VFR");
+            println!(
+                "QUALITY UNLIMITED VFR 240 FPS (hevc={hevc}): size={:?}, frames={}, target={} Mbps, actual={:.1} Mbps",
+                film.size, film.frames, bps / 1_000_000, actual_bps as f64 / 1_000_000.0
+            );
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(film.size.0, w as usize);
+            assert!(film.size.1 >= h as usize);
+            assert_eq!(film.frames, 240);
+            assert!(actual_bps >= 15_000_000);
         }
     }
 }

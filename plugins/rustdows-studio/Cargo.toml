@@ -1,6 +1,6 @@
 [package]
 name = "rustdows-studio"
-version = "0.9.2"
+version = "0.9.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Standalone native-resolution screen recorder and per-app audio studio for Rustdows"
@@ -16,7 +16,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

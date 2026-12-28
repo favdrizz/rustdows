@@ -44,6 +44,7 @@ const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 /// Live lock-free controls shared between Recorder Studio, floating HUD, and the audio mixer thread.
 pub(crate) struct LiveAudioControls {
+    pub app_muted: AtomicBool,
     pub mic_muted: AtomicBool,
     pub app_gain_pct: AtomicU32,
     pub mic_gain_pct: AtomicU32,
@@ -57,6 +58,7 @@ pub(crate) struct LiveAudioControls {
 impl LiveAudioControls {
     pub(crate) fn from_cfg(cfg: &RecorderConfig) -> Self {
         Self {
+            app_muted: AtomicBool::new(cfg.app_muted),
             mic_muted: AtomicBool::new(false),
             app_gain_pct: AtomicU32::new(cfg.app_volume_pct.min(150)),
             mic_gain_pct: AtomicU32::new(cfg.mic_volume_pct.min(200)),
@@ -540,7 +542,7 @@ impl AudioEngine {
                 self.mic_stream = WasapiStream::open_mic(&self.mic_id);
             }
         }
-        let app_gain = self.live.app_gain_pct.load(Relaxed) as f32 / 100.0;
+        let app_gain = if self.live.app_muted.load(Relaxed) { 0.0 } else { self.live.app_gain_pct.load(Relaxed) as f32 / 100.0 };
         let mic_gain = self.live.mic_gain_pct.load(Relaxed) as f32 / 100.0;
         let mic_muted = self.live.mic_muted.load(Relaxed);
         if paused {
@@ -604,7 +606,7 @@ pub(crate) unsafe fn probe_vu_tick(
                 mic_s = None;
             }
         }
-        let ag = live.app_gain_pct.load(Relaxed) as f32 / 100.0;
+        let ag = if live.app_muted.load(Relaxed) { 0.0 } else { live.app_gain_pct.load(Relaxed) as f32 / 100.0 };
         let mg = live.mic_gain_pct.load(Relaxed) as f32 / 100.0;
         let ap = ab.iter().fold(0.0f32, |m, &x| m.max(x.abs())) * ag;
         let mp = mb.iter().fold(0.0f32, |m, &x| m.max(x.abs())) * mg;

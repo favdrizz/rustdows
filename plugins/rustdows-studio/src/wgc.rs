@@ -186,6 +186,16 @@ impl Wgc {
         self.ctx.CopyResource(&t, &self.last);
         Ok(t)
     }
+
+    pub(super) unsafe fn grab_if_new(&mut self, force: bool) -> Result<Option<ID3D11Texture2D>> {
+        let fresh = self.drain_latest();
+        if !fresh && !force {
+            return Ok(None);
+        }
+        let t = self.ring.take();
+        self.ctx.CopyResource(&t, &self.last);
+        Ok(Some(t))
+    }
 }
 
 impl Drop for Wgc {

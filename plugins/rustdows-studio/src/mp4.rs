@@ -189,13 +189,28 @@ impl<'a> Mp4<'a> {
         sound: bool,
         gpu: Option<&IMFDXGIDeviceManager>,
     ) -> Result<Mp4<'a>> {
-        if codec == VideoCodec::AutoHevc && gpu.is_some() {
-            if let Ok(m) = Self::create_with(mf, path, w, h, fps, bitrate_bps, true, sound, gpu) {
-                return Ok(m);
+        let mut rates = vec![fps.max(1)];
+        if fps > 120 {
+            for r in [240u32, 120u32] {
+                if (r <= fps || r == 120) && !rates.contains(&r) {
+                    rates.push(r);
+                }
             }
-            let _ = std::fs::remove_file(path);
         }
-        Self::create_with(mf, path, w, h, fps, bitrate_bps, false, sound, gpu)
+        let codecs: &[bool] = if codec == VideoCodec::AutoHevc && gpu.is_some() { &[true, false] } else { &[false] };
+        let mut last_err = None;
+        for &hevc in codecs {
+            for &rate in &rates {
+                match Self::create_with(mf, path, w, h, rate, bitrate_bps, hevc, sound, gpu) {
+                    Ok(m) => return Ok(m),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(path);
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(windows::core::Error::empty))
     }
 
     unsafe fn create_with(
@@ -273,12 +288,22 @@ impl<'a> Mp4<'a> {
         self.write(self.video, px, t0, (t1 - t0).max(1))
     }
 
+    pub(super) unsafe fn frame_at(&self, px: &[u8], at_100ns: i64, dur_100ns: i64) -> Result<()> {
+        self.write(self.video, px, at_100ns.max(0), dur_100ns.max(1))
+    }
+
     pub(super) unsafe fn frame_on_gpu(&self, t: &ID3D11Texture2D, n: i64) -> Result<()> {
         let b: IMFMediaBuffer = made(|p| (self.mf.surface)(&ID3D11Texture2D::IID, t.as_raw(), 0, 0, p))?;
         b.SetCurrentLength(b.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
         let t0 = time_of(n, self.fps);
         let t1 = time_of(n + 1, self.fps);
         self.send(self.video, &b, t0, (t1 - t0).max(1))
+    }
+
+    pub(super) unsafe fn frame_on_gpu_at(&self, t: &ID3D11Texture2D, at_100ns: i64, dur_100ns: i64) -> Result<()> {
+        let b: IMFMediaBuffer = made(|p| (self.mf.surface)(&ID3D11Texture2D::IID, t.as_raw(), 0, 0, p))?;
+        b.SetCurrentLength(b.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
+        self.send(self.video, &b, at_100ns.max(0), dur_100ns.max(1))
     }
 
     pub(super) unsafe fn sound(&self, pcm: &[u8], from: i64) -> Result<()> {

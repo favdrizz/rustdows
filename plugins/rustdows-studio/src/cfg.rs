@@ -39,7 +39,7 @@ pub(crate) enum FpsChoice {
     Fps30,
     Fps60,
     Fps120,
-    MonitorNative,
+    Unlimited,
 }
 
 impl FpsChoice {
@@ -48,25 +48,37 @@ impl FpsChoice {
             Self::Fps30 => "30",
             Self::Fps60 => "60",
             Self::Fps120 => "120",
-            Self::MonitorNative => "native",
+            Self::Unlimited => "unlimited",
         }
     }
     pub(crate) fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "30" => Self::Fps30,
             "120" => Self::Fps120,
-            "native" | "hz" | "monitor" => Self::MonitorNative,
+            "unlimited" | "uncapped" | "max" | "0" | "native" | "hz" | "monitor" => Self::Unlimited,
             _ => Self::Fps60,
         }
     }
-    pub(crate) fn resolve(self, monitor_hz: u32) -> u32 {
+    pub(crate) fn is_unlimited(self) -> bool {
+        matches!(self, Self::Unlimited)
+    }
+    /// Nominal stream rate passed to the encoder/bitrate estimator.
+    /// `Unlimited` uses uncapped VFR timestamps in `record()` and never imposes a 180 Hz or 240 Hz ceiling.
+    pub(crate) fn nominal_fps(self, monitor_hz: u32) -> u32 {
         match self {
             Self::Fps30 => 30,
             Self::Fps60 => 60,
             Self::Fps120 => 120,
-            Self::MonitorNative => monitor_hz.clamp(30, 240),
+            Self::Unlimited => monitor_hz.max(240),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StudioPreset {
+    GamingUnlimited,
+    DesktopGuide60,
+    DiscordClip,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,6 +224,9 @@ pub(crate) struct RecorderConfig {
     pub hide_yellow_border: bool,
     pub hide_hud_in_video: bool,
     pub countdown: Countdown,
+    pub auto_copy_clipboard: bool,
+    pub keep_studio_on_record: bool,
+    pub app_muted: bool,
     pub output_dir: PathBuf,
 }
 
@@ -235,6 +250,9 @@ impl Default for RecorderConfig {
             hide_yellow_border: true,
             hide_hud_in_video: true,
             countdown: Countdown::Off,
+            auto_copy_clipboard: false,
+            keep_studio_on_record: true,
+            app_muted: false,
             output_dir: default_output_dir(),
         }
     }
@@ -262,10 +280,45 @@ impl RecorderConfig {
         let _ = std::fs::write(p, self.serialize());
     }
 
+    pub(crate) fn apply_preset(&mut self, preset: StudioPreset) {
+        match preset {
+            StudioPreset::GamingUnlimited => {
+                self.mode = CaptureMode::Monitor;
+                self.fps = FpsChoice::Unlimited;
+                self.quality = QualityPreset::ScreenIdentical;
+                self.codec = VideoCodec::AutoHevc;
+                self.app_audio = AppAudioMode::TargetAppOnly;
+                self.app_muted = false;
+                self.hide_hud_in_video = true;
+                self.hide_yellow_border = true;
+            }
+            StudioPreset::DesktopGuide60 => {
+                self.mode = CaptureMode::Monitor;
+                self.fps = FpsChoice::Fps60;
+                self.quality = QualityPreset::High;
+                self.codec = VideoCodec::AutoHevc;
+                self.app_audio = AppAudioMode::FullSystem;
+                self.app_muted = false;
+                self.mic_enabled = true;
+                self.show_cursor = true;
+                self.click_highlight = true;
+            }
+            StudioPreset::DiscordClip => {
+                self.mode = CaptureMode::Monitor;
+                self.fps = FpsChoice::Fps60;
+                self.quality = QualityPreset::Balanced;
+                self.codec = VideoCodec::H264;
+                self.app_audio = AppAudioMode::FullSystem;
+                self.app_muted = false;
+                self.auto_copy_clipboard = true;
+            }
+        }
+    }
+
     pub(crate) fn serialize(&self) -> String {
         let b = |v: bool| if v { "1" } else { "0" };
         format!(
-            "mode={}\nmonitor={}\nfps={}\nquality={}\ncodec={}\napp_audio={}\napp_vol={}\nmic_on={}\nmic_id={}\nmic_vol={}\nnoise_gate={}\nseparate_wav={}\ncursor={}\nclick_ring={}\nhide_border={}\nhide_hud={}\ncountdown={}\noutput_dir={}\n",
+            "mode={}\nmonitor={}\nfps={}\nquality={}\ncodec={}\napp_audio={}\napp_vol={}\napp_muted={}\nmic_on={}\nmic_id={}\nmic_vol={}\nnoise_gate={}\nseparate_wav={}\ncursor={}\nclick_ring={}\nhide_border={}\nhide_hud={}\ncountdown={}\nauto_copy={}\nkeep_studio={}\noutput_dir={}\n",
             self.mode.as_str(),
             self.monitor_idx,
             self.fps.as_str(),
@@ -273,6 +326,7 @@ impl RecorderConfig {
             self.codec.as_str(),
             self.app_audio.as_str(),
             self.app_volume_pct.min(150),
+            b(self.app_muted),
             b(self.mic_enabled),
             self.mic_device_id.replace(['\r', '\n'], ""),
             self.mic_volume_pct.min(200),
@@ -283,6 +337,8 @@ impl RecorderConfig {
             b(self.hide_yellow_border),
             b(self.hide_hud_in_video),
             self.countdown.seconds(),
+            b(self.auto_copy_clipboard),
+            b(self.keep_studio_on_record),
             self.output_dir.to_string_lossy().replace(['\r', '\n'], ""),
         )
     }
@@ -301,6 +357,7 @@ impl RecorderConfig {
                 "codec" => c.codec = VideoCodec::parse(v),
                 "app_audio" => c.app_audio = AppAudioMode::parse(v),
                 "app_vol" => c.app_volume_pct = v.parse::<u32>().unwrap_or(100).min(150),
+                "app_muted" => c.app_muted = flag(v),
                 "mic_on" => c.mic_enabled = flag(v),
                 "mic_id" => c.mic_device_id = v.to_string(),
                 "mic_vol" => c.mic_volume_pct = v.parse::<u32>().unwrap_or(100).min(200),
@@ -311,6 +368,8 @@ impl RecorderConfig {
                 "hide_border" => c.hide_yellow_border = flag(v),
                 "hide_hud" => c.hide_hud_in_video = flag(v),
                 "countdown" => c.countdown = Countdown::parse(v),
+                "auto_copy" => c.auto_copy_clipboard = flag(v),
+                "keep_studio" => c.keep_studio_on_record = flag(v),
                 "output_dir" if !v.is_empty() => c.output_dir = PathBuf::from(v),
                 _ => {}
             }
@@ -373,7 +432,7 @@ mod tests {
         let cfg = RecorderConfig {
             mode: CaptureMode::Window,
             monitor_idx: 1,
-            fps: FpsChoice::MonitorNative,
+            fps: FpsChoice::Unlimited,
             quality: QualityPreset::High,
             codec: VideoCodec::H264,
             app_audio: AppAudioMode::TargetAppOnly,
@@ -388,10 +447,50 @@ mod tests {
             hide_yellow_border: false,
             hide_hud_in_video: false,
             countdown: Countdown::Sec3,
+            auto_copy_clipboard: true,
+            keep_studio_on_record: false,
+            app_muted: true,
             output_dir: PathBuf::from(r"D:\Clips"),
         };
         let parsed = RecorderConfig::parse(&cfg.serialize());
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn config_round_trips_v093_workflow_fields() {
+        let parsed = RecorderConfig::parse("auto_copy=1\nkeep_studio=0\napp_muted=1\nfps=native\n");
+        assert!(parsed.auto_copy_clipboard);
+        assert!(!parsed.keep_studio_on_record);
+        assert!(parsed.app_muted);
+        assert_eq!(parsed.fps, FpsChoice::Unlimited);
+        assert!(parsed.fps.is_unlimited());
+    }
+
+    #[test]
+    fn presets_preserve_output_dir_and_monitor_while_applying_profile() {
+        let mut cfg = RecorderConfig {
+            monitor_idx: 2,
+            mic_device_id: "usb-mic".into(),
+            output_dir: PathBuf::from(r"E:\Captures"),
+            ..RecorderConfig::default()
+        };
+        cfg.apply_preset(StudioPreset::GamingUnlimited);
+        assert_eq!(cfg.fps, FpsChoice::Unlimited);
+        assert_eq!(cfg.quality, QualityPreset::ScreenIdentical);
+        assert_eq!(cfg.codec, VideoCodec::AutoHevc);
+        assert_eq!(cfg.monitor_idx, 2);
+        assert_eq!(cfg.mic_device_id, "usb-mic");
+        assert_eq!(cfg.output_dir, PathBuf::from(r"E:\Captures"));
+
+        cfg.apply_preset(StudioPreset::DesktopGuide60);
+        assert_eq!(cfg.fps, FpsChoice::Fps60);
+        assert!(cfg.mic_enabled && cfg.click_highlight && cfg.show_cursor);
+
+        cfg.apply_preset(StudioPreset::DiscordClip);
+        assert_eq!(cfg.quality, QualityPreset::Balanced);
+        assert_eq!(cfg.codec, VideoCodec::H264);
+        assert!(cfg.auto_copy_clipboard);
+        assert_eq!(cfg.output_dir, PathBuf::from(r"E:\Captures"));
     }
 
     #[test]
@@ -401,13 +500,15 @@ mod tests {
     }
 
     #[test]
-    fn config_clamps_volumes_and_resolves_fps() {
-        let parsed = RecorderConfig::parse("app_vol=999\nmic_vol=500\nfps=native\n");
+    fn config_clamps_volumes_and_resolves_unlimited_without_cap() {
+        let parsed = RecorderConfig::parse("app_vol=999\nmic_vol=500\nfps=unlimited\n");
         assert_eq!(parsed.app_volume_pct, 150);
         assert_eq!(parsed.mic_volume_pct, 200);
-        assert_eq!(parsed.fps.resolve(180), 180);
-        assert_eq!(FpsChoice::Fps120.resolve(180), 120);
-        assert_eq!(FpsChoice::Fps60.resolve(180), 60);
-        assert_eq!(FpsChoice::Fps30.resolve(180), 30);
+        assert_eq!(parsed.fps.nominal_fps(180), 240);
+        assert_eq!(parsed.fps.nominal_fps(360), 360);
+        assert_eq!(parsed.fps.nominal_fps(540), 540);
+        assert_eq!(FpsChoice::Fps120.nominal_fps(360), 120);
+        assert_eq!(FpsChoice::Fps60.nominal_fps(360), 60);
+        assert_eq!(FpsChoice::Fps30.nominal_fps(360), 30);
     }
 }

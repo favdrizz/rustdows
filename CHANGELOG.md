@@ -2,6 +2,16 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.3
+
+### Added
+- **Redesigned `Rustdows Studio` (`920 × 640` Apple/Oxid Liquid Glass UI):**
+  - 3-tab widescreen layout (`Stüdyo`, `Kliplerim`, `Gelişmiş`) powered by uncapped `rustdows_common::vsync` spring animations (sliding segmented controls, iOS/macOS toggle switches, specular glass card borders, zero fixed-Hz UI cap).
+  - **True Unlimited FPS (Uncapped VFR) recording:** Replaced the old `MonitorNative` (`180 Hz` / `240 Hz` clamped) choice with `FpsChoice::Unlimited` (`Sınırsız FPS`) using zero-throttle high-res timer polling, monotonic VFR timestamps (`>= 1.0 ms` step), automatic nominal MFT header rate negotiation (`[monitor_hz.max(240), 240, 120]`), and live measured FPS readout in both the floating HUD and Studio transport bar.
+  - **Live `16:9` Stage Preview & Real App Icons:** Background `Condvar`-parked `4 Hz` preview (`0.0%` CPU when hidden, minimized, on another tab, or recording) with `PrintWindow(PW_RENDERFULLCONTENT)` support, `Alt+Tab` shield badge for minimized games, and cached `HICON` icons inside source/audio dropdowns.
+  - **Built-in Clips Library (`Kliplerim`):** Fast single-frame Media Foundation thumbnails (`160×90`) and duration/codec/resolution chips, 1-click **Discord `CF_HDROP` clipboard copy** (`Ctrl+V` ready), inline Unicode rename (syncing companion `.mic.wav`), Play, Reveal in Folder, and Windows Recycle Bin delete (`SHFileOperationW`).
+  - **Pro Audio Mixer & Workflow Controls:** Calibrated `-48..0 dB` multi-zone VU meters with `800 ms` peak-hold & `CLIP` latch, 1-click app/mic mute toggles, mouse-wheel `±5%` fine adjustment, right-click/double-click `100%` reset, 1-click Quick Presets (`Oyun · Sınırsız FPS`, `Masaüstü / Rehber`, `Discord Klip`), `auto_copy_clipboard`, `keep_studio_on_record` (minimize instead of closing), storage capacity estimator bar, and keyboard shortcut guide.
+
 ## v0.9.2
 
 ### Added

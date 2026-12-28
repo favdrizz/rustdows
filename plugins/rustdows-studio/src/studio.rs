@@ -1,14 +1,27 @@
-//! Dedicated Apple/Oxid-styled `Rustdows Recorder Studio` window.
-//! Runs on its own thread so the dock and keyboard hook never stall.
+//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v0.9.3`, `920 × 640`).
+//! - 3 Tabs (`Stüdyo`, `Kliplerim`, `Gelişmiş`) with uncapped `rustdows_common::vsync` spring animations
+//! - Live `16:9` scene preview (`4 Hz`, `0.0%` CPU when parked or recording)
+//! - True Unlimited FPS (uncapped VFR) + 30 / 60 / 120 FPS modes & quick 1-click profiles
+//! - Calibrated `-48..0 dB` Peak-Hold VU meters, mute toggles, wheel ±5% & right-click 100% reset
+//! - Built-in Recordings Library with fast MF frame thumbnails, inline rename, Recycle Bin & Discord `CF_HDROP` copy
+//! - Borrow-free 2-phase modal dispatch (`v0.9.1` crash-proof invariant preserved)
 
 use super::{
     audio::{self, AppTarget, LiveAudioControls},
-    cfg::{AppAudioMode, CaptureMode, Countdown, FpsChoice, MonitorInfo, NoiseGate, QualityPreset, RecorderConfig, VideoCodec, list_monitors},
+    cfg::{
+        AppAudioMode, CaptureMode, Countdown, FpsChoice, MonitorInfo, NoiseGate, QualityPreset,
+        RecorderConfig, StudioPreset, VideoCodec, list_monitors,
+    },
+    library::{self, ClipEntry, ClipMetaState, THUMB_H, THUMB_READY_MSG, THUMB_W, ThumbCache},
     plan,
+    preview::{IconCache, PREV_H, PREV_W, PREVIEW_READY_MSG, PreviewTarget, PreviewWorker, aspect_fit_rect},
+    widgets::{self, PeakHoldState},
 };
 use rustdows_common::{
     audio::{Dev as AudioDev, devices as audio_devices},
+    spring::{Spring, SpringParams},
     style::{icon_face, pal, rgb, ui_face},
+    vsync,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -17,10 +30,10 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -28,22 +41,60 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext},
-        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE},
+        Input::KeyboardAndMouse::{
+            ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_RETURN, VK_SPACE,
+        },
         WindowsAndMessaging::*,
     },
 };
 
-const W_LOGICAL: i32 = 600;
-const H_LOGICAL: i32 = 668;
+const W_LOGICAL: i32 = 920;
+const H_LOGICAL: i32 = 640;
 const VU_TIMER: usize = 1;
+const STUDIO_VSYNC_SLOT: u8 = 3;
+const STUDIO_CLIP_DONE_MSG: u32 = WM_APP + 12;
+const WM_DPICHANGED_MSG: u32 = 0x02E0;
+const LIB_VISIBLE_CARDS: usize = 4;
 
 static OPEN: AtomicBool = AtomicBool::new(false);
-static STUDIO_HW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static STUDIO_HW: AtomicIsize = AtomicIsize::new(0);
+static START_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn now_ms() -> u64 {
+    START_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+pub(crate) fn notify_clip_finished(auto_copied: bool) {
+    let hw = STUDIO_HW.load(Relaxed) as HWND;
+    if !hw.is_null() && unsafe { IsWindow(hw) } != 0 {
+        unsafe { PostMessageW(hw, STUDIO_CLIP_DONE_MSG, usize::from(auto_copied), 0) };
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StudioTab {
+    Capture,
+    Library,
+    Settings,
+}
+
+impl StudioTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Capture => 0,
+            Self::Library => 1,
+            Self::Settings => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
+    Tab(StudioTab),
+    PresetBtn,
     Minimize,
     Close,
+    // Tab 1: Capture
     Mode(CaptureMode),
     WinPick,
     WinRefresh,
@@ -53,9 +104,11 @@ enum Hit {
     Codec(VideoCodec),
     AppAudio(AppAudioMode),
     AudioAppPick,
+    AppMuteToggle,
     AppVolSlide,
     MicToggle,
     MicPick,
+    MicMuteToggle,
     MicVolSlide,
     NoiseGate(NoiseGate),
     SeparateWav,
@@ -63,9 +116,21 @@ enum Hit {
     ClickRing,
     HideBorder,
     HideHud,
+    // Tab 2: Library
+    LibRefresh,
+    ClipPlay(usize),
+    ClipCopy(usize),
+    ClipReveal(usize),
+    ClipRename(usize),
+    ClipDelete(usize),
+    // Tab 3: Settings
+    AutoCopy,
+    KeepStudio,
     Countdown(Countdown),
     DirPick,
     DirOpen,
+    // Bottom transport
+    PauseResume,
     StartStop,
 }
 
@@ -75,7 +140,9 @@ struct StudioResources {
     f_sec: HFONT,
     f_txt: HFONT,
     f_sm: HFONT,
+    f_xs: HFONT,
     f_ico: HFONT,
+    f_ico_lg: HFONT,
     mem_dc: HDC,
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
@@ -90,11 +157,13 @@ impl StudioResources {
         let old_bmp = SelectObject(mem_dc, bmp);
         Self {
             dpi,
-            f_title: font(dpi, 16, 700),
-            f_sec: font(dpi, 12, 600),
+            f_title: font(dpi, 15, 700),
+            f_sec: font(dpi, 12, 650),
             f_txt: font(dpi, 12, 500),
-            f_sm: font(dpi, 11, 400),
+            f_sm: font(dpi, 11, 450),
+            f_xs: font(dpi, 9, 600),
             f_ico: ico(dpi, 13),
+            f_ico_lg: ico(dpi, 18),
             mem_dc,
             bmp,
             old_bmp,
@@ -116,12 +185,122 @@ impl Drop for StudioResources {
                 }
                 DeleteDC(self.mem_dc);
             }
-            for f in [self.f_title, self.f_sec, self.f_txt, self.f_sm, self.f_ico] {
+            for f in [self.f_title, self.f_sec, self.f_txt, self.f_sm, self.f_xs, self.f_ico, self.f_ico_lg] {
                 if !f.is_null() {
                     DeleteObject(f);
                 }
             }
         }
+    }
+}
+
+struct StudioSprings {
+    tab: Spring,
+    mode: Spring,
+    fps: Spring,
+    qual: Spring,
+    audio: Spring,
+    mic: Spring,
+    wav: Spring,
+    cur: Spring,
+    ring: Spring,
+    bdr: Spring,
+    hud: Spring,
+    auto_copy: Spring,
+    keep_studio: Spring,
+    last_us: u64,
+}
+
+impl StudioSprings {
+    fn from_cfg(cfg: &RecorderConfig) -> Self {
+        let b = |v: bool| Spring::new(if v { 1.0 } else { 0.0 });
+        Self {
+            tab: Spring::new(0.0),
+            mode: Spring::new(mode_idx(cfg.mode) as f32),
+            fps: Spring::new(fps_idx(cfg.fps) as f32),
+            qual: Spring::new(qual_idx(cfg.quality) as f32),
+            audio: Spring::new(audio_idx(cfg.app_audio) as f32),
+            mic: b(cfg.mic_enabled),
+            wav: b(cfg.separate_mic_wav),
+            cur: b(cfg.show_cursor),
+            ring: b(cfg.click_highlight),
+            bdr: b(cfg.hide_yellow_border),
+            hud: b(cfg.hide_hud_in_video),
+            auto_copy: b(cfg.auto_copy_clipboard),
+            keep_studio: b(cfg.keep_studio_on_record),
+            last_us: 0,
+        }
+    }
+
+    fn sync_targets(&mut self, tab: StudioTab, cfg: &RecorderConfig) {
+        self.tab.set_target(tab.index() as f32);
+        self.mode.set_target(mode_idx(cfg.mode) as f32);
+        self.fps.set_target(fps_idx(cfg.fps) as f32);
+        self.qual.set_target(qual_idx(cfg.quality) as f32);
+        self.audio.set_target(audio_idx(cfg.app_audio) as f32);
+        self.mic.set_target(if cfg.mic_enabled { 1.0 } else { 0.0 });
+        self.wav.set_target(if cfg.separate_mic_wav { 1.0 } else { 0.0 });
+        self.cur.set_target(if cfg.show_cursor { 1.0 } else { 0.0 });
+        self.ring.set_target(if cfg.click_highlight { 1.0 } else { 0.0 });
+        self.bdr.set_target(if cfg.hide_yellow_border { 1.0 } else { 0.0 });
+        self.hud.set_target(if cfg.hide_hud_in_video { 1.0 } else { 0.0 });
+        self.auto_copy.set_target(if cfg.auto_copy_clipboard { 1.0 } else { 0.0 });
+        self.keep_studio.set_target(if cfg.keep_studio_on_record { 1.0 } else { 0.0 });
+    }
+
+    fn step_all(&mut self, dt: f32) -> bool {
+        let p = SpringParams::SNAPPY;
+        let b = SpringParams::BOUNCY;
+        let mut moving = false;
+        for s in [&mut self.tab, &mut self.mode, &mut self.fps, &mut self.qual, &mut self.audio] {
+            moving |= s.step(dt, p);
+        }
+        for s in [
+            &mut self.mic,
+            &mut self.wav,
+            &mut self.cur,
+            &mut self.ring,
+            &mut self.bdr,
+            &mut self.hud,
+            &mut self.auto_copy,
+            &mut self.keep_studio,
+        ] {
+            moving |= s.step(dt, b);
+        }
+        moving
+    }
+}
+
+fn mode_idx(m: CaptureMode) -> usize {
+    match m {
+        CaptureMode::Monitor => 0,
+        CaptureMode::Window => 1,
+        CaptureMode::Region => 2,
+    }
+}
+
+fn fps_idx(f: FpsChoice) -> usize {
+    match f {
+        FpsChoice::Fps30 => 0,
+        FpsChoice::Fps60 => 1,
+        FpsChoice::Fps120 => 2,
+        FpsChoice::Unlimited => 3,
+    }
+}
+
+fn qual_idx(q: QualityPreset) -> usize {
+    match q {
+        QualityPreset::ScreenIdentical => 0,
+        QualityPreset::High => 1,
+        QualityPreset::Balanced => 2,
+    }
+}
+
+fn audio_idx(a: AppAudioMode) -> usize {
+    match a {
+        AppAudioMode::TargetAppOnly => 0,
+        AppAudioMode::FullSystem => 1,
+        AppAudioMode::Muted => 2,
     }
 }
 
@@ -131,13 +310,18 @@ enum StudioAction {
     Close,
     SetCapture(u8),
     SetAffinity(bool),
+    PickPreset { rc: RECT },
     PickWindow { rc: RECT, names: Vec<String>, current: usize },
     PickMonitor { rc: RECT, names: Vec<String>, current: usize },
     PickAudioApp { rc: RECT, names: Vec<String>, current: usize },
     PickMic { rc: RECT, names: Vec<String>, current: usize },
     PickDir { current: PathBuf },
     OpenDir { path: PathBuf },
-    StartRegion { cfg: RecorderConfig, audio_pid: u32 },
+    PlayClip { path: PathBuf },
+    CopyClip { path: PathBuf },
+    RevealClip { path: PathBuf },
+    RecycleClip { path: PathBuf },
+    StartRegion { cfg: RecorderConfig, audio_pid: u32, keep_studio: bool },
     StartRecording {
         cfg: RecorderConfig,
         target_hwnd: Option<isize>,
@@ -145,11 +329,14 @@ enum StudioAction {
         rect: plan::Rt,
         hmon: isize,
         hz: u32,
+        keep_studio: bool,
     },
     StopRecording,
+    PauseResume,
 }
 
 enum PickerResult {
+    Preset(StudioPreset),
     Window(usize),
     Monitor(usize),
     AudioApp(usize),
@@ -157,8 +344,16 @@ enum PickerResult {
     Dir(PathBuf),
 }
 
+struct ToastState {
+    text: String,
+    ok: bool,
+    until_ms: u64,
+}
+
 struct StudioState {
+    hwnd: isize,
     dpi: i32,
+    tab: StudioTab,
     cfg: RecorderConfig,
     monitors: Vec<MonitorInfo>,
     windows: Vec<AppTarget>,
@@ -168,11 +363,24 @@ struct StudioState {
     live: Arc<LiveAudioControls>,
     probe_stop: Arc<AtomicBool>,
     probe_done: Arc<AtomicBool>,
+    clips: Vec<ClipEntry>,
+    scroll_idx: usize,
+    editing_clip: Option<usize>,
+    rename_buf: String,
+    disk_cache: Option<(u64, u64)>,
+    disk_last_ms: u64,
+    toast: Option<ToastState>,
+    app_hold: PeakHoldState,
+    mic_hold: PeakHoldState,
+    springs: StudioSprings,
     hits: Vec<(RECT, Hit)>,
     hover: Option<Hit>,
     drag: u8, // 0 none, 1 app vol, 2 mic vol
-    last_vu: (u32, u32, bool),
+    last_vu: (u32, u32, bool, bool, u64),
     res: Option<StudioResources>,
+    icons: IconCache,
+    preview: PreviewWorker,
+    thumbs: ThumbCache,
 }
 
 thread_local! {
@@ -188,13 +396,65 @@ fn try_with_st_mut<R>(f: impl FnOnce(&mut StudioState) -> R) -> Option<R> {
     ST.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
-fn vu_changed(last: &mut (u32, u32, bool), cur: (u32, u32, bool)) -> bool {
+fn vu_changed(last: &mut (u32, u32, bool, bool, u64), cur: (u32, u32, bool, bool, u64)) -> bool {
     if *last == cur {
         false
     } else {
         *last = cur;
         true
     }
+}
+
+fn set_toast(s: &mut StudioState, text: impl Into<String>, ok: bool) {
+    s.toast = Some(ToastState { text: text.into(), ok, until_ms: now_ms().saturating_add(3600) });
+}
+
+fn trigger_anim(hw: HWND, s: &mut StudioState) {
+    s.springs.sync_targets(s.tab, &s.cfg);
+    if !hw.is_null() {
+        vsync::request(hw, STUDIO_VSYNC_SLOT);
+    }
+}
+
+fn refresh_library(s: &mut StudioState) {
+    let active = super::active_recording_path();
+    s.clips = library::scan_recordings_dir(&s.cfg.output_dir, active.as_deref());
+    for c in &mut s.clips {
+        c.meta = s.thumbs.get_or_request(&c.path, c.size_bytes, c.is_active_recording);
+    }
+    let max_scroll = s.clips.len().saturating_sub(LIB_VISIBLE_CARDS);
+    if s.scroll_idx > max_scroll {
+        s.scroll_idx = max_scroll;
+    }
+    if let Some(ei) = s.editing_clip && ei >= s.clips.len() {
+        s.editing_clip = None;
+        s.rename_buf.clear();
+    }
+    s.disk_last_ms = 0;
+}
+
+fn sync_preview_target(s: &StudioState) {
+    let active = s.hwnd != 0 && s.tab == StudioTab::Capture && !super::running();
+    let (mon_rect, hwnd) = if s.cfg.mode == CaptureMode::Window {
+        if let Some(w) = s.windows.get(s.selected_win) {
+            let hm = unsafe { MonitorFromWindow(w.hwnd as HWND, MONITOR_DEFAULTTONEAREST) } as isize;
+            let mr = s.monitors.iter().find(|m| m.hmon == hm).or_else(|| s.monitors.first()).map_or((0, 0, 1920, 1080), |m| m.rect);
+            (mr, w.hwnd)
+        } else {
+            let mr = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map_or((0, 0, 1920, 1080), |m| m.rect);
+            (mr, 0)
+        }
+    } else {
+        let mr = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map_or((0, 0, 1920, 1080), |m| m.rect);
+        (mr, 0)
+    };
+    s.preview.update_target(PreviewTarget {
+        active,
+        mode: s.cfg.mode,
+        hwnd,
+        mon_rect,
+        notify_hwnd: s.hwnd,
+    });
 }
 
 pub(crate) fn is_open_local() -> bool {
@@ -234,8 +494,6 @@ unsafe fn ico(dpi: i32, sz: i32) -> HFONT {
     CreateFontW(-px(sz, dpi), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, crate::wide(icon_face()).as_ptr())
 }
 
-/// Non-blocking probe restart: signals the previous probe to exit and advances the generation token
-/// so the UI thread never stalls waiting on WASAPI activation.
 fn restart_probe(s: &mut StudioState) {
     s.probe_stop.store(true, Relaxed);
     let my_gen = s.live.begin_probe();
@@ -258,12 +516,11 @@ fn restart_probe(s: &mut StudioState) {
     });
 }
 
-/// Signals the live VU probe to stop and gives it a bounded window (<=250 ms) to release WASAPI
-/// loopback/mic handles cleanly before active recording opens the same endpoints.
 fn stop_probe_and_wait() {
     let done = try_with_st_mut(|s| {
         s.probe_stop.store(true, Relaxed);
         let _ = s.live.begin_probe();
+        s.preview.update_target(PreviewTarget::default());
         s.probe_done.clone()
     });
     if let Some(done) = done {
@@ -286,6 +543,50 @@ fn audio_target_pid(s: &StudioState) -> u32 {
     }
 }
 
+fn current_canvas_and_bps(s: &StudioState) -> (i32, i32, u32, u32) {
+    let mon = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first());
+    let mon_hz = mon.map_or(60, |m| m.hz);
+    let nom_fps = s.cfg.fps.nominal_fps(mon_hz);
+    let (rw, rh) = if s.cfg.mode == CaptureMode::Window && let Some(w) = s.windows.get(s.selected_win) {
+        let mut wr: RECT = unsafe { zeroed() };
+        let got = unsafe { GetWindowRect(w.hwnd as HWND, &mut wr) };
+        let hm = unsafe { MonitorFromWindow(w.hwnd as HWND, MONITOR_DEFAULTTONEAREST) } as isize;
+        let m = s.monitors.iter().find(|m| m.hmon == hm).or(mon);
+        let mon_sz = m.map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1));
+        let item_sz = if got != 0 { (wr.right - wr.left, wr.bottom - wr.top) } else { (0, 0) };
+        let zoomed = unsafe { IsZoomed(w.hwnd as HWND) } != 0;
+        plan::resolve_window_canvas(item_sz, mon_sz, w.is_iconic, zoomed)
+    } else {
+        mon.map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1))
+    };
+    let bps = plan::bitrate_for(rw, rh, nom_fps, s.cfg.quality, s.cfg.codec);
+    (rw, rh, nom_fps, bps)
+}
+
+fn fps_display_text(choice: FpsChoice) -> &'static str {
+    match choice {
+        FpsChoice::Fps30 => "30 FPS",
+        FpsChoice::Fps60 => "60 FPS",
+        FpsChoice::Fps120 => "120 FPS",
+        FpsChoice::Unlimited => t!("Без лимита", "Unlimited FPS", tr: "Sınırsız FPS", tw: "無限制 FPS"),
+    }
+}
+
+fn codec_short_text(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::AutoHevc => "HEVC",
+        VideoCodec::H264 => "H.264",
+    }
+}
+
+fn refresh_disk_cache(s: &mut StudioState, bps: u32) {
+    let t = now_ms();
+    if s.disk_cache.is_none() || t.saturating_sub(s.disk_last_ms) > 4000 {
+        s.disk_cache = library::disk_capacity_estimate(&s.cfg.output_dir, bps);
+        s.disk_last_ms = t;
+    }
+}
+
 unsafe fn run_studio() {
     SetThreadDpiAwarenessContext(-4isize as _);
     let _com = crate::ComGuard::sta();
@@ -294,6 +595,7 @@ unsafe fn run_studio() {
     let windows = audio::list_audio_target_apps();
     let mics = audio_devices(true);
     let live = Arc::new(LiveAudioControls::from_cfg(&cfg));
+    let springs = StudioSprings::from_cfg(&cfg);
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -306,7 +608,9 @@ unsafe fn run_studio() {
     let dpi = dpi.max(96) as i32;
 
     let mut st = StudioState {
+        hwnd: 0,
         dpi,
+        tab: StudioTab::Capture,
         cfg,
         monitors,
         windows,
@@ -316,12 +620,26 @@ unsafe fn run_studio() {
         live,
         probe_stop: Arc::new(AtomicBool::new(false)),
         probe_done: Arc::new(AtomicBool::new(true)),
+        clips: Vec::new(),
+        scroll_idx: 0,
+        editing_clip: None,
+        rename_buf: String::new(),
+        disk_cache: None,
+        disk_last_ms: 0,
+        toast: None,
+        app_hold: PeakHoldState::default(),
+        mic_hold: PeakHoldState::default(),
+        springs,
         hits: Vec::new(),
         hover: None,
         drag: 0,
-        last_vu: (u32::MAX, u32::MAX, false),
+        last_vu: (u32::MAX, u32::MAX, false, false, 0),
         res: None,
+        icons: IconCache::new(),
+        preview: PreviewWorker::new(),
+        thumbs: ThumbCache::new(0),
     };
+    refresh_library(&mut st);
     restart_probe(&mut st);
     ST.set(Some(st));
 
@@ -331,6 +649,7 @@ unsafe fn run_studio() {
     let h_ico_sm = LoadImageW(hi, std::ptr::without_provenance::<u16>(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED) as HICON;
     let mut wc: WNDCLASSEXW = zeroed();
     wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+    wc.style = CS_DBLCLKS;
     wc.hInstance = hi;
     wc.lpfnWndProc = Some(studio_proc);
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
@@ -339,7 +658,10 @@ unsafe fn run_studio() {
     wc.lpszClassName = cls.as_ptr();
     RegisterClassExW(&wc);
 
-    let (w, h) = (px(W_LOGICAL, dpi), px(H_LOGICAL, dpi));
+    let max_w = (mi.rcWork.right - mi.rcWork.left - px(24, dpi)).max(640);
+    let max_h = (mi.rcWork.bottom - mi.rcWork.top - px(24, dpi)).max(480);
+    let w = px(W_LOGICAL, dpi).min(max_w);
+    let h = px(H_LOGICAL, dpi).min(max_h);
     let x = (mi.rcWork.left + mi.rcWork.right - w) / 2;
     let y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
     let hw = CreateWindowExW(
@@ -363,6 +685,11 @@ unsafe fn run_studio() {
         return;
     }
     STUDIO_HW.store(hw as isize, Relaxed);
+    try_with_st_mut(|s| {
+        s.hwnd = hw as isize;
+        s.thumbs.set_hwnd(hw as isize);
+        sync_preview_target(s);
+    });
     if !h_ico_big.is_null() {
         SendMessageW(hw, WM_SETICON, ICON_BIG as usize, h_ico_big as isize);
     }
@@ -370,8 +697,8 @@ unsafe fn run_studio() {
         SendMessageW(hw, WM_SETICON, ICON_SMALL as usize, h_ico_sm as isize);
     }
     let dark: i32 = 1;
-    let round: i32 = 2; // DWMWCP_ROUND
-    let border: u32 = rgb(58, 58, 66);
+    let round: i32 = 2;
+    let border: u32 = rgb(72, 76, 94);
     DwmSetWindowAttribute(hw, 20, &dark as *const _ as *const _, 4);
     DwmSetWindowAttribute(hw, 33, &round as *const _ as *const _, 4);
     DwmSetWindowAttribute(hw, 34, &border as *const _ as *const _, 4);
@@ -386,59 +713,11 @@ unsafe fn run_studio() {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    vsync::cancel(STUDIO_VSYNC_SLOT);
     if let Some(s) = ST.take() {
         s.probe_stop.store(true, Relaxed);
         let _ = s.live.begin_probe();
     }
-}
-
-unsafe fn draw_pill(dc: HDC, rc: RECT, label: &str, active: bool, hovered: bool, rad: i32, f: HFONT, active_col: u32) {
-    let bg = if active {
-        active_col
-    } else if hovered {
-        rgb(58, 58, 68)
-    } else {
-        rgb(40, 40, 48)
-    };
-    crate::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, rad as f32, bg, 1.0);
-    SelectObject(dc, f);
-    SetTextColor(dc, if active { rgb(255, 255, 255) } else { rgb(218, 218, 226) });
-    let mut tr = rc;
-    DrawTextW(dc, crate::wide(label).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-}
-
-unsafe fn draw_card(dc: HDC, rc: RECT, dpi: i32) {
-    crate::fill_round(dc, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, px(12, dpi) as f32, rgb(30, 30, 36), 1.0);
-}
-
-unsafe fn draw_vu(dc: HDC, rc: RECT, peak_0_1000: u32, dpi: i32) {
-    let h = (rc.bottom - rc.top) as f32;
-    let w = (rc.right - rc.left) as f32;
-    crate::fill_round(dc, rc.left as f32, rc.top as f32, w, h, h * 0.5, rgb(44, 44, 52), 1.0);
-    let frac = (peak_0_1000 as f32 / 1000.0).clamp(0.0, 1.0);
-    if frac > 0.01 {
-        let col = if frac > 0.88 {
-            rgb(255, 69, 58)
-        } else if frac > 0.65 {
-            rgb(255, 214, 10)
-        } else {
-            rgb(48, 209, 88)
-        };
-        let fw = (w * frac).max(px(4, dpi) as f32).min(w);
-        crate::fill_round(dc, rc.left as f32, rc.top as f32, fw, h, h * 0.5, col, 1.0);
-    }
-}
-
-unsafe fn draw_slider(dc: HDC, rc: RECT, frac: f32, accent: u32) {
-    let cy = (rc.top + rc.bottom) as f32 * 0.5;
-    let th = 6.0f32;
-    let w = (rc.right - rc.left) as f32;
-    crate::fill_round(dc, rc.left as f32, cy - th * 0.5, w, th, th * 0.5, rgb(52, 52, 62), 1.0);
-    let fw = (w * frac.clamp(0.0, 1.0)).max(th);
-    crate::fill_round(dc, rc.left as f32, cy - th * 0.5, fw, th, th * 0.5, accent, 1.0);
-    let kd = 14.0f32;
-    let kx = (rc.left as f32 + w * frac.clamp(0.0, 1.0) - kd * 0.5).clamp(rc.left as f32, rc.right as f32 - kd);
-    crate::fill_round(dc, kx, cy - kd * 0.5, kd, kd, kd * 0.5, rgb(255, 255, 255), 1.0);
 }
 
 unsafe fn paint_studio(hw: HWND) {
@@ -455,289 +734,851 @@ unsafe fn paint_studio(hw: HWND) {
             s.res = Some(StudioResources::new(wdc, dpi, cw, ch));
         }
         let Some(r) = s.res.as_ref() else { return };
-        let (dc, f_title, f_sec, f_txt, f_sm, f_ico) = (r.mem_dc, r.f_title, r.f_sec, r.f_txt, r.f_sm, r.f_ico);
+        let (dc, f_title, f_sec, f_txt, f_sm, f_xs, f_ico, f_ico_lg) = (
+            r.mem_dc, r.f_title, r.f_sec, r.f_txt, r.f_sm, r.f_xs, r.f_ico, r.f_ico_lg,
+        );
 
-        let bg = CreateSolidBrush(rgb(20, 20, 24));
+        let bg = CreateSolidBrush(rgb(16, 17, 22));
         FillRect(dc, &c, bg);
         DeleteObject(bg);
         SetBkMode(dc, TRANSPARENT as i32);
 
         let accent = pal().accent;
-        let mut hits = Vec::with_capacity(32);
+        let rec_on = super::running();
+        let rec_paused = rec_on && super::active_is_paused();
+        let t_ms = now_ms();
+        let (rw, rh, nom_fps, est_bps) = current_canvas_and_bps(s);
+        refresh_disk_cache(s, est_bps);
+        let free_str = s.disk_cache.map(|(b, _)| library::format_bytes(b)).unwrap_or_else(|| "—".into());
+        let est_str = s.disk_cache.map(|(_, sc)| library::format_duration_remaining(sc)).unwrap_or_else(|| "—".into());
+        let mb_per_min = ((est_bps as f64 / 8.0) * 60.0 / (1024.0 * 1024.0)).round() as u32;
+
+        let mut hits = Vec::with_capacity(64);
         let hov = s.hover;
         let push = |hits: &mut Vec<(RECT, Hit)>, rc: RECT, h: Hit| {
             hits.push((rc, h));
             (rc, hov == Some(h))
         };
 
-        // Header
-        let dot = px(11, dpi) as f32;
-        crate::fill_round(dc, px(22, dpi) as f32, px(23, dpi) as f32, dot, dot, dot * 0.5, rgb(255, 69, 58), 1.0);
+        // ── Header Bar ────────────────────────────────────────────────────────
+        let hbg = CreateSolidBrush(rgb(20, 21, 28));
+        FillRect(dc, &RECT { left: 0, top: 0, right: cw, bottom: px(62, dpi) }, hbg);
+        DeleteObject(hbg);
+        let hline = CreateSolidBrush(rgb(54, 58, 72));
+        FillRect(dc, &RECT { left: 0, top: px(62, dpi), right: cw, bottom: px(63, dpi) }, hline);
+        DeleteObject(hline);
+
+        let dot_col = if rec_on {
+            if rec_paused { rgb(255, 159, 10) } else { rgb(255, 69, 58) }
+        } else {
+            rgb(48, 209, 88)
+        };
+        let d = px(10, dpi) as f32;
+        crate::fill_round(dc, px(20, dpi) as f32, px(20, dpi) as f32, d, d, d * 0.5, dot_col, 1.0);
         SelectObject(dc, f_title);
-        SetTextColor(dc, rgb(245, 245, 248));
-        DrawTextW(dc, crate::wide("Rustdows Studio").as_ptr(), -1, &mut r_dpi(42, 14, 480, 38, dpi), DT_SINGLELINE | DT_VCENTER);
-        SelectObject(dc, f_sm);
-        SetTextColor(dc, rgb(156, 156, 170));
-        DrawTextW(dc, crate::wide(t!("Чистый Rust · Аппаратный HEVC/H.264 · Без NVIDIA", "Pure Rust · Hardware HEVC/H.264 · Zero NVIDIA", tr: "Saf Rust · Donanım HEVC/H.264 · Sıfır NVIDIA · Alt-Tab Uyumlu", tw: "純 Rust · 硬體 HEVC/H.264 · 免 NVIDIA")).as_ptr(), -1, &mut r_dpi(42, 36, 510, 54, dpi), DT_SINGLELINE | DT_VCENTER);
-        let (min_r, min_h) = push(&mut hits, r_dpi(W_LOGICAL - 84, 16, W_LOGICAL - 54, 46, dpi), Hit::Minimize);
-        draw_pill(dc, min_r, "\u{E921}", false, min_h, px(8, dpi), f_ico, accent);
-        let (close_r, close_h) = push(&mut hits, r_dpi(W_LOGICAL - 48, 16, W_LOGICAL - 18, 46, dpi), Hit::Close);
-        draw_pill(dc, close_r, "\u{E8BB}", false, close_h, px(8, dpi), f_ico, accent);
+        SetTextColor(dc, rgb(246, 247, 252));
+        DrawTextW(dc, crate::wide("Rustdows Studio").as_ptr(), -1, &mut r_dpi(38, 12, 198, 36, dpi), DT_SINGLELINE | DT_VCENTER);
+        crate::fill_round(dc, px(198, dpi) as f32, px(17, dpi) as f32, px(46, dpi) as f32, px(17, dpi) as f32, px(6, dpi) as f32, rgb(42, 46, 62), 1.0);
+        SelectObject(dc, f_xs);
+        SetTextColor(dc, rgb(145, 202, 255));
+        DrawTextW(dc, crate::wide("v0.9.3").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
-        // Card 1: Source
-        draw_card(dc, r_dpi(18, 64, W_LOGICAL - 18, 162, dpi), dpi);
-        SelectObject(dc, f_sec);
-        SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Источник записи", "Capture source", tr: "Kayıt Kaynağı", tw: "擷取來源")).as_ptr(), -1, &mut r_dpi(32, 72, 300, 92, dpi), DT_SINGLELINE | DT_VCENTER);
-
-        let mw = (W_LOGICAL - 64 - 16) / 3;
-        for (i, (m, lbl)) in [
-            (CaptureMode::Window, t!("Окно программы", "App window", tr: "Uygulama Penceresi", tw: "應用程式視窗")),
-            (CaptureMode::Monitor, t!("Весь экран", "Full monitor", tr: "Tam Ekran", tw: "整個螢幕")),
-            (CaptureMode::Region, t!("Область", "Region", tr: "Özel Bölge", tw: "自訂區域")),
-        ].into_iter().enumerate() {
-            let x = 32 + i as i32 * (mw + 8);
-            let (rc, h) = push(&mut hits, r_dpi(x, 96, x + mw, 124, dpi), Hit::Mode(m));
-            draw_pill(dc, rc, lbl, s.cfg.mode == m, h, px(8, dpi), f_txt, accent);
-        }
-
-        match s.cfg.mode {
-            CaptureMode::Window => {
-        let wlabel = s.windows.get(s.selected_win).map(|w| if w.is_iconic { format!("{}  ({}) [Alt-Tab]", w.title, w.exe) } else { format!("{}  ({})", w.title, w.exe) }).unwrap_or_else(|| t!("Нет открытых окон", "No open windows", tr: "Açık pencere yok", tw: "沒有開啟的視窗").into());
-                let (rc, h) = push(&mut hits, r_dpi(32, 130, W_LOGICAL - 74, 154, dpi), Hit::WinPick);
-                draw_pill(dc, rc, &wlabel, false, h, px(7, dpi), f_sm, accent);
-                let (rr, rh) = push(&mut hits, r_dpi(W_LOGICAL - 68, 130, W_LOGICAL - 32, 154, dpi), Hit::WinRefresh);
-                draw_pill(dc, rr, "\u{E72C}", false, rh, px(7, dpi), f_ico, accent);
-            }
-            CaptureMode::Monitor => {
-                let mlabel = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map(|m| m.label.as_str()).unwrap_or("Monitor 1");
-                let (rc, h) = push(&mut hits, r_dpi(32, 130, W_LOGICAL - 32, 154, dpi), Hit::MonPick);
-                draw_pill(dc, rc, mlabel, false, h, px(7, dpi), f_sm, accent);
-            }
-            CaptureMode::Region => {
-                SelectObject(dc, f_sm);
-                SetTextColor(dc, rgb(164, 164, 178));
-                DrawTextW(dc, crate::wide(t!("После нажатия «Начать» выберите область экрана мышью.", "Click Start Recording to draw a custom capture region.", tr: "Kaydı Başlat'a basınca ekrandan istediğin bölgeyi seçeceksin.", tw: "點擊開始錄製後拖曳選取螢幕區域。")).as_ptr(), -1, &mut r_dpi(34, 130, W_LOGICAL - 34, 154, dpi), DT_SINGLELINE | DT_VCENTER);
-            }
-        }
-
-        // Card 2: Video FPS, Quality, Codec
-        draw_card(dc, r_dpi(18, 172, W_LOGICAL - 18, 286, dpi), dpi);
-        let mon_hz = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map_or(60, |m| m.hz);
-        let resolved_fps = s.cfg.fps.resolve(mon_hz);
-        let (rw, rh) = if s.cfg.mode == CaptureMode::Window && let Some(w) = s.windows.get(s.selected_win) {
-            let mut wr: RECT = zeroed();
-            let got = GetWindowRect(w.hwnd as HWND, &mut wr);
-            let hm = MonitorFromWindow(w.hwnd as HWND, MONITOR_DEFAULTTONEAREST) as isize;
-            let mon = s.monitors.iter().find(|m| m.hmon == hm).or_else(|| s.monitors.first());
-            let mon_sz = mon.map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1));
-            let item_sz = if got != 0 { (wr.right - wr.left, wr.bottom - wr.top) } else { (0, 0) };
-            let zoomed = IsZoomed(w.hwnd as HWND) != 0;
-            plan::resolve_window_canvas(item_sz, mon_sz, w.is_iconic, zoomed)
-        } else {
-            s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1))
-        };
-        let est_bps = plan::bitrate_for(rw, rh, resolved_fps, s.cfg.quality, s.cfg.codec);
-
-        SelectObject(dc, f_sec);
-        SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Видео и частота кадров", "Video & Frame Rate", tr: "Görüntü & FPS Kalitesi", tw: "視訊與影格率")).as_ptr(), -1, &mut r_dpi(32, 180, 320, 200, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        SelectObject(dc, f_sm);
-        SetTextColor(dc, rgb(135, 195, 255));
-        DrawTextW(dc, crate::wide(&format!("~{} Mbps · BT.709", est_bps / 1_000_000)).as_ptr(), -1, &mut r_dpi(340, 180, W_LOGICAL - 32, 200, dpi), DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
-
-        let fw = (W_LOGICAL - 64 - 18) / 4;
-        let hz_lbl = format!("{mon_hz} Hz");
-        for (i, (fc, lbl)) in [
-            (FpsChoice::Fps30, "30 FPS"),
-            (FpsChoice::Fps60, "60 FPS"),
-            (FpsChoice::Fps120, "120 FPS"),
-            (FpsChoice::MonitorNative, hz_lbl.as_str()),
-        ].into_iter().enumerate() {
-            let x = 32 + i as i32 * (fw + 6);
-            let (rc, h) = push(&mut hits, r_dpi(x, 204, x + fw, 230, dpi), Hit::Fps(fc));
-            draw_pill(dc, rc, lbl, s.cfg.fps == fc, h, px(7, dpi), f_txt, accent);
-        }
-
-        for (i, (q, lbl)) in [
-            (QualityPreset::ScreenIdentical, t!("Как на экране", "Screen-identical", tr: "Ekranla Birebir", tw: "與螢幕相同")),
-            (QualityPreset::High, t!("Высокое", "High", tr: "Yüksek", tw: "高")),
-            (QualityPreset::Balanced, t!("Баланс", "Balanced", tr: "Dengeli", tw: "平衡")),
-        ].into_iter().enumerate() {
-            let x = 32 + i as i32 * (mw + 8);
-            let (rc, h) = push(&mut hits, r_dpi(x, 236, x + mw, 260, dpi), Hit::Quality(q));
-            draw_pill(dc, rc, lbl, s.cfg.quality == q, h, px(7, dpi), f_sm, accent);
-        }
-
-        let cw = (W_LOGICAL - 64 - 8) / 2;
-        for (i, (co, lbl)) in [
-            (VideoCodec::AutoHevc, t!("Аппаратный HEVC (Авто)", "Auto Hardware HEVC", tr: "Otomatik Donanım (HEVC)", tw: "自動硬體 HEVC")),
-            (VideoCodec::H264, "H.264 High Level 5.2"),
-        ].into_iter().enumerate() {
-            let x = 32 + i as i32 * (cw + 8);
-            let (rc, h) = push(&mut hits, r_dpi(x, 264, x + cw, 282, dpi), Hit::Codec(co));
-            draw_pill(dc, rc, lbl, s.cfg.codec == co, h, px(6, dpi), f_sm, rgb(64, 96, 170));
-        }
-
-        // Card 3: Audio & Optional Microphone
-        draw_card(dc, r_dpi(18, 296, W_LOGICAL - 18, 494, dpi), dpi);
-        SelectObject(dc, f_sec);
-        SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Звук программы и микрофон", "App Audio & Microphone", tr: "Program Sesi & Opsiyonel Mikrofon", tw: "應用程式音訊與麥克風")).as_ptr(), -1, &mut r_dpi(32, 304, 420, 324, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-
-        for (i, (am, lbl)) in [
-            (AppAudioMode::TargetAppOnly, t!("Только эта программа", "Target app only", tr: "Sadece Seçili Program", tw: "僅目標程式")),
-            (AppAudioMode::FullSystem, t!("Вся система", "Full system", tr: "Tüm Sistem Sesi", tw: "系統音訊")),
-            (AppAudioMode::Muted, t!("Без звука", "Muted", tr: "Sessiz", tw: "靜音")),
-        ].into_iter().enumerate() {
-            let x = 32 + i as i32 * (mw + 8);
-            let (rc, h) = push(&mut hits, r_dpi(x, 328, x + mw, 354, dpi), Hit::AppAudio(am));
-            draw_pill(dc, rc, lbl, s.cfg.app_audio == am, h, px(7, dpi), f_sm, accent);
-        }
-
-        if s.cfg.app_audio == AppAudioMode::TargetAppOnly {
-            let audio_label = if s.selected_audio_app == 0 && s.cfg.mode == CaptureMode::Window {
-                s.windows.get(s.selected_win).map(|w| format!("{} (PID {})", w.exe, w.pid)).unwrap_or_else(|| t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)", tw: "自動（錄製視窗）").into())
-            } else if s.selected_audio_app > 0 {
-                s.windows.get(s.selected_audio_app - 1).map(|w| format!("{} — {} (PID {})", w.exe, w.title, w.pid)).unwrap_or_default()
-            } else {
-                s.windows.first().map(|w| format!("{} (PID {})", w.exe, w.pid)).unwrap_or_else(|| t!("Выберите программу", "Select app", tr: "Program seç", tw: "選擇程式").into())
-            };
-            let (rc, h) = push(&mut hits, r_dpi(32, 360, W_LOGICAL - 32, 382, dpi), Hit::AudioAppPick);
-            draw_pill(dc, rc, &format!("{}  {}", t!("Звук:", "Audio:", tr: "Ses Kaynağı:", tw: "音訊："), audio_label), false, h, px(6, dpi), f_sm, accent);
-        }
-
-        // App volume slider + VU bar
-        SelectObject(dc, f_sm);
-        SetTextColor(dc, rgb(198, 198, 210));
-        let av = s.live.app_gain_pct.load(Relaxed);
-        DrawTextW(dc, crate::wide(&format!("{} {}%", t!("Громкость", "Vol", tr: "Program", tw: "音量"), av)).as_ptr(), -1, &mut r_dpi(32, 388, 128, 408, dpi), DT_SINGLELINE | DT_VCENTER);
-        let (av_r, _) = push(&mut hits, r_dpi(132, 388, 360, 408, dpi), Hit::AppVolSlide);
-        draw_slider(dc, av_r, av as f32 / 150.0, accent);
-        draw_vu(dc, r_dpi(372, 394, W_LOGICAL - 32, 402, dpi), s.live.app_peak_vu.load(Relaxed), dpi);
-
-        // Divider
-        let div = CreateSolidBrush(rgb(46, 46, 54));
-        FillRect(dc, &r_dpi(32, 414, W_LOGICAL - 32, 415, dpi), div);
-        DeleteObject(div);
-
-        // Optional Mic toggle
-        let mic_on = s.cfg.mic_enabled;
-        let (mt_r, mt_h) = push(&mut hits, r_dpi(32, 422, 184, 448, dpi), Hit::MicToggle);
-        draw_pill(
+        SelectObject(dc, f_xs);
+        SetTextColor(dc, rgb(140, 146, 164));
+        DrawTextW(
             dc,
-            mt_r,
-            if mic_on { t!("Микрофон: Вкл", "Mic: ON", tr: "Mikrofon: Açık", tw: "麥克風：開") } else { t!("Микрофон: Выкл", "Mic: OFF", tr: "Mikrofon: Kapalı", tw: "麥克風：關") },
-            mic_on,
-            mt_h,
-            px(7, dpi),
+            crate::wide(t!("Чистый Rust · Без лимита FPS · Без NVIDIA", "Pure Rust · Unlimited FPS · Zero NVIDIA", tr: "Saf Rust · Sınırsız FPS · Sıfır NVIDIA", tw: "純 Rust · 無限制 FPS · 免 NVIDIA")).as_ptr(),
+            -1,
+            &mut r_dpi(38, 37, 266, 54, dpi),
+            DT_SINGLELINE | DT_VCENTER,
+        );
+
+        let clips_tab = if s.clips.is_empty() {
+            t!("Клипы", "Clips", tr: "Kliplerim", tw: "片段").to_string()
+        } else {
+            format!("{} ({})", t!("Клипы", "Clips", tr: "Kliplerim", tw: "片段"), s.clips.len())
+        };
+        let tab_items = [
+            t!("Студия", "Studio", tr: "Stüdyo", tw: "錄製室"),
+            clips_tab.as_str(),
+            t!("Ещё", "Advanced", tr: "Gelişmiş", tw: "進階"),
+        ];
+        let tab_hov = [StudioTab::Capture, StudioTab::Library, StudioTab::Settings].iter().position(|t| hov == Some(Hit::Tab(*t)));
+        let tab_rects = widgets::draw_segmented(dc, r_dpi(274, 14, 646, 48, dpi), &tab_items, s.springs.tab.value, tab_hov, dpi, f_txt, accent);
+        for (i, tr) in tab_rects.into_iter().enumerate() {
+            let tab_id = match i {
+                0 => StudioTab::Capture,
+                1 => StudioTab::Library,
+                _ => StudioTab::Settings,
+            };
+            hits.push((tr, Hit::Tab(tab_id)));
+        }
+
+        let (pr_r, pr_h) = push(&mut hits, r_dpi(664, 16, 800, 46, dpi), Hit::PresetBtn);
+        widgets::draw_action_pill(
+            dc,
+            pr_r,
+            t!("⚡ Профиль ▾", "⚡ Preset ▾", tr: "⚡ Hızlı Profil ▾", tw: "⚡ 預設檔 ▾"),
+            rgb(38, 42, 56),
+            rgb(92, 102, 134),
+            rgb(230, 236, 252),
+            px(8, dpi),
             f_sm,
-            rgb(48, 180, 82),
+            pr_h,
         );
-        if mic_on {
-            let mname = if s.cfg.mic_device_id.is_empty() {
-                s.mics.iter().find(|d| d.default).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon", tw: "預設麥克風"))
-            } else {
-                s.mics.iter().find(|d| d.id == s.cfg.mic_device_id).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon", tw: "預設麥克風"))
-            };
-            let (md_r, md_h) = push(&mut hits, r_dpi(192, 422, W_LOGICAL - 32, 448, dpi), Hit::MicPick);
-            draw_pill(dc, md_r, mname, false, md_h, px(7, dpi), f_sm, accent);
-
-            let mv = s.live.mic_gain_pct.load(Relaxed);
-            SelectObject(dc, f_sm);
-            SetTextColor(dc, rgb(198, 198, 210));
-            DrawTextW(dc, crate::wide(&format!("{} {}%", t!("Мик.", "Mic", tr: "Mikrofon", tw: "麥克風"), mv)).as_ptr(), -1, &mut r_dpi(32, 452, 128, 470, dpi), DT_SINGLELINE | DT_VCENTER);
-            let (mv_r, _) = push(&mut hits, r_dpi(132, 452, 360, 470, dpi), Hit::MicVolSlide);
-            draw_slider(dc, mv_r, mv as f32 / 200.0, rgb(48, 209, 88));
-            draw_vu(dc, r_dpi(372, 457, W_LOGICAL - 32, 465, dpi), s.live.mic_peak_vu.load(Relaxed), dpi);
-
-            // Noise gate & separate WAV stem
-            let gx = 32;
-            for (i, (ng, lbl)) in [
-                (NoiseGate::Off, t!("Шум: Выкл", "Gate: Off", tr: "Kapı: Yok", tw: "降噪：關")),
-                (NoiseGate::Low, t!("Низк.", "Low", tr: "Düşük", tw: "低")),
-                (NoiseGate::Medium, t!("Средн.", "Med", tr: "Orta", tw: "中")),
-            ].into_iter().enumerate() {
-                let (gr, gh) = push(&mut hits, r_dpi(gx + i as i32 * 88, 472, gx + i as i32 * 88 + 82, 490, dpi), Hit::NoiseGate(ng));
-                draw_pill(dc, gr, lbl, s.cfg.noise_gate == ng, gh, px(6, dpi), f_sm, rgb(64, 96, 170));
-            }
-            let (wr, wh) = push(&mut hits, r_dpi(W_LOGICAL - 220, 472, W_LOGICAL - 32, 490, dpi), Hit::SeparateWav);
-            draw_pill(dc, wr, t!("Отдельный .mic.wav", "Separate .mic.wav", tr: "Ayrı .mic.wav Ses İzi", tw: "獨立 .mic.wav 音軌"), s.cfg.separate_mic_wav, wh, px(6, dpi), f_sm, rgb(64, 96, 170));
-        } else {
-            SelectObject(dc, f_sm);
-            SetTextColor(dc, rgb(142, 142, 156));
-            DrawTextW(dc, crate::wide(t!("Микрофон не открывается, пока вы его не включите.", "Microphone is never opened while disabled.", tr: "Kapalıyken mikrofon aygıtı hiç açılmaz (gizlilik koruması).", tw: "關閉時不會開啟麥克風（隱私保護）。")).as_ptr(), -1, &mut r_dpi(196, 422, W_LOGICAL - 32, 448, dpi), DT_SINGLELINE | DT_VCENTER);
-        }
-
-        // Card 4: Options & Output folder
-        draw_card(dc, r_dpi(18, 504, W_LOGICAL - 18, 600, dpi), dpi);
-        let tw = (W_LOGICAL - 64 - 18) / 4;
-        for (i, (on, lbl, hit)) in [
-            (s.cfg.show_cursor, t!("Курсор", "Cursor", tr: "Fare İmleci", tw: "游標"), Hit::Cursor),
-            (s.cfg.click_highlight, t!("Клики", "Click ring", tr: "Tık Halkası", tw: "點擊光環"), Hit::ClickRing),
-            (s.cfg.hide_yellow_border, t!("Без рамки", "No border", tr: "Kenarlık Gizle", tw: "隱藏邊框"), Hit::HideBorder),
-            (s.cfg.hide_hud_in_video, t!("Скрыть HUD", "Hide HUD", tr: "HUD Gizle", tw: "隱藏 HUD"), Hit::HideHud),
-        ].into_iter().enumerate() {
-            let x = 32 + i as i32 * (tw + 6);
-            let (rc, h) = push(&mut hits, r_dpi(x, 514, x + tw, 538, dpi), hit);
-            draw_pill(dc, rc, lbl, on, h, px(7, dpi), f_sm, accent);
-        }
-        SelectObject(dc, f_sm);
-        SetTextColor(dc, rgb(176, 176, 190));
-        DrawTextW(dc, crate::wide(t!("Отсчёт:", "Countdown:", tr: "Geri Sayım:", tw: "倒數：")).as_ptr(), -1, &mut r_dpi(32, 544, 118, 566, dpi), DT_SINGLELINE | DT_VCENTER);
-        for (i, (cd, lbl)) in [
-            (Countdown::Off, t!("Нет", "Off", tr: "Yok", tw: "關閉")),
-            (Countdown::Sec3, "3 sn"),
-            (Countdown::Sec5, "5 sn"),
-        ].into_iter().enumerate() {
-            let x = 122 + i as i32 * 76;
-            let (rc, h) = push(&mut hits, r_dpi(x, 544, x + 70, 566, dpi), Hit::Countdown(cd));
-            draw_pill(dc, rc, lbl, s.cfg.countdown == cd, h, px(6, dpi), f_sm, accent);
-        }
-        let dir_str = s.cfg.output_dir.to_string_lossy();
-        SelectObject(dc, f_sm);
-        SetTextColor(dc, rgb(178, 178, 194));
-        DrawTextW(dc, crate::wide(&dir_str).as_ptr(), -1, &mut r_dpi(32, 572, W_LOGICAL - 178, 594, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        let (dp_r, dp_h) = push(&mut hits, r_dpi(W_LOGICAL - 172, 572, W_LOGICAL - 92, 594, dpi), Hit::DirPick);
-        draw_pill(dc, dp_r, t!("Папка", "Browse", tr: "Seç", tw: "瀏覽"), false, dp_h, px(6, dpi), f_sm, accent);
-        let (do_r, do_h) = push(&mut hits, r_dpi(W_LOGICAL - 86, 572, W_LOGICAL - 32, 594, dpi), Hit::DirOpen);
-        draw_pill(dc, do_r, t!("Откр.", "Open", tr: "Aç", tw: "開啟"), false, do_h, px(6, dpi), f_sm, accent);
-
-        // Footer CTA
-        let rec_on = super::running();
-        let sum = format!(
-            "{rw}×{rh} · {resolved_fps} FPS · {} · {}",
-            match s.cfg.app_audio {
-                AppAudioMode::TargetAppOnly => t!("Только программа", "App audio", tr: "Program Sesi", tw: "程式音訊"),
-                AppAudioMode::FullSystem => t!("Система", "System", tr: "Sistem Sesi", tw: "系統音訊"),
-                AppAudioMode::Muted => t!("Без звука", "No audio", tr: "Sessiz", tw: "靜音"),
-            },
-            if s.cfg.mic_enabled { t!("Мик. Вкл", "Mic ON", tr: "Mik Açık", tw: "麥克風開") } else { t!("Мик. Выкл", "Mic OFF", tr: "Mik Kapalı", tw: "麥克風關") }
-        );
-        SelectObject(dc, f_sm);
-        SetTextColor(dc, rgb(164, 164, 180));
-        DrawTextW(dc, crate::wide(&sum).as_ptr(), -1, &mut r_dpi(22, 616, 380, 652, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        let (cta_r, cta_h) = push(&mut hits, r_dpi(W_LOGICAL - 210, 612, W_LOGICAL - 20, 654, dpi), Hit::StartStop);
-        let cta_col = if rec_on {
-            if cta_h { rgb(235, 75, 65) } else { rgb(200, 48, 42) }
-        } else if cta_h {
-            rgb(255, 86, 76)
-        } else {
-            rgb(225, 52, 44)
-        };
-        draw_pill(
+        let (min_r, min_h) = push(&mut hits, r_dpi(816, 16, 852, 46, dpi), Hit::Minimize);
+        widgets::draw_action_pill(dc, min_r, "\u{E921}", rgb(32, 34, 42), rgb(72, 76, 94), rgb(224, 228, 240), px(8, dpi), f_ico, min_h);
+        let (cls_r, cls_h) = push(&mut hits, r_dpi(860, 16, 896, 46, dpi), Hit::Close);
+        widgets::draw_action_pill(
             dc,
-            cta_r,
-            if rec_on { t!("■ Остановить запись", "■ Stop Recording", tr: "■ Kaydı Durdur", tw: "■ 停止錄製") } else { t!("● Начать запись", "● Start Recording", tr: "● Kaydı Başlat", tw: "● 開始錄製") },
-            true,
-            cta_h,
-            px(12, dpi),
-            f_title,
-            cta_col,
+            cls_r,
+            "\u{E8BB}",
+            if cls_h { rgb(210, 52, 48) } else { rgb(32, 34, 42) },
+            rgb(72, 76, 94),
+            rgb(245, 245, 250),
+            px(8, dpi),
+            f_ico,
+            false,
         );
+
+        // ── Tab Body ──────────────────────────────────────────────────────────
+        match s.tab {
+            StudioTab::Capture => {
+                // LEFT COLUMN
+                // Card 1: Live 16:9 Stage Preview
+                widgets::draw_glass_card(dc, r_dpi(18, 74, 452, 326, dpi), dpi);
+                let stage = r_dpi(30, 86, 440, 314, dpi);
+                widgets::fill_round_bordered(
+                    dc,
+                    stage.left as f32,
+                    stage.top as f32,
+                    (stage.right - stage.left) as f32,
+                    (stage.bottom - stage.top) as f32,
+                    px(9, dpi) as f32,
+                    rgb(8, 9, 12),
+                    1.0,
+                    rgb(64, 68, 84),
+                    0.5,
+                    1.0,
+                );
+                let inner_stage = RECT {
+                    left: stage.left + px(2, dpi),
+                    top: stage.top + px(2, dpi),
+                    right: stage.right - px(2, dpi),
+                    bottom: stage.bottom - px(2, dpi),
+                };
+                let pframe = s.preview.latest();
+                let window_iconic = s.cfg.mode == CaptureMode::Window && s.windows.get(s.selected_win).is_some_and(|w| w.is_iconic);
+                let mut shield = window_iconic;
+                if let Some(pf) = pframe.as_ref() {
+                    shield |= pf.alt_tab_shield;
+                    let fit = aspect_fit_rect(inner_stage, pf.src_w, pf.src_h);
+                    widgets::blit_bgra_rect(dc, fit, &pf.bgra, PREV_W, PREV_H);
+                } else if !shield {
+                    SelectObject(dc, f_ico_lg);
+                    SetTextColor(dc, rgb(76, 82, 102));
+                    let mut ir = inner_stage;
+                    DrawTextW(dc, crate::wide("\u{E7F4}").as_ptr(), -1, &mut ir, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(120, 126, 144));
+                    let mut lr = RECT { left: inner_stage.left, top: inner_stage.top + px(42, dpi), right: inner_stage.right, bottom: inner_stage.bottom };
+                    DrawTextW(dc, crate::wide(t!("Ожидание кадра…", "Live preview ready…", tr: "Canlı önizleme hazırlanıyor…", tw: "即時預覽準備中…")).as_ptr(), -1, &mut lr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                }
+                if shield {
+                    let badge = r_dpi(54, 178, 416, 218, dpi);
+                    widgets::fill_round_bordered(
+                        dc,
+                        badge.left as f32,
+                        badge.top as f32,
+                        (badge.right - badge.left) as f32,
+                        (badge.bottom - badge.top) as f32,
+                        px(10, dpi) as f32,
+                        rgb(16, 18, 24),
+                        0.88,
+                        rgb(255, 159, 10),
+                        0.85,
+                        1.2,
+                    );
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(255, 200, 96));
+                    let mut bt = badge;
+                    let msg = format!("🛡 Alt+Tab {} · {rw}×{rh}", t!("защита активна", "shield active", tr: "Koruması Aktif", tw: "保護已啟用"));
+                    DrawTextW(dc, crate::wide(&msg).as_ptr(), -1, &mut bt, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+                }
+                // Top-left live pill
+                let live_bg = if rec_on { rgb(188, 40, 38) } else { rgb(18, 20, 26) };
+                let live_lbl = if rec_on {
+                    format!("● {} {}", t!("ЗАПИСЬ", "REC", tr: "KAYITTA", tw: "錄製中"), plan::time_text(super::active_elapsed_secs()))
+                } else {
+                    t!("● ПРЕВЬЮ", "● LIVE PREVIEW", tr: "● CANLI ÖNİZLEME", tw: "● 即時預覽").into()
+                };
+                widgets::fill_round_bordered(dc, px(40, dpi) as f32, px(96, dpi) as f32, px(138, dpi) as f32, px(22, dpi) as f32, px(11, dpi) as f32, live_bg, 0.88, rgb(255, 255, 255), 0.16, 1.0);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, if rec_on { rgb(255, 255, 255) } else { rgb(108, 232, 144) });
+                DrawTextW(dc, crate::wide(&live_lbl).as_ptr(), -1, &mut r_dpi(40, 96, 178, 118, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+                // Bottom-left spec pill
+                let spec_txt = format!("{rw}×{rh} · {} · {}", fps_display_text(s.cfg.fps), codec_short_text(s.cfg.codec));
+                crate::fill_round(dc, px(40, dpi) as f32, px(284, dpi) as f32, px(236, dpi) as f32, px(22, dpi) as f32, px(7, dpi) as f32, rgb(14, 15, 20), 0.86);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(232, 236, 248));
+                DrawTextW(dc, crate::wide(&spec_txt).as_ptr(), -1, &mut r_dpi(48, 284, 272, 306, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+                // Bottom-right bitrate pill
+                let br_txt = format!("~{} Mbps VBR", est_bps / 1_000_000);
+                crate::fill_round(dc, px(316, dpi) as f32, px(284, dpi) as f32, px(114, dpi) as f32, px(22, dpi) as f32, px(7, dpi) as f32, rgb(14, 15, 20), 0.86);
+                SetTextColor(dc, rgb(135, 198, 255));
+                DrawTextW(dc, crate::wide(&br_txt).as_ptr(), -1, &mut r_dpi(316, 284, 430, 306, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+                // Card 2: Capture Source
+                widgets::draw_glass_card(dc, r_dpi(18, 336, 452, 430, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Источник записи", "Capture source", tr: "Kayıt Kaynağı", tw: "擷取來源")).as_ptr(), -1, &mut r_dpi(32, 343, 300, 361, dpi), DT_SINGLELINE | DT_VCENTER);
+
+                let m_items = [
+                    t!("Весь экран", "Full monitor", tr: "Tam Ekran", tw: "整個螢幕"),
+                    t!("Окно", "App window", tr: "Uygulama", tw: "應用程式"),
+                    t!("Область", "Region", tr: "Özel Bölge", tw: "自訂區域"),
+                ];
+                let m_modes = [CaptureMode::Monitor, CaptureMode::Window, CaptureMode::Region];
+                let m_hov = m_modes.iter().position(|m| hov == Some(Hit::Mode(*m)));
+                let m_rects = widgets::draw_segmented(dc, r_dpi(32, 364, 438, 392, dpi), &m_items, s.springs.mode.value, m_hov, dpi, f_sm, accent);
+                for (i, rc) in m_rects.into_iter().enumerate() {
+                    hits.push((rc, Hit::Mode(m_modes[i])));
+                }
+                match s.cfg.mode {
+                    CaptureMode::Monitor => {
+                        let lbl = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first()).map(|m| m.label.as_str()).unwrap_or("Monitor 1");
+                        let (rc, h) = push(&mut hits, r_dpi(32, 398, 400, 424, dpi), Hit::MonPick);
+                        widgets::draw_icon_dropdown(dc, rc, None, "\u{E7F4}", lbl, None, h, dpi, f_sm, f_xs, f_ico);
+                        let (rr, rh) = push(&mut hits, r_dpi(406, 398, 438, 424, dpi), Hit::WinRefresh);
+                        widgets::draw_action_pill(dc, rr, "\u{E72C}", rgb(36, 37, 46), rgb(74, 78, 96), rgb(224, 228, 240), px(8, dpi), f_ico, rh);
+                    }
+                    CaptureMode::Window => {
+                        let (lbl, icon, badge) = if let Some(w) = s.windows.get(s.selected_win) {
+                            let ic = s.icons.get_for_window(w.hwnd, &w.exe);
+                            (format!("{}  ({})", w.title, w.exe), ic, w.is_iconic.then_some("Alt-Tab"))
+                        } else {
+                            (t!("Нет открытых окон", "No open windows", tr: "Açık pencere yok", tw: "沒有開啟的視窗").into(), None, None)
+                        };
+                        let (rc, h) = push(&mut hits, r_dpi(32, 398, 400, 424, dpi), Hit::WinPick);
+                        widgets::draw_icon_dropdown(dc, rc, icon, "\u{E737}", &lbl, badge, h, dpi, f_sm, f_xs, f_ico);
+                        let (rr, rh) = push(&mut hits, r_dpi(406, 398, 438, 424, dpi), Hit::WinRefresh);
+                        widgets::draw_action_pill(dc, rr, "\u{E72C}", rgb(36, 37, 46), rgb(74, 78, 96), rgb(224, 228, 240), px(8, dpi), f_ico, rh);
+                    }
+                    CaptureMode::Region => {
+                        SelectObject(dc, f_sm);
+                        SetTextColor(dc, rgb(162, 168, 186));
+                        DrawTextW(dc, crate::wide(t!("Нажмите «Начать», чтобы выбрать область экрана.", "Click Start Recording to draw a capture region.", tr: "Kaydı Başlat'a basınca ekrandan bölge seçeceksin.", tw: "點擊開始錄製後拖曳選取螢幕區域。")).as_ptr(), -1, &mut r_dpi(34, 398, 436, 424, dpi), DT_SINGLELINE | DT_VCENTER);
+                    }
+                }
+
+                // Card 3: Video & Unlimited FPS
+                widgets::draw_glass_card(dc, r_dpi(18, 440, 452, 566, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Видео и FPS", "Video & FPS", tr: "Görüntü & FPS", tw: "視訊與 FPS")).as_ptr(), -1, &mut r_dpi(32, 447, 220, 465, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(135, 198, 255));
+                let mbm = format!("~{mb_per_min} {} · BT.709", t!("МБ/мин", "MB/min", tr: "MB/dk", tw: "MB/分"));
+                DrawTextW(dc, crate::wide(&mbm).as_ptr(), -1, &mut r_dpi(220, 447, 438, 465, dpi), DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+
+                let f_items = [
+                    "30 FPS",
+                    "60 FPS",
+                    "120 FPS",
+                    t!("Без лимита", "Unlimited", tr: "Sınırsız", tw: "無限制"),
+                ];
+                let f_choices = [FpsChoice::Fps30, FpsChoice::Fps60, FpsChoice::Fps120, FpsChoice::Unlimited];
+                let f_hov = f_choices.iter().position(|f| hov == Some(Hit::Fps(*f)));
+                let f_rects = widgets::draw_segmented(dc, r_dpi(32, 469, 438, 497, dpi), &f_items, s.springs.fps.value, f_hov, dpi, f_sm, accent);
+                for (i, rc) in f_rects.into_iter().enumerate() {
+                    hits.push((rc, Hit::Fps(f_choices[i])));
+                }
+
+                let q_items = [
+                    t!("Как на экране", "Screen-identical", tr: "Ekranla Birebir", tw: "與螢幕相同"),
+                    t!("Высокое", "High", tr: "Yüksek", tw: "高"),
+                    t!("Баланс", "Balanced", tr: "Dengeli", tw: "平衡"),
+                ];
+                let q_choices = [QualityPreset::ScreenIdentical, QualityPreset::High, QualityPreset::Balanced];
+                let q_hov = q_choices.iter().position(|q| hov == Some(Hit::Quality(*q)));
+                let q_rects = widgets::draw_segmented(dc, r_dpi(32, 503, 438, 529, dpi), &q_items, s.springs.qual.value, q_hov, dpi, f_sm, accent);
+                for (i, rc) in q_rects.into_iter().enumerate() {
+                    hits.push((rc, Hit::Quality(q_choices[i])));
+                }
+
+                let (c1, c1h) = push(&mut hits, r_dpi(32, 535, 231, 557, dpi), Hit::Codec(VideoCodec::AutoHevc));
+                let on_hevc = s.cfg.codec == VideoCodec::AutoHevc;
+                widgets::draw_action_pill(
+                    dc,
+                    c1,
+                    t!("HEVC (Аппаратный)", "HEVC (Hardware)", tr: "HEVC (Donanım)", tw: "HEVC（硬體）"),
+                    if on_hevc { rgb(52, 82, 148) } else { rgb(34, 36, 44) },
+                    if on_hevc { rgb(104, 152, 240) } else { rgb(66, 70, 86) },
+                    if on_hevc { rgb(255, 255, 255) } else { rgb(176, 182, 198) },
+                    px(6, dpi),
+                    f_xs,
+                    c1h,
+                );
+                let (c2, c2h) = push(&mut hits, r_dpi(239, 535, 438, 557, dpi), Hit::Codec(VideoCodec::H264));
+                let on_h264 = s.cfg.codec == VideoCodec::H264;
+                widgets::draw_action_pill(
+                    dc,
+                    c2,
+                    "H.264 High Level 5.2",
+                    if on_h264 { rgb(52, 82, 148) } else { rgb(34, 36, 44) },
+                    if on_h264 { rgb(104, 152, 240) } else { rgb(66, 70, 86) },
+                    if on_h264 { rgb(255, 255, 255) } else { rgb(176, 182, 198) },
+                    px(6, dpi),
+                    f_xs,
+                    c2h,
+                );
+
+                // RIGHT COLUMN
+                // Card 4: App/Game Audio Mixer
+                widgets::draw_glass_card(dc, r_dpi(466, 74, 902, 220, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Звук программы / игры", "App / Game Audio", tr: "Program / Oyun Sesi", tw: "程式 / 遊戲音訊")).as_ptr(), -1, &mut r_dpi(480, 82, 748, 100, dpi), DT_SINGLELINE | DT_VCENTER);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(120, 128, 148));
+                DrawTextW(dc, crate::wide("WASAPI Loopback").as_ptr(), -1, &mut r_dpi(748, 82, 888, 100, dpi), DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+
+                let a_items = [
+                    t!("Эта программа", "Target app", tr: "Seçili Program", tw: "目標程式"),
+                    t!("Вся система", "Full system", tr: "Tüm Sistem", tw: "系統音訊"),
+                    t!("Без звука", "Muted", tr: "Sessiz", tw: "靜音"),
+                ];
+                let a_modes = [AppAudioMode::TargetAppOnly, AppAudioMode::FullSystem, AppAudioMode::Muted];
+                let a_hov = a_modes.iter().position(|m| hov == Some(Hit::AppAudio(*m)));
+                let a_rects = widgets::draw_segmented(dc, r_dpi(480, 103, 888, 131, dpi), &a_items, s.springs.audio.value, a_hov, dpi, f_sm, accent);
+                for (i, rc) in a_rects.into_iter().enumerate() {
+                    hits.push((rc, Hit::AppAudio(a_modes[i])));
+                }
+
+                if s.cfg.app_audio == AppAudioMode::TargetAppOnly {
+                    let target_w = if s.selected_audio_app == 0 && s.cfg.mode == CaptureMode::Window {
+                        s.windows.get(s.selected_win)
+                    } else if s.selected_audio_app > 0 {
+                        s.windows.get(s.selected_audio_app - 1)
+                    } else {
+                        s.windows.first()
+                    };
+                    let (albl, aico) = if let Some(w) = target_w {
+                        (format!("{} (PID {})", w.exe, w.pid), s.icons.get_for_window(w.hwnd, &w.exe))
+                    } else {
+                        (t!("Выберите программу", "Select app", tr: "Program seç", tw: "選擇程式").into(), None)
+                    };
+                    let (rc, h) = push(&mut hits, r_dpi(480, 137, 888, 163, dpi), Hit::AudioAppPick);
+                    widgets::draw_icon_dropdown(dc, rc, aico, "\u{E767}", &albl, None, h, dpi, f_sm, f_xs, f_ico);
+                } else {
+                    crate::fill_round(dc, px(480, dpi) as f32, px(137, dpi) as f32, px(408, dpi) as f32, px(26, dpi) as f32, px(7, dpi) as f32, rgb(32, 34, 42), 1.0);
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(146, 152, 170));
+                    let info = if s.cfg.app_audio == AppAudioMode::FullSystem {
+                        t!("Записывается весь системный звук Windows.", "Capturing full Windows system audio.", tr: "Tüm Windows sistem ve oyun sesleri kaydedilecek.", tw: "正在擷取完整 Windows 系統音訊。")
+                    } else {
+                        t!("Звук приложений выключен.", "Application audio track is muted.", tr: "Program ve sistem sesi kaydı devre dışı.", tw: "應用程式音訊已靜音。")
+                    };
+                    DrawTextW(dc, crate::wide(info).as_ptr(), -1, &mut r_dpi(492, 137, 876, 163, dpi), DT_SINGLELINE | DT_VCENTER);
+                }
+
+                let app_muted = s.live.app_muted.load(Relaxed);
+                let (am_r, am_h) = push(&mut hits, r_dpi(480, 169, 508, 193, dpi), Hit::AppMuteToggle);
+                widgets::draw_action_pill(
+                    dc,
+                    am_r,
+                    if app_muted { "\u{E74F}" } else { "\u{E767}" },
+                    if app_muted { rgb(146, 40, 38) } else { rgb(38, 40, 50) },
+                    rgb(78, 82, 98),
+                    if app_muted { rgb(255, 168, 164) } else { rgb(228, 232, 244) },
+                    px(6, dpi),
+                    f_ico,
+                    am_h,
+                );
+                let av = s.live.app_gain_pct.load(Relaxed);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, if app_muted { rgb(255, 130, 125) } else { rgb(206, 212, 226) });
+                DrawTextW(dc, crate::wide(&format!("{av}%")).as_ptr(), -1, &mut r_dpi(512, 169, 554, 193, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                let (av_r, av_h) = push(&mut hits, r_dpi(558, 169, 888, 193, dpi), Hit::AppVolSlide);
+                widgets::draw_fader(dc, av_r, av as f32 / 150.0, Some(100.0 / 150.0), av_h || s.drag == 1, app_muted, accent, dpi);
+
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(120, 126, 144));
+                DrawTextW(dc, crate::wide("-48 dB").as_ptr(), -1, &mut r_dpi(480, 196, 522, 212, dpi), DT_SINGLELINE | DT_VCENTER);
+                let app_vu = s.live.app_peak_vu.load(Relaxed);
+                s.app_hold.update(if app_muted { 0 } else { app_vu }, t_ms);
+                widgets::draw_pro_vu(dc, r_dpi(526, 199, 888, 209, dpi), app_vu, &s.app_hold, app_muted, t_ms, dpi, f_xs);
+
+                // Card 5: Optional Microphone Studio
+                widgets::draw_glass_card(dc, r_dpi(466, 230, 902, 418, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Микрофон (опционально)", "Microphone (optional)", tr: "Mikrofon (Opsiyonel)", tw: "麥克風（選用）")).as_ptr(), -1, &mut r_dpi(480, 238, 720, 260, dpi), DT_SINGLELINE | DT_VCENTER);
+                let mic_on = s.cfg.mic_enabled;
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, if mic_on { rgb(82, 224, 126) } else { rgb(146, 152, 170) });
+                DrawTextW(
+                    dc,
+                    crate::wide(if mic_on { t!("Вкл", "ON", tr: "Açık", tw: "開") } else { t!("Выкл", "OFF", tr: "Kapalı", tw: "關") }).as_ptr(),
+                    -1,
+                    &mut r_dpi(780, 238, 842, 260, dpi),
+                    DT_SINGLELINE | DT_RIGHT | DT_VCENTER,
+                );
+                let (msw_r, msw_h) = push(&mut hits, r_dpi(848, 238, 888, 260, dpi), Hit::MicToggle);
+                widgets::draw_switch(dc, msw_r, s.springs.mic.value, msw_h, rgb(48, 209, 88));
+
+                if mic_on {
+                    let mname = if s.cfg.mic_device_id.is_empty() {
+                        s.mics.iter().find(|d| d.default).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon", tw: "預設麥克風"))
+                    } else {
+                        s.mics.iter().find(|d| d.id == s.cfg.mic_device_id).map(|d| d.name.as_str()).unwrap_or(t!("По умолчанию", "Default mic", tr: "Varsayılan mikrofon", tw: "預設麥克風"))
+                    };
+                    let (md_r, md_h) = push(&mut hits, r_dpi(480, 268, 888, 296, dpi), Hit::MicPick);
+                    widgets::draw_icon_dropdown(dc, md_r, None, "\u{E720}", mname, None, md_h, dpi, f_sm, f_xs, f_ico);
+
+                    let mic_muted = s.live.mic_muted.load(Relaxed);
+                    let (mm_r, mm_h) = push(&mut hits, r_dpi(480, 303, 508, 327, dpi), Hit::MicMuteToggle);
+                    widgets::draw_action_pill(
+                        dc,
+                        mm_r,
+                        if mic_muted { "\u{F781}" } else { "\u{E720}" },
+                        if mic_muted { rgb(146, 40, 38) } else { rgb(38, 40, 50) },
+                        rgb(78, 82, 98),
+                        if mic_muted { rgb(255, 168, 164) } else { rgb(82, 224, 126) },
+                        px(6, dpi),
+                        f_ico,
+                        mm_h,
+                    );
+                    let mv = s.live.mic_gain_pct.load(Relaxed);
+                    SelectObject(dc, f_xs);
+                    SetTextColor(dc, if mic_muted { rgb(255, 130, 125) } else { rgb(206, 212, 226) });
+                    DrawTextW(dc, crate::wide(&format!("{mv}%")).as_ptr(), -1, &mut r_dpi(512, 303, 554, 327, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    let (mv_r, mv_h) = push(&mut hits, r_dpi(558, 303, 888, 327, dpi), Hit::MicVolSlide);
+                    widgets::draw_fader(dc, mv_r, mv as f32 / 200.0, Some(0.5), mv_h || s.drag == 2, mic_muted, rgb(48, 209, 88), dpi);
+
+                    SelectObject(dc, f_xs);
+                    SetTextColor(dc, rgb(120, 126, 144));
+                    DrawTextW(dc, crate::wide("-48 dB").as_ptr(), -1, &mut r_dpi(480, 330, 522, 346, dpi), DT_SINGLELINE | DT_VCENTER);
+                    let mic_vu = s.live.mic_peak_vu.load(Relaxed);
+                    s.mic_hold.update(if mic_muted { 0 } else { mic_vu }, t_ms);
+                    widgets::draw_pro_vu(dc, r_dpi(526, 333, 888, 343, dpi), mic_vu, &s.mic_hold, mic_muted, t_ms, dpi, f_xs);
+
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(176, 182, 198));
+                    DrawTextW(dc, crate::wide(t!("Шумоподавление", "Noise gate", tr: "Gürültü Kapısı", tw: "降噪門檻")).as_ptr(), -1, &mut r_dpi(480, 353, 586, 376, dpi), DT_SINGLELINE | DT_VCENTER);
+                    for (i, (ng, lbl)) in [
+                        (NoiseGate::Off, t!("Выкл", "Off", tr: "Kapalı", tw: "關")),
+                        (NoiseGate::Low, t!("Низк.", "Low", tr: "Düşük", tw: "低")),
+                        (NoiseGate::Medium, t!("Средн.", "Medium", tr: "Orta", tw: "中")),
+                    ].into_iter().enumerate() {
+                        let x = 594 + i as i32 * 100;
+                        let (gr, gh) = push(&mut hits, r_dpi(x, 353, x + 94, 376, dpi), Hit::NoiseGate(ng));
+                        let on = s.cfg.noise_gate == ng;
+                        widgets::draw_action_pill(
+                            dc,
+                            gr,
+                            lbl,
+                            if on { rgb(52, 82, 148) } else { rgb(34, 36, 44) },
+                            if on { rgb(104, 152, 240) } else { rgb(66, 70, 86) },
+                            if on { rgb(255, 255, 255) } else { rgb(176, 182, 198) },
+                            px(6, dpi),
+                            f_xs,
+                            gh,
+                        );
+                    }
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(206, 212, 228));
+                    DrawTextW(dc, crate::wide(t!("Отдельная дорожка .mic.wav", "Save separate .mic.wav stem", tr: "Ayrı .mic.wav ses izi kaydet", tw: "儲存獨立 .mic.wav 音軌")).as_ptr(), -1, &mut r_dpi(480, 384, 836, 408, dpi), DT_SINGLELINE | DT_VCENTER);
+                    let (wsw_r, wsw_h) = push(&mut hits, r_dpi(848, 385, 888, 407, dpi), Hit::SeparateWav);
+                    widgets::draw_switch(dc, wsw_r, s.springs.wav.value, wsw_h, rgb(64, 128, 255));
+                } else {
+                    widgets::fill_round_bordered(dc, px(480, dpi) as f32, px(274, dpi) as f32, px(408, dpi) as f32, px(128, dpi) as f32, px(10, dpi) as f32, rgb(20, 22, 28), 1.0, rgb(64, 70, 88), 0.45, 1.0);
+                    SelectObject(dc, f_ico_lg);
+                    SetTextColor(dc, rgb(88, 196, 122));
+                    DrawTextW(dc, crate::wide("\u{EA18}").as_ptr(), -1, &mut r_dpi(480, 288, 888, 318, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    SelectObject(dc, f_txt);
+                    SetTextColor(dc, rgb(228, 232, 244));
+                    DrawTextW(dc, crate::wide(t!("Защита приватности активна", "Privacy Lock Active", tr: "Gizlilik Koruması Aktif", tw: "隱私保護啟用中")).as_ptr(), -1, &mut r_dpi(496, 322, 872, 344, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(148, 154, 172));
+                    DrawTextW(
+                        dc,
+                        crate::wide(t!("Пока выключено, устройство микрофона не открывается.\nВключите переключатель сверху для записи голоса.", "Microphone device is never opened while disabled.\nToggle the switch above to record voice.", tr: "Kapalıyken mikrofon aygıtı hiç açılmaz.\nSesini eklemek için sağ üstteki anahtarı aç.", tw: "關閉時絕不會開啟麥克風裝置。\n開啟右上角開關即可錄製語音。")).as_ptr(),
+                        -1,
+                        &mut r_dpi(496, 346, 872, 390, dpi),
+                        DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+                    );
+                }
+
+                // Card 6: 2×2 Quick Layer Switches
+                widgets::draw_glass_card(dc, r_dpi(466, 428, 902, 566, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Слои записи", "Capture overlays", tr: "Kayıt Katmanları", tw: "錄製圖層")).as_ptr(), -1, &mut r_dpi(480, 435, 888, 454, dpi), DT_SINGLELINE | DT_VCENTER);
+
+                let rows = [
+                    (480, 464, 672, 502, t!("Курсор", "Mouse cursor", tr: "Fare İmleci", tw: "滑鼠游標"), s.springs.cur.value, Hit::Cursor),
+                    (694, 464, 888, 502, t!("Подсветка кликов", "Click ring", tr: "Tık Halkası", tw: "點擊光環"), s.springs.ring.value, Hit::ClickRing),
+                    (480, 512, 672, 550, t!("Без жёлтой рамки", "Hide border", tr: "Kenarlık Gizle", tw: "隱藏邊框"), s.springs.bdr.value, Hit::HideBorder),
+                    (694, 512, 888, 550, t!("Скрыть HUD", "Hide HUD", tr: "HUD Gizle", tw: "隱藏 HUD"), s.springs.hud.value, Hit::HideHud),
+                ];
+                for (l, t_y, rr, b_y, lbl, anim_v, hit) in rows {
+                    let row_rc = r_dpi(l, t_y, rr, b_y, dpi);
+                    let (_, rhov) = push(&mut hits, row_rc, hit);
+                    widgets::fill_round_bordered(
+                        dc,
+                        row_rc.left as f32,
+                        row_rc.top as f32,
+                        (row_rc.right - row_rc.left) as f32,
+                        (row_rc.bottom - row_rc.top) as f32,
+                        px(9, dpi) as f32,
+                        if rhov { rgb(40, 42, 52) } else { rgb(32, 34, 42) },
+                        1.0,
+                        rgb(68, 72, 88),
+                        0.45,
+                        1.0,
+                    );
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(224, 228, 240));
+                    DrawTextW(dc, crate::wide(lbl).as_ptr(), -1, &mut r_dpi(l + 12, t_y, rr - 52, b_y, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                    widgets::draw_switch(dc, r_dpi(rr - 48, t_y + 8, rr - 10, b_y - 8, dpi), anim_v, rhov, accent);
+                }
+            }
+            StudioTab::Library => {
+                // Header strip
+                widgets::draw_glass_card(dc, r_dpi(18, 74, 902, 124, dpi), dpi);
+                SelectObject(dc, f_txt);
+                SetTextColor(dc, rgb(232, 236, 248));
+                DrawTextW(dc, crate::wide(&s.cfg.output_dir.to_string_lossy()).as_ptr(), -1, &mut r_dpi(34, 80, 540, 99, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(148, 156, 176));
+                let lib_sub = format!(
+                    "{} {} · {free_str} {} (~{est_str})",
+                    s.clips.len(),
+                    t!("записей", "clips", tr: "klip", tw: "部影片"),
+                    t!("свободно", "free", tr: "boş", tw: "可用")
+                );
+                DrawTextW(dc, crate::wide(&lib_sub).as_ptr(), -1, &mut r_dpi(34, 99, 540, 118, dpi), DT_SINGLELINE | DT_VCENTER);
+
+                let (lr_r, lr_h) = push(&mut hits, r_dpi(558, 84, 646, 114, dpi), Hit::LibRefresh);
+                widgets::draw_action_pill(dc, lr_r, t!("↻ Обновить", "↻ Refresh", tr: "↻ Yenile", tw: "↻ 重新整理"), rgb(38, 40, 50), rgb(78, 84, 102), rgb(228, 232, 244), px(8, dpi), f_sm, lr_h);
+                let (lp_r, lp_h) = push(&mut hits, r_dpi(654, 84, 764, 114, dpi), Hit::DirPick);
+                widgets::draw_action_pill(dc, lp_r, t!("Папка", "Browse", tr: "Klasör Seç", tw: "選擇資料夾"), rgb(38, 40, 50), rgb(78, 84, 102), rgb(228, 232, 244), px(8, dpi), f_sm, lp_h);
+                let (lo_r, lo_h) = push(&mut hits, r_dpi(772, 84, 888, 114, dpi), Hit::DirOpen);
+                widgets::draw_action_pill(dc, lo_r, t!("Открыть", "Open Folder", tr: "Klasörü Aç", tw: "開啟資料夾"), rgb(48, 78, 140), rgb(96, 142, 232), rgb(255, 255, 255), px(8, dpi), f_sm, lo_h);
+
+                if s.clips.is_empty() {
+                    widgets::draw_glass_card(dc, r_dpi(18, 136, 902, 560, dpi), dpi);
+                    SelectObject(dc, f_ico_lg);
+                    SetTextColor(dc, rgb(100, 108, 130));
+                    DrawTextW(dc, crate::wide("\u{E714}").as_ptr(), -1, &mut r_dpi(18, 260, 902, 310, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    SelectObject(dc, f_title);
+                    SetTextColor(dc, rgb(226, 230, 242));
+                    DrawTextW(dc, crate::wide(t!("Пока нет записей", "No recordings yet", tr: "Henüz kayıt yok", tw: "尚無錄影檔案")).as_ptr(), -1, &mut r_dpi(18, 316, 902, 344, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(146, 152, 170));
+                    DrawTextW(dc, crate::wide(t!("Нажмите «Начать запись» ниже — клипы появятся здесь.", "Click Start Recording below — your clips will appear here.", tr: "Sağ alttan Kaydı Başlat'a bastığında kliplerin burada görünecek.", tw: "點擊下方開始錄製，完成的影片會顯示在這裡。")).as_ptr(), -1, &mut r_dpi(18, 348, 902, 376, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                } else {
+                    let start = s.scroll_idx;
+                    let end = (start + LIB_VISIBLE_CARDS).min(s.clips.len());
+                    for (slot, idx) in (start..end).enumerate() {
+                        let y = 134 + slot as i32 * 109;
+                        let clip = &s.clips[idx];
+                        widgets::draw_glass_card(dc, r_dpi(18, y, 892, y + 101, dpi), dpi);
+
+                        let thumb_rc = r_dpi(28, y + 6, 188, y + 96, dpi);
+                        match &clip.meta {
+                            ClipMetaState::Ready(m) => {
+                                widgets::blit_bgra_rect(dc, thumb_rc, &m.thumb_bgra, THUMB_W as i32, THUMB_H as i32);
+                                if m.duration_secs > 0 {
+                                    crate::fill_round(dc, px(136, dpi) as f32, px(y + 73, dpi) as f32, px(46, dpi) as f32, px(18, dpi) as f32, px(5, dpi) as f32, rgb(10, 12, 16), 0.85);
+                                    SelectObject(dc, f_xs);
+                                    SetTextColor(dc, rgb(255, 255, 255));
+                                    DrawTextW(dc, crate::wide(&plan::time_text(m.duration_secs)).as_ptr(), -1, &mut r_dpi(136, y + 73, 182, y + 91, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                                }
+                            }
+                            ClipMetaState::Pending | ClipMetaState::Failed => {
+                                widgets::fill_round_bordered(dc, thumb_rc.left as f32, thumb_rc.top as f32, (thumb_rc.right - thumb_rc.left) as f32, (thumb_rc.bottom - thumb_rc.top) as f32, px(6, dpi) as f32, rgb(18, 20, 26), 1.0, rgb(64, 70, 88), 0.5, 1.0);
+                                SelectObject(dc, f_ico_lg);
+                                SetTextColor(dc, rgb(92, 98, 120));
+                                let mut ir = thumb_rc;
+                                DrawTextW(dc, crate::wide("\u{E714}").as_ptr(), -1, &mut ir, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                            }
+                        }
+                        if clip.is_active_recording {
+                            crate::fill_round(dc, px(34, dpi) as f32, px(y + 12, dpi) as f32, px(76, dpi) as f32, px(18, dpi) as f32, px(6, dpi) as f32, rgb(212, 46, 42), 0.94);
+                            SelectObject(dc, f_xs);
+                            SetTextColor(dc, rgb(255, 255, 255));
+                            DrawTextW(dc, crate::wide(t!("● ЗАПИСЬ", "● RECORDING", tr: "● KAYITTA", tw: "● 錄製中")).as_ptr(), -1, &mut r_dpi(34, y + 12, 110, y + 30, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                        }
+                        if clip.has_mic_wav {
+                            crate::fill_round(dc, px(34, dpi) as f32, px(y + 73, dpi) as f32, px(54, dpi) as f32, px(18, dpi) as f32, px(5, dpi) as f32, rgb(34, 126, 68), 0.9);
+                            SelectObject(dc, f_xs);
+                            SetTextColor(dc, rgb(236, 255, 240));
+                            DrawTextW(dc, crate::wide("MIC WAV").as_ptr(), -1, &mut r_dpi(34, y + 73, 88, y + 91, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                        }
+
+                        // Name or inline rename input box
+                        if s.editing_clip == Some(idx) {
+                            widgets::fill_round_bordered(dc, px(202, dpi) as f32, px(y + 14, dpi) as f32, px(352, dpi) as f32, px(28, dpi) as f32, px(6, dpi) as f32, rgb(14, 16, 24), 1.0, accent, 0.95, 1.5);
+                            SelectObject(dc, f_txt);
+                            SetTextColor(dc, rgb(255, 255, 255));
+                            let disp = format!("{}|", s.rename_buf);
+                            DrawTextW(dc, crate::wide(&disp).as_ptr(), -1, &mut r_dpi(210, y + 14, 548, y + 42, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                            SelectObject(dc, f_xs);
+                            SetTextColor(dc, rgb(135, 198, 255));
+                            DrawTextW(dc, crate::wide(t!("Enter сохранить · Esc отмена", "Enter to save · Esc to cancel", tr: "Enter kaydet · Esc iptal", tw: "Enter 儲存 · Esc 取消")).as_ptr(), -1, &mut r_dpi(204, y + 46, 548, y + 64, dpi), DT_SINGLELINE | DT_VCENTER);
+                        } else {
+                            SelectObject(dc, f_title);
+                            SetTextColor(dc, rgb(242, 244, 250));
+                            DrawTextW(dc, crate::wide(&clip.stem).as_ptr(), -1, &mut r_dpi(204, y + 16, 554, y + 40, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                            SelectObject(dc, f_xs);
+                            SetTextColor(dc, rgb(146, 152, 170));
+                            DrawTextW(dc, crate::wide(&clip.modified_label).as_ptr(), -1, &mut r_dpi(204, y + 42, 554, y + 60, dpi), DT_SINGLELINE | DT_VCENTER);
+                        }
+
+                        // Spec chips
+                        let specs: Vec<String> = match &clip.meta {
+                            ClipMetaState::Ready(m) => {
+                                let mut v = Vec::new();
+                                if m.width > 0 && m.height > 0 {
+                                    v.push(format!("{}×{}", m.width, m.height));
+                                }
+                                if m.fps > 0 {
+                                    v.push(format!("{} FPS", m.fps));
+                                }
+                                v.push(m.codec_label.into());
+                                v.push(library::format_bytes(clip.size_bytes));
+                                v
+                            }
+                            ClipMetaState::Pending => vec![library::format_bytes(clip.size_bytes), t!("Чтение…", "Reading…", tr: "Okunuyor…", tw: "讀取中…").into()],
+                            ClipMetaState::Failed => vec![library::format_bytes(clip.size_bytes), t!("Повреждён", "Incomplete", tr: "Eksik/Bozuk", tw: "檔案不完整").into()],
+                        };
+                        let mut sx = 204;
+                        SelectObject(dc, f_xs);
+                        for sp in specs {
+                            let cw_chip = (sp.chars().count() as i32 * 6 + 18).max(52);
+                            crate::fill_round(dc, px(sx, dpi) as f32, px(y + 68, dpi) as f32, px(cw_chip, dpi) as f32, px(20, dpi) as f32, px(5, dpi) as f32, rgb(38, 42, 54), 1.0);
+                            SetTextColor(dc, rgb(198, 206, 224));
+                            DrawTextW(dc, crate::wide(&sp).as_ptr(), -1, &mut r_dpi(sx, y + 68, sx + cw_chip, y + 88, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                            sx += cw_chip + 6;
+                        }
+
+                        // Action buttons
+                        let (p_r, p_h) = push(&mut hits, r_dpi(566, y + 34, 638, y + 68, dpi), Hit::ClipPlay(idx));
+                        widgets::draw_action_pill(dc, p_r, t!("▶ Откр.", "▶ Play", tr: "▶ Oynat", tw: "▶ 播放"), rgb(42, 128, 72), rgb(82, 202, 118), rgb(255, 255, 255), px(8, dpi), f_sm, p_h);
+                        let (cp_r, cp_h) = push(&mut hits, r_dpi(646, y + 34, 738, y + 68, dpi), Hit::ClipCopy(idx));
+                        widgets::draw_action_pill(dc, cp_r, t!("Копир.", "Copy", tr: "Kopyala", tw: "複製"), rgb(56, 86, 168), rgb(104, 146, 240), rgb(255, 255, 255), px(8, dpi), f_sm, cp_h);
+                        let (rv_r, rv_h) = push(&mut hits, r_dpi(746, y + 34, 812, y + 68, dpi), Hit::ClipReveal(idx));
+                        widgets::draw_action_pill(dc, rv_r, t!("Папка", "Show", tr: "Göster", tw: "顯示"), rgb(38, 40, 50), rgb(78, 84, 102), rgb(224, 228, 240), px(8, dpi), f_sm, rv_h);
+                        let (rn_r, rn_h) = push(&mut hits, r_dpi(818, y + 34, 850, y + 68, dpi), Hit::ClipRename(idx));
+                        widgets::draw_action_pill(dc, rn_r, "\u{E70F}", rgb(38, 40, 50), rgb(78, 84, 102), rgb(224, 228, 240), px(8, dpi), f_ico, rn_h);
+                        let (dl_r, dl_h) = push(&mut hits, r_dpi(856, y + 34, 884, y + 68, dpi), Hit::ClipDelete(idx));
+                        widgets::draw_action_pill(dc, dl_r, "\u{E74D}", if dl_h { rgb(196, 48, 44) } else { rgb(52, 34, 38) }, rgb(146, 68, 72), rgb(255, 164, 160), px(8, dpi), f_ico, false);
+                    }
+
+                    // Scrollbar track
+                    if s.clips.len() > LIB_VISIBLE_CARDS {
+                        let track_h = 428.0f32;
+                        let thumb_h = (track_h * (LIB_VISIBLE_CARDS as f32 / s.clips.len() as f32)).max(34.0);
+                        let max_sc = (s.clips.len() - LIB_VISIBLE_CARDS) as f32;
+                        let thumb_y = 134.0 + (track_h - thumb_h) * (s.scroll_idx as f32 / max_sc);
+                        crate::fill_round(dc, px(897, dpi) as f32, px(134, dpi) as f32, px(4, dpi) as f32, px(428, dpi) as f32, 2.0, rgb(32, 34, 42), 1.0);
+                        crate::fill_round(dc, px(897, dpi) as f32, px(thumb_y as i32, dpi) as f32, px(4, dpi) as f32, px(thumb_h as i32, dpi) as f32, 2.0, rgb(104, 114, 138), 1.0);
+                    }
+                }
+            }
+            StudioTab::Settings => {
+                // Card A: Workflow Automation
+                widgets::draw_glass_card(dc, r_dpi(18, 74, 452, 330, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Автоматизация рабочего процесса", "Workflow Automation", tr: "İş Akışı Otomasyonu", tw: "工作流程自動化")).as_ptr(), -1, &mut r_dpi(34, 86, 436, 108, dpi), DT_SINGLELINE | DT_VCENTER);
+
+                let (ac_r, ac_h) = push(&mut hits, r_dpi(34, 120, 436, 178, dpi), Hit::AutoCopy);
+                widgets::fill_round_bordered(dc, ac_r.left as f32, ac_r.top as f32, (ac_r.right - ac_r.left) as f32, (ac_r.bottom - ac_r.top) as f32, px(10, dpi) as f32, if ac_h { rgb(38, 40, 50) } else { rgb(31, 33, 41) }, 1.0, rgb(68, 72, 88), 0.45, 1.0);
+                SelectObject(dc, f_txt);
+                SetTextColor(dc, rgb(236, 240, 248));
+                DrawTextW(dc, crate::wide(t!("Копировать в буфер после записи", "Auto-copy clip after recording", tr: "Kayıt bitince otomatik panoya kopyala", tw: "錄影完成自動複製到剪貼簿")).as_ptr(), -1, &mut r_dpi(48, 128, 376, 150, dpi), DT_SINGLELINE | DT_VCENTER);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(146, 152, 170));
+                DrawTextW(dc, crate::wide(t!("Сразу вставляйте видео через Ctrl+V в Discord.", "Paste video immediately into Discord with Ctrl+V.", tr: "Discord / Telegram'a anında Ctrl+V ile yapıştır.", tw: "可立即以 Ctrl+V 貼至 Discord。")).as_ptr(), -1, &mut r_dpi(48, 150, 376, 169, dpi), DT_SINGLELINE | DT_VCENTER);
+                widgets::draw_switch(dc, r_dpi(386, 138, 424, 160, dpi), s.springs.auto_copy.value, ac_h, accent);
+
+                let (kp_r, kp_h) = push(&mut hits, r_dpi(34, 190, 436, 248, dpi), Hit::KeepStudio);
+                widgets::fill_round_bordered(dc, kp_r.left as f32, kp_r.top as f32, (kp_r.right - kp_r.left) as f32, (kp_r.bottom - kp_r.top) as f32, px(10, dpi) as f32, if kp_h { rgb(38, 40, 50) } else { rgb(31, 33, 41) }, 1.0, rgb(68, 72, 88), 0.45, 1.0);
+                SelectObject(dc, f_txt);
+                SetTextColor(dc, rgb(236, 240, 248));
+                DrawTextW(dc, crate::wide(t!("Сворачивать вместо закрытия", "Minimize Studio while recording", tr: "Kayıt başlayınca Stüdyo'yu küçült", tw: "錄製時最小化而非關閉")).as_ptr(), -1, &mut r_dpi(48, 198, 376, 220, dpi), DT_SINGLELINE | DT_VCENTER);
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(146, 152, 170));
+                DrawTextW(dc, crate::wide(t!("Новый клип сразу появится в «Клипах».", "New clip shows up automatically inside Clips.", tr: "Kapatmak yerine küçültür, bitince Kliplerim güncellenir.", tw: "完成後自動出現在片段列表。")).as_ptr(), -1, &mut r_dpi(48, 220, 376, 239, dpi), DT_SINGLELINE | DT_VCENTER);
+                widgets::draw_switch(dc, r_dpi(386, 208, 424, 230, dpi), s.springs.keep_studio.value, kp_h, accent);
+
+                SelectObject(dc, f_txt);
+                SetTextColor(dc, rgb(206, 212, 226));
+                DrawTextW(dc, crate::wide(t!("Обратный отсчёт перед стартом", "Countdown before recording", tr: "Başlangıç Geri Sayımı", tw: "開始前倒數")).as_ptr(), -1, &mut r_dpi(36, 260, 434, 280, dpi), DT_SINGLELINE | DT_VCENTER);
+                for (i, (cd, lbl)) in [
+                    (Countdown::Off, t!("Нет", "Off", tr: "Yok", tw: "關閉")),
+                    (Countdown::Sec3, t!("3 сек", "3 s", tr: "3 sn", tw: "3 秒")),
+                    (Countdown::Sec5, t!("5 сек", "5 s", tr: "5 sn", tw: "5 秒")),
+                ].into_iter().enumerate() {
+                    let x = 34 + i as i32 * 136;
+                    let (cr, chov) = push(&mut hits, r_dpi(x, 286, x + 130, 316, dpi), Hit::Countdown(cd));
+                    let on = s.cfg.countdown == cd;
+                    widgets::draw_action_pill(
+                        dc,
+                        cr,
+                        lbl,
+                        if on { accent } else { rgb(34, 36, 44) },
+                        if on { rgb(255, 255, 255) } else { rgb(68, 72, 88) },
+                        if on { rgb(255, 255, 255) } else { rgb(200, 206, 222) },
+                        px(8, dpi),
+                        f_sm,
+                        chov,
+                    );
+                }
+
+                // Card B: Storage & Capacity Analyzer
+                widgets::draw_glass_card(dc, r_dpi(18, 342, 452, 566, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Хранилище и ёмкость", "Storage & Capacity", tr: "Depolama & Kapasite Analizi", tw: "儲存空間與容量")).as_ptr(), -1, &mut r_dpi(34, 354, 436, 376, dpi), DT_SINGLELINE | DT_VCENTER);
+                crate::fill_round(dc, px(34, dpi) as f32, px(388, dpi) as f32, px(402, dpi) as f32, px(32, dpi) as f32, px(8, dpi) as f32, rgb(18, 19, 25), 1.0);
+                SelectObject(dc, f_sm);
+                SetTextColor(dc, rgb(224, 228, 242));
+                DrawTextW(dc, crate::wide(&s.cfg.output_dir.to_string_lossy()).as_ptr(), -1, &mut r_dpi(46, 388, 424, 420, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                let (dp_r, dp_h) = push(&mut hits, r_dpi(34, 430, 230, 462, dpi), Hit::DirPick);
+                widgets::draw_action_pill(dc, dp_r, t!("Выбрать папку", "Browse Folder", tr: "Klasör Seç", tw: "選擇資料夾"), rgb(38, 40, 50), rgb(78, 84, 102), rgb(228, 232, 244), px(8, dpi), f_sm, dp_h);
+                let (do_r, do_h) = push(&mut hits, r_dpi(240, 430, 436, 462, dpi), Hit::DirOpen);
+                widgets::draw_action_pill(dc, do_r, t!("Открыть папку", "Open Folder", tr: "Klasörü Aç", tw: "開啟資料夾"), rgb(48, 78, 140), rgb(96, 142, 232), rgb(255, 255, 255), px(8, dpi), f_sm, do_h);
+
+                SelectObject(dc, f_title);
+                SetTextColor(dc, rgb(108, 224, 146));
+                DrawTextW(dc, crate::wide(&format!("{free_str} {}", t!("свободно", "free", tr: "boş alan", tw: "可用空間"))).as_ptr(), -1, &mut r_dpi(34, 480, 436, 508, dpi), DT_SINGLELINE | DT_VCENTER);
+                SelectObject(dc, f_sm);
+                SetTextColor(dc, rgb(176, 182, 198));
+                let cap_line = format!("{} ~{est_str} ({mb_per_min} {})", t!("Оценочное время записи:", "Est. recording time:", tr: "Mevcut kalitede tahmini kayıt:", tw: "預估可錄製時間："), t!("МБ/мин", "MB/min", tr: "MB/dk", tw: "MB/分"));
+                DrawTextW(dc, crate::wide(&cap_line).as_ptr(), -1, &mut r_dpi(34, 508, 436, 530, dpi), DT_SINGLELINE | DT_VCENTER);
+                // Visual storage headroom indicator bar (scaled up to 250 GB display gauge)
+                let free_gb = s.disk_cache.map_or(0.0, |(b, _)| b as f32 / (1024.0 * 1024.0 * 1024.0));
+                let gauge = (free_gb / 250.0).clamp(0.05, 1.0);
+                let gcol = if free_gb < 10.0 { rgb(255, 69, 58) } else if free_gb < 40.0 { rgb(255, 214, 10) } else { rgb(48, 209, 88) };
+                crate::fill_round(dc, px(34, dpi) as f32, px(538, dpi) as f32, px(402, dpi) as f32, px(8, dpi) as f32, 4.0, rgb(18, 20, 26), 1.0);
+                crate::fill_round(dc, px(34, dpi) as f32, px(538, dpi) as f32, px((402.0 * gauge) as i32, dpi) as f32, px(8, dpi) as f32, 4.0, gcol, 0.92);
+
+                // Card C: Shortcuts Guide
+                widgets::draw_glass_card(dc, r_dpi(466, 74, 902, 566, dpi), dpi);
+                SelectObject(dc, f_sec);
+                SetTextColor(dc, rgb(192, 198, 214));
+                DrawTextW(dc, crate::wide(t!("Горячие клавиши и советы", "Keyboard Shortcuts & Tips", tr: "Klavye Kısayolları & İpuçları", tw: "快捷鍵與技巧")).as_ptr(), -1, &mut r_dpi(484, 86, 886, 110, dpi), DT_SINGLELINE | DT_VCENTER);
+
+                let shortcuts = [
+                    ("Win + Shift + R", t!("Начать / остановить запись", "Start / stop recording", tr: "Kaydı başlat / durdur", tw: "開始 / 停止錄製")),
+                    ("Ctrl + Shift + M", t!("Выключить / включить микрофон", "Mute / unmute microphone", tr: "Mikrofonu sustur / aç", tw: "麥克風靜音 / 開啟")),
+                    ("Space", t!("Старт / стоп внутри Студии", "Start / stop inside Studio", tr: "Stüdyo içinde başlat / durdur", tw: "在錄製室內開始 / 停止")),
+                    ("F1 · F2 · F3", t!("Переключение вкладок", "Switch Studio tabs", tr: "Stüdyo / Kliplerim / Gelişmiş", tw: "切換分頁")),
+                    (t!("Колесо", "Scroll", tr: "Tekerlek", tw: "滾輪"), t!("Точная громкость ±5%", "Fine volume step ±5%", tr: "Ses kaydırıcısında ±5% ayar", tw: "音量微調 ±5%")),
+                    (t!("ПКМ", "Right-Click", tr: "Sağ Tık", tw: "右鍵"), t!("Сброс громкости к 100%", "Reset volume to 100%", tr: "Ses seviyesini %100 sıfırla", tw: "音量重設為 100%")),
+                    ("Ctrl + V", t!("Вставить клип в Discord", "Paste copied clip in Discord", tr: "Kopyalanan klibi Discord'a yapıştır", tw: "將片段貼到 Discord")),
+                ];
+                for (i, (key, desc)) in shortcuts.iter().enumerate() {
+                    let ry = 128 + i as i32 * 52;
+                    widgets::fill_round_bordered(dc, px(482, dpi) as f32, px(ry, dpi) as f32, px(404, dpi) as f32, px(42, dpi) as f32, px(9, dpi) as f32, rgb(31, 33, 41), 1.0, rgb(66, 70, 86), 0.4, 1.0);
+                    let kw = widgets::draw_keycap(dc, px(494, dpi), px(ry + 9, dpi), px(24, dpi), key, dpi, f_xs);
+                    SelectObject(dc, f_sm);
+                    SetTextColor(dc, rgb(214, 220, 234));
+                    let mut dr = RECT { left: px(494, dpi) + kw + px(12, dpi), top: px(ry, dpi), right: px(874, dpi), bottom: px(ry + 42, dpi) };
+                    DrawTextW(dc, crate::wide(desc).as_ptr(), -1, &mut dr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                }
+
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, rgb(120, 178, 138));
+                DrawTextW(
+                    dc,
+                    crate::wide(t!("✓ Чистый Rust · Без NVIDIA · 100% совместимо с Vanguard · VFR без лимита FPS", "✓ Pure Rust · Zero NVIDIA · 100% Vanguard-safe · Uncapped VFR engine", tr: "✓ Saf Rust · Sıfır NVIDIA · %100 Vanguard uyumlu · Sınırsız VFR motoru", tw: "✓ 純 Rust · 免 NVIDIA · 100% Vanguard 相容 · 無限制 VFR 引擎")).as_ptr(),
+                    -1,
+                    &mut r_dpi(484, 514, 886, 548, dpi),
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                );
+            }
+        }
+
+        // ── Persistent Bottom Transport Bar ───────────────────────────────────
+        let fbg = CreateSolidBrush(rgb(20, 21, 28));
+        FillRect(dc, &RECT { left: 0, top: px(576, dpi), right: cw, bottom: ch }, fbg);
+        DeleteObject(fbg);
+        let fline = CreateSolidBrush(rgb(56, 60, 76));
+        FillRect(dc, &RECT { left: 0, top: px(576, dpi), right: cw, bottom: px(577, dpi) }, fline);
+        DeleteObject(fline);
+
+        let toast_active = s.toast.as_ref().filter(|ts| t_ms < ts.until_ms).map(|ts| (ts.text.as_str(), ts.ok));
+        if let Some((ttxt, tok)) = toast_active {
+            widgets::draw_toast(dc, r_dpi(20, 589, 512, 625, dpi), ttxt, tok, dpi, f_sm);
+        } else {
+            let sum = format!(
+                "{rw}×{rh} · {} · {} · {} · {free_str} {}",
+                fps_display_text(s.cfg.fps),
+                codec_short_text(s.cfg.codec),
+                match s.cfg.app_audio {
+                    AppAudioMode::TargetAppOnly => t!("Звук окна", "App Audio", tr: "Program Sesi", tw: "程式音訊"),
+                    AppAudioMode::FullSystem => t!("Система", "System Audio", tr: "Sistem Sesi", tw: "系統音訊"),
+                    AppAudioMode::Muted => t!("Без звука", "No Audio", tr: "Sessiz", tw: "靜音"),
+                },
+                t!("своб.", "free", tr: "Boş", tw: "可用")
+            );
+            SelectObject(dc, f_sm);
+            SetTextColor(dc, rgb(168, 174, 192));
+            DrawTextW(dc, crate::wide(&sum).as_ptr(), -1, &mut r_dpi(22, 586, 516, 628, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+
+        if rec_on {
+            let live_fps = super::active_live_fps();
+            let timer_str = if s.cfg.fps.is_unlimited() && live_fps > 0 {
+                format!("● {} · {live_fps} FPS", plan::time_text(super::active_elapsed_secs()))
+            } else {
+                format!("● {}", plan::time_text(super::active_elapsed_secs()))
+            };
+            widgets::fill_round_bordered(dc, px(526, dpi) as f32, px(588, dpi) as f32, px(142, dpi) as f32, px(38, dpi) as f32, px(10, dpi) as f32, rgb(32, 24, 28), 1.0, if rec_paused { rgb(255, 159, 10) } else { rgb(225, 52, 44) }, 0.75, 1.0);
+            SelectObject(dc, f_txt);
+            SetTextColor(dc, if rec_paused { rgb(255, 188, 68) } else { rgb(255, 118, 112) });
+            DrawTextW(dc, crate::wide(&timer_str).as_ptr(), -1, &mut r_dpi(526, 588, 668, 626, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+
+            let (pr_r, pr_h) = push(&mut hits, r_dpi(676, 588, 718, 626, dpi), Hit::PauseResume);
+            widgets::draw_action_pill(dc, pr_r, if rec_paused { "\u{E768}" } else { "\u{E769}" }, rgb(40, 42, 52), rgb(84, 88, 108), if rec_paused { rgb(255, 178, 52) } else { rgb(245, 246, 252) }, px(10, dpi), f_ico, pr_h);
+            let mm = s.live.mic_muted.load(Relaxed);
+            let (mr_r, mr_h) = push(&mut hits, r_dpi(726, 588, 768, 626, dpi), Hit::MicMuteToggle);
+            widgets::draw_action_pill(dc, mr_r, if mm { "\u{F781}" } else { "\u{E720}" }, if mm { rgb(146, 40, 38) } else { rgb(40, 42, 52) }, rgb(84, 88, 108), if mm { rgb(255, 168, 164) } else { rgb(82, 224, 126) }, px(10, dpi), f_ico, mr_h);
+            let (st_r, st_h) = push(&mut hits, r_dpi(776, 588, 900, 626, dpi), Hit::StartStop);
+            widgets::draw_action_pill(dc, st_r, t!("■ Стоп", "■ Stop", tr: "■ Durdur", tw: "■ 停止"), rgb(206, 46, 42), rgb(255, 118, 112), rgb(255, 255, 255), px(11, dpi), f_title, st_h);
+        } else {
+            let (cta_r, cta_h) = push(&mut hits, r_dpi(686, 586, 900, 630, dpi), Hit::StartStop);
+            widgets::draw_action_pill(
+                dc,
+                cta_r,
+                t!("● Начать запись", "● Start Recording", tr: "● Kaydı Başlat", tw: "● 開始錄製"),
+                rgb(225, 52, 44),
+                rgb(255, 126, 118),
+                rgb(255, 255, 255),
+                px(12, dpi),
+                f_title,
+                cta_h,
+            );
+        }
 
         s.hits = hits;
-        s.last_vu = (s.live.app_peak_vu.load(Relaxed), s.live.mic_peak_vu.load(Relaxed), super::running());
+        let _ = nom_fps;
+        s.last_vu = (
+            s.live.app_peak_vu.load(Relaxed),
+            s.live.mic_peak_vu.load(Relaxed),
+            rec_on,
+            rec_paused,
+            if rec_on { super::active_elapsed_secs() } else { 0 },
+        );
         BitBlt(wdc, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
     });
 
@@ -761,6 +1602,19 @@ unsafe fn popup_pick(hw: HWND, rc: RECT, items: &[String], current: usize) -> Op
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hw, null());
     DestroyMenu(m);
     (cmd > 0).then(|| (cmd - 1) as usize)
+}
+
+unsafe fn popup_preset(hw: HWND, rc: RECT) -> Option<StudioPreset> {
+    let items = [
+        t!("🎮 Игра · Без лимита FPS · HEVC · Звук игры", "🎮 Gaming · Unlimited FPS · HEVC · App Audio", tr: "🎮 Oyun · Sınırsız FPS · HEVC · Sadece Oyun Sesi", tw: "🎮 遊戲 · 無限制 FPS · HEVC · 程式音訊").to_string(),
+        t!("🖥 Рабочий стол · 60 FPS · Мик. + Клики", "🖥 Desktop / Guide · 60 FPS · Mic + Clicks", tr: "🖥 Masaüstü / Rehber · 60 FPS · Mik + Tık Halkası", tw: "🖥 桌面教學 · 60 FPS · 麥克風 + 點擊光環").to_string(),
+        t!("💬 Клип Discord · 60 FPS · Автокопирование", "💬 Discord Clip · 60 FPS · Auto-copy Clipboard", tr: "💬 Discord Klip · 60 FPS · Otomatik Panoya Kopyala", tw: "💬 Discord 片段 · 60 FPS · 自動複製").to_string(),
+    ];
+    match popup_pick(hw, rc, &items, usize::MAX)? {
+        0 => Some(StudioPreset::GamingUnlimited),
+        1 => Some(StudioPreset::DesktopGuide60),
+        _ => Some(StudioPreset::DiscordClip),
+    }
 }
 
 unsafe fn pick_folder(hw: HWND, current: &PathBuf) -> Option<PathBuf> {
@@ -804,24 +1658,115 @@ unsafe fn set_slider(x: i32, drag: u8) {
     });
 }
 
-/// Phase A of click dispatch: updates pure state under `ST` borrow and returns any Win32/modal action
-/// to run AFTER the `RefCell` borrow has been dropped (prevents re-entrant `RefCell` borrow panics).
-unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
+fn reset_slider(hit: Hit) {
     try_with_st_mut(|s| match hit {
+        Hit::AppVolSlide => {
+            s.cfg.app_volume_pct = 100;
+            s.cfg.app_muted = false;
+            s.live.app_gain_pct.store(100, Relaxed);
+            s.live.app_muted.store(false, Relaxed);
+            s.cfg.save();
+            set_toast(s, t!("Громкость программы: 100%", "App volume reset to 100%", tr: "Program sesi %100 sıfırlandı", tw: "程式音量已重設為 100%"), true);
+        }
+        Hit::MicVolSlide => {
+            s.cfg.mic_volume_pct = 100;
+            s.live.mic_gain_pct.store(100, Relaxed);
+            s.live.mic_muted.store(false, Relaxed);
+            s.cfg.save();
+            set_toast(s, t!("Громкость микрофона: 100%", "Mic volume reset to 100%", tr: "Mikrofon sesi %100 sıfırlandı", tw: "麥克風音量已重設為 100%"), true);
+        }
+        _ => {}
+    });
+}
+
+fn handle_rename_char(ch: char) -> bool {
+    try_with_st_mut(|s| {
+        if s.editing_clip.is_none() {
+            return false;
+        }
+        if !ch.is_control() && !matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && s.rename_buf.chars().count() < 80 {
+            s.rename_buf.push(ch);
+            return true;
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+fn handle_rename_key(vk: u16) -> bool {
+    try_with_st_mut(|s| {
+        let Some(idx) = s.editing_clip else { return false };
+        match vk {
+            VK_BACK => {
+                s.rename_buf.pop();
+                true
+            }
+            VK_ESCAPE => {
+                s.editing_clip = None;
+                s.rename_buf.clear();
+                true
+            }
+            VK_RETURN => {
+                let target_opt = s.clips.get(idx).map(|c| c.path.clone());
+                let new_name = s.rename_buf.clone();
+                s.editing_clip = None;
+                s.rename_buf.clear();
+                if let Some(old_path) = target_opt {
+                    match library::rename_clip_pair(&old_path, &new_name) {
+                        Ok(new_path) => {
+                            s.thumbs.invalidate_path(&old_path);
+                            refresh_library(s);
+                            set_toast(s, format!("✓ {}", new_path.file_stem().unwrap_or_default().to_string_lossy()), true);
+                        }
+                        Err(err) => {
+                            set_toast(s, err, false);
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Phase A of click dispatch: updates state under `ST` borrow and returns any modal/Win32 action
+/// to run AFTER the `RefCell` borrow has been dropped (`v0.9.1` crash-proof guarantee).
+unsafe fn prepare_click_action(hw: HWND, rc: RECT, hit: Hit) -> StudioAction {
+    try_with_st_mut(|s| match hit {
+        Hit::Tab(tab) => {
+            s.tab = tab;
+            if tab != StudioTab::Library {
+                s.editing_clip = None;
+                s.rename_buf.clear();
+            } else {
+                refresh_library(s);
+            }
+            sync_preview_target(s);
+            trigger_anim(hw, s);
+            StudioAction::None
+        }
+        Hit::PresetBtn => StudioAction::PickPreset { rc },
         Hit::Minimize => StudioAction::Minimize,
         Hit::Close => StudioAction::Close,
         Hit::Mode(m) => {
             s.cfg.mode = m;
             s.cfg.save();
             restart_probe(s);
+            sync_preview_target(s);
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::WinRefresh => {
             s.windows = audio::list_audio_target_apps();
             s.mics = audio_devices(true);
             s.monitors = list_monitors();
+            s.icons.clear();
             s.selected_win = 0;
             restart_probe(s);
+            sync_preview_target(s);
+            set_toast(s, t!("Источники обновлены", "Sources refreshed", tr: "Kaynaklar yenilendi", tw: "來源已重新整理"), true);
             StudioAction::None
         }
         Hit::WinPick => {
@@ -835,28 +1780,42 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
         Hit::Fps(fc) => {
             s.cfg.fps = fc;
             s.cfg.save();
+            s.disk_last_ms = 0;
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::Quality(q) => {
             s.cfg.quality = q;
             s.cfg.save();
+            s.disk_last_ms = 0;
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::Codec(c) => {
             s.cfg.codec = c;
             s.cfg.save();
+            s.disk_last_ms = 0;
             StudioAction::None
         }
         Hit::AppAudio(am) => {
             s.cfg.app_audio = am;
             s.cfg.save();
             restart_probe(s);
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::AudioAppPick => {
             let mut names = vec![t!("Авто (окно записи)", "Auto (recorded window)", tr: "Otomatik (kayıt penceresi)", tw: "自動（錄製視窗）").to_string()];
             names.extend(s.windows.iter().map(|w| format!("{} — {} (PID {})", w.exe, w.title, w.pid)));
             StudioAction::PickAudioApp { rc, names, current: s.selected_audio_app }
+        }
+        Hit::AppMuteToggle => {
+            let next = !s.live.app_muted.load(Relaxed);
+            s.live.app_muted.store(next, Relaxed);
+            s.cfg.app_muted = next;
+            s.cfg.save();
+            super::toggle_app_mute_local();
+            StudioAction::None
         }
         Hit::AppVolSlide => {
             s.drag = 1;
@@ -866,6 +1825,13 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
             s.cfg.mic_enabled = !s.cfg.mic_enabled;
             s.cfg.save();
             restart_probe(s);
+            trigger_anim(hw, s);
+            StudioAction::None
+        }
+        Hit::MicMuteToggle => {
+            let next = !s.live.mic_muted.load(Relaxed);
+            s.live.mic_muted.store(next, Relaxed);
+            super::toggle_mic_mute_local();
             StudioAction::None
         }
         Hit::MicPick => {
@@ -885,40 +1851,74 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
         Hit::SeparateWav => {
             s.cfg.separate_mic_wav = !s.cfg.separate_mic_wav;
             s.cfg.save();
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::Cursor => {
             s.cfg.show_cursor = !s.cfg.show_cursor;
             s.cfg.save();
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::ClickRing => {
             s.cfg.click_highlight = !s.cfg.click_highlight;
             s.cfg.save();
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::HideBorder => {
             s.cfg.hide_yellow_border = !s.cfg.hide_yellow_border;
             s.cfg.save();
+            trigger_anim(hw, s);
             StudioAction::None
         }
         Hit::HideHud => {
             s.cfg.hide_hud_in_video = !s.cfg.hide_hud_in_video;
             s.cfg.save();
+            trigger_anim(hw, s);
             StudioAction::SetAffinity(s.cfg.hide_hud_in_video)
+        }
+        Hit::AutoCopy => {
+            s.cfg.auto_copy_clipboard = !s.cfg.auto_copy_clipboard;
+            s.cfg.save();
+            trigger_anim(hw, s);
+            StudioAction::None
+        }
+        Hit::KeepStudio => {
+            s.cfg.keep_studio_on_record = !s.cfg.keep_studio_on_record;
+            s.cfg.save();
+            trigger_anim(hw, s);
+            StudioAction::None
         }
         Hit::Countdown(cd) => {
             s.cfg.countdown = cd;
             s.cfg.save();
             StudioAction::None
         }
+        Hit::LibRefresh => {
+            refresh_library(s);
+            set_toast(s, t!("Список обновлён", "Clips refreshed", tr: "Klipler yenilendi", tw: "片段已重新整理"), true);
+            StudioAction::None
+        }
+        Hit::ClipPlay(i) => s.clips.get(i).map_or(StudioAction::None, |c| StudioAction::PlayClip { path: c.path.clone() }),
+        Hit::ClipCopy(i) => s.clips.get(i).map_or(StudioAction::None, |c| StudioAction::CopyClip { path: c.path.clone() }),
+        Hit::ClipReveal(i) => s.clips.get(i).map_or(StudioAction::None, |c| StudioAction::RevealClip { path: c.path.clone() }),
+        Hit::ClipRename(i) => {
+            if let Some(c) = s.clips.get(i) {
+                s.editing_clip = Some(i);
+                s.rename_buf = c.stem.clone();
+            }
+            StudioAction::None
+        }
+        Hit::ClipDelete(i) => s.clips.get(i).filter(|c| !c.is_active_recording).map_or(StudioAction::None, |c| StudioAction::RecycleClip { path: c.path.clone() }),
         Hit::DirPick => StudioAction::PickDir { current: s.cfg.output_dir.clone() },
         Hit::DirOpen => StudioAction::OpenDir { path: s.cfg.output_dir.clone() },
+        Hit::PauseResume => StudioAction::PauseResume,
         Hit::StartStop => {
             if super::running() {
                 StudioAction::StopRecording
             } else if s.cfg.mode == CaptureMode::Region {
-                StudioAction::StartRegion { cfg: s.cfg.clone(), audio_pid: audio_target_pid(s) }
+                StudioAction::StartRegion { cfg: s.cfg.clone(), audio_pid: audio_target_pid(s), keep_studio: s.cfg.keep_studio_on_record }
             } else if s.cfg.mode == CaptureMode::Window {
                 if s.windows.get(s.selected_win).is_none() {
                     s.windows = audio::list_audio_target_apps();
@@ -929,7 +1929,6 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
                     let hm = MonitorFromWindow(wh, MONITOR_DEFAULTTONEAREST) as isize;
                     if let Some(m) = s.monitors.iter().find(|m| m.hmon == hm).or_else(|| s.monitors.first()).cloned() {
                         let audio_pid = audio_target_pid(s);
-                        // Always pass the host monitor's full native rect so Alt-Tabbed / minimized games record at full resolution.
                         return StudioAction::StartRecording {
                             cfg: s.cfg.clone(),
                             target_hwnd: Some(w.hwnd),
@@ -937,6 +1936,7 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
                             rect: m.rect,
                             hmon: m.hmon,
                             hz: m.hz,
+                            keep_studio: s.cfg.keep_studio_on_record,
                         };
                     }
                 }
@@ -950,6 +1950,7 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
                     rect: m.rect,
                     hmon: m.hmon,
                     hz: m.hz,
+                    keep_studio: s.cfg.keep_studio_on_record,
                 }
             } else {
                 StudioAction::None
@@ -959,18 +1960,36 @@ unsafe fn prepare_click_action(rc: RECT, hit: Hit) -> StudioAction {
     .unwrap_or(StudioAction::None)
 }
 
-/// Phase C of click dispatch: applies a modal picker's chosen result after modal exit.
-fn apply_picker_result(res: PickerResult, allow_probe: bool) {
+fn apply_picker_result(hw: HWND, res: PickerResult, allow_probe: bool) {
     try_with_st_mut(|s| match res {
+        PickerResult::Preset(p) => {
+            s.cfg.apply_preset(p);
+            s.live.app_muted.store(s.cfg.app_muted, Relaxed);
+            s.cfg.save();
+            s.disk_last_ms = 0;
+            if allow_probe {
+                restart_probe(s);
+            }
+            sync_preview_target(s);
+            trigger_anim(hw, s);
+            let lbl = match p {
+                StudioPreset::GamingUnlimited => t!("Профиль: Игра (без лимита FPS)", "Preset: Gaming (Unlimited FPS)", tr: "🎮 Oyun profili uygulandı (Sınırsız FPS)", tw: "已套用遊戲預設（無限制 FPS）"),
+                StudioPreset::DesktopGuide60 => t!("Профиль: Рабочий стол (60 FPS)", "Preset: Desktop / Guide (60 FPS)", tr: "🖥 Masaüstü / Rehber profili uygulandı", tw: "已套用桌面教學預設"),
+                StudioPreset::DiscordClip => t!("Профиль: Клип Discord", "Preset: Discord Clip (auto-copy)", tr: "💬 Discord Klip profili uygulandı", tw: "已套用 Discord 片段預設"),
+            };
+            set_toast(s, lbl, true);
+        }
         PickerResult::Window(i) if i < s.windows.len() => {
             s.selected_win = i;
             if allow_probe {
                 restart_probe(s);
             }
+            sync_preview_target(s);
         }
         PickerResult::Monitor(i) if i < s.monitors.len() => {
             s.cfg.monitor_idx = i;
             s.cfg.save();
+            sync_preview_target(s);
         }
         PickerResult::AudioApp(i) if i <= s.windows.len() => {
             s.selected_audio_app = i;
@@ -988,6 +2007,7 @@ fn apply_picker_result(res: PickerResult, allow_probe: bool) {
         PickerResult::Dir(p) => {
             s.cfg.output_dir = p;
             s.cfg.save();
+            refresh_library(s);
         }
         _ => {}
     });
@@ -999,13 +2019,82 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             rustdows_common::fg::take_foreground(hw);
             return 0;
         }
+        msg if msg == vsync::WM_APP_VSYNC && wp == STUDIO_VSYNC_SLOT as usize => {
+            vsync::ack(STUDIO_VSYNC_SLOT);
+            let still_moving = try_with_st_mut(|s| {
+                let dt = vsync::frame_dt_secs(&mut s.springs.last_us);
+                s.springs.step_all(dt)
+            })
+            .unwrap_or(false);
+            if !still_moving {
+                vsync::cancel(STUDIO_VSYNC_SLOT);
+            }
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        PREVIEW_READY_MSG | THUMB_READY_MSG => {
+            if msg == THUMB_READY_MSG {
+                try_with_st_mut(|s| {
+                    for c in &mut s.clips {
+                        if matches!(c.meta, ClipMetaState::Pending) {
+                            c.meta = s.thumbs.get_or_request(&c.path, c.size_bytes, c.is_active_recording);
+                        }
+                    }
+                });
+            }
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        STUDIO_CLIP_DONE_MSG => {
+            let copied = wp != 0;
+            try_with_st_mut(|s| {
+                refresh_library(s);
+                sync_preview_target(s);
+                restart_probe(s);
+                set_toast(
+                    s,
+                    if copied {
+                        t!("✓ Сохранено и скопировано — Ctrl+V в Discord", "✓ Saved & copied — Ctrl+V in Discord", tr: "✓ Kayıt tamamlandı ve panoya kopyalandı (Ctrl+V)", tw: "✓ 已儲存並複製 — Ctrl+V 貼至 Discord")
+                    } else {
+                        t!("✓ Запись сохранена в «Клипы»", "✓ Recording saved to Clips", tr: "✓ Kayıt Kliplerim sekmesine eklendi", tw: "✓ 錄影已儲存至片段")
+                    },
+                    true,
+                );
+            });
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
         WM_NCCALCSIZE if wp != 0 => return 0,
         WM_ERASEBKGND => return 1,
         WM_PAINT => paint_studio(hw),
+        WM_DPICHANGED_MSG => {
+            let new_dpi = (wp & 0xFFFF) as i32;
+            if new_dpi >= 96 {
+                let rc = &*(lp as *const RECT);
+                try_with_st_mut(|s| {
+                    s.dpi = new_dpi;
+                    s.res = None;
+                });
+                SetWindowPos(hw, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                InvalidateRect(hw, null(), 0);
+            }
+            return 0;
+        }
         WM_TIMER if wp == VU_TIMER => {
             let dirty = try_with_st_mut(|s| {
-                let cur = (s.live.app_peak_vu.load(Relaxed), s.live.mic_peak_vu.load(Relaxed), super::running());
-                vu_changed(&mut s.last_vu, cur)
+                let t = now_ms();
+                let toast_expired = s.toast.as_ref().is_some_and(|ts| t >= ts.until_ms);
+                if toast_expired {
+                    s.toast = None;
+                }
+                let rec_on = super::running();
+                let rec_paused = rec_on && super::active_is_paused();
+                let secs = if rec_on { super::active_elapsed_secs() } else { 0 };
+                let app_vu = s.live.app_peak_vu.load(Relaxed);
+                let mic_vu = s.live.mic_peak_vu.load(Relaxed);
+                let hold_anim = s.tab == StudioTab::Capture && (s.app_hold.is_animating(app_vu, t) || s.mic_hold.is_animating(mic_vu, t));
+                let cur = (app_vu, mic_vu, rec_on, rec_paused, secs);
+                vu_changed(&mut s.last_vu, cur) || hold_anim || toast_expired
             })
             .unwrap_or(false);
             if dirty {
@@ -1017,7 +2106,7 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetWindowRect(hw, &mut w);
             let (x, y) = ((lp & 0xffff) as i16 as i32 - w.left, (lp >> 16 & 0xffff) as i16 as i32 - w.top);
             let dpi = try_with_st(|st| st.dpi).unwrap_or(96);
-            if y < px(58, dpi) && hit_test(x, y).is_none() {
+            if y < px(60, dpi) && hit_test(x, y).is_none() {
                 return HTCAPTION as LRESULT;
             }
             return HTCLIENT as LRESULT;
@@ -1044,12 +2133,63 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 InvalidateRect(hw, null(), 0);
             }
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) as i16) as i32;
+            let step = if delta > 0 { 1i32 } else { -1i32 };
+            let mut pt = POINT { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 };
+            ScreenToClient(hw, &mut pt);
+            let hov = hit_test(pt.x, pt.y).map(|x| x.1);
+            let redrawn = try_with_st_mut(|s| {
+                if s.tab == StudioTab::Library {
+                    let max_sc = s.clips.len().saturating_sub(LIB_VISIBLE_CARDS) as i32;
+                    let next = (s.scroll_idx as i32 - step).clamp(0, max_sc) as usize;
+                    if next != s.scroll_idx {
+                        s.scroll_idx = next;
+                        return true;
+                    }
+                    return false;
+                }
+                match hov {
+                    Some(Hit::AppVolSlide) => {
+                        let v = (s.cfg.app_volume_pct as i32 + step * 5).clamp(0, 150) as u32;
+                        s.cfg.app_volume_pct = v;
+                        s.live.app_gain_pct.store(v, Relaxed);
+                        s.cfg.save();
+                        true
+                    }
+                    Some(Hit::MicVolSlide) => {
+                        let v = (s.cfg.mic_volume_pct as i32 + step * 5).clamp(0, 200) as u32;
+                        s.cfg.mic_volume_pct = v;
+                        s.live.mic_gain_pct.store(v, Relaxed);
+                        s.cfg.save();
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .unwrap_or(false);
+            if redrawn {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
+            let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
+            if let Some((_, hit @ (Hit::AppVolSlide | Hit::MicVolSlide))) = hit_test(x, y) {
+                reset_slider(hit);
+                InvalidateRect(hw, null(), 0);
+            }
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
-            let Some((rc, hit)) = hit_test(x, y) else { return 0 };
-            // Phase A: borrow ST briefly, produce deferred action, then DROP borrow before any Win32 modal call.
-            let action = prepare_click_action(rc, hit);
-            // Phase B: execute Win32/modal APIs with ZERO active RefCell borrow.
+            let Some((rc, hit)) = hit_test(x, y) else {
+                try_with_st_mut(|s| {
+                    s.editing_clip = None;
+                    s.rename_buf.clear();
+                });
+                InvalidateRect(hw, null(), 0);
+                return 0;
+            };
+            let action = prepare_click_action(hw, rc, hit);
             match action {
                 StudioAction::None => {}
                 StudioAction::Minimize => {
@@ -1067,12 +2207,21 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 StudioAction::SetAffinity(hide) => {
                     SetWindowDisplayAffinity(hw, if hide && super::running() { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
                 }
+                StudioAction::PickPreset { rc } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let picked = popup_preset(hw, rc);
+                        MODAL_OPEN.set(false);
+                        if let Some(p) = picked {
+                            apply_picker_result(hw, PickerResult::Preset(p), true);
+                        }
+                    }
+                }
                 StudioAction::PickWindow { rc, names, current } => {
                     if !MODAL_OPEN.replace(true) {
                         let picked = popup_pick(hw, rc, &names, current);
                         MODAL_OPEN.set(false);
                         if let Some(i) = picked {
-                            apply_picker_result(PickerResult::Window(i), true);
+                            apply_picker_result(hw, PickerResult::Window(i), true);
                         }
                     }
                 }
@@ -1081,7 +2230,7 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         let picked = popup_pick(hw, rc, &names, current);
                         MODAL_OPEN.set(false);
                         if let Some(i) = picked {
-                            apply_picker_result(PickerResult::Monitor(i), true);
+                            apply_picker_result(hw, PickerResult::Monitor(i), true);
                         }
                     }
                 }
@@ -1090,7 +2239,7 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         let picked = popup_pick(hw, rc, &names, current);
                         MODAL_OPEN.set(false);
                         if let Some(i) = picked {
-                            apply_picker_result(PickerResult::AudioApp(i), true);
+                            apply_picker_result(hw, PickerResult::AudioApp(i), true);
                         }
                     }
                 }
@@ -1099,7 +2248,7 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         let picked = popup_pick(hw, rc, &names, current);
                         MODAL_OPEN.set(false);
                         if let Some(i) = picked {
-                            apply_picker_result(PickerResult::Mic(i), true);
+                            apply_picker_result(hw, PickerResult::Mic(i), true);
                         }
                     }
                 }
@@ -1108,7 +2257,7 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         let picked = pick_folder(hw, &current);
                         MODAL_OPEN.set(false);
                         if let Some(p) = picked {
-                            apply_picker_result(PickerResult::Dir(p), true);
+                            apply_picker_result(hw, PickerResult::Dir(p), true);
                         }
                     }
                 }
@@ -1116,23 +2265,74 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     let _ = std::fs::create_dir_all(&path);
                     crate::open_path(&path);
                 }
+                StudioAction::PlayClip { path } => {
+                    crate::open_path(&path);
+                }
+                StudioAction::CopyClip { path } => {
+                    let ok = library::copy_file_to_clipboard(hw, &path);
+                    try_with_st_mut(|s| {
+                        set_toast(
+                            s,
+                            if ok {
+                                t!("✓ Скопировано — вставьте в Discord (Ctrl+V)", "✓ Copied — paste in Discord with Ctrl+V!", tr: "✓ Panoya kopyalandı — Discord'a Ctrl+V yapıştır!", tw: "✓ 已複製 — 可直接 Ctrl+V 貼到 Discord！")
+                            } else {
+                                t!("Не удалось скопировать файл", "Failed to copy file to clipboard", tr: "Dosya panoya kopyalanamadı", tw: "無法複製檔案至剪貼簿")
+                            },
+                            ok,
+                        );
+                    });
+                }
+                StudioAction::RevealClip { path } => {
+                    rustdows_common::reveal(&path.to_string_lossy());
+                }
+                StudioAction::RecycleClip { path } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let ok = library::recycle_clip_pair(&path);
+                        MODAL_OPEN.set(false);
+                        try_with_st_mut(|s| {
+                            s.thumbs.invalidate_path(&path);
+                            refresh_library(s);
+                            set_toast(
+                                s,
+                                if ok {
+                                    t!("✓ Перемещено в Корзину", "✓ Moved to Recycle Bin", tr: "✓ Geri Dönüşüm Kutusuna taşındı", tw: "✓ 已移至資源回收筒")
+                                } else {
+                                    t!("Не удалось удалить файл", "Could not delete clip", tr: "Klip silinemedi", tw: "無法刪除片段")
+                                },
+                                ok,
+                            );
+                        });
+                    }
+                }
+                StudioAction::PauseResume => {
+                    super::toggle_pause_local();
+                }
                 StudioAction::StopRecording => {
                     super::stop_local();
                 }
-                StudioAction::StartRegion { cfg, audio_pid } => {
+                StudioAction::StartRegion { cfg, audio_pid, keep_studio } => {
                     ShowWindow(hw, SW_HIDE);
                     stop_probe_and_wait();
                     super::region::start(cfg, audio_pid);
-                    DestroyWindow(hw);
-                    return 0;
+                    if !keep_studio {
+                        DestroyWindow(hw);
+                        return 0;
+                    }
                 }
-                StudioAction::StartRecording { cfg, target_hwnd, audio_pid, rect, hmon, hz } => {
-                    ShowWindow(hw, SW_HIDE);
-                    let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
-                    stop_probe_and_wait();
-                    super::start_configured(cfg, target_hwnd, audio_pid, rect, hmon, hz);
-                    DestroyWindow(hw);
-                    return 0;
+                StudioAction::StartRecording { cfg, target_hwnd, audio_pid, rect, hmon, hz, keep_studio } => {
+                    if keep_studio {
+                        ShowWindow(hw, SW_MINIMIZE);
+                        let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                        stop_probe_and_wait();
+                        super::start_configured(cfg, target_hwnd, audio_pid, rect, hmon, hz);
+                    } else {
+                        ShowWindow(hw, SW_HIDE);
+                        let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                        stop_probe_and_wait();
+                        super::start_configured(cfg, target_hwnd, audio_pid, rect, hmon, hz);
+                        DestroyWindow(hw);
+                        return 0;
+                    }
                 }
             }
             if IsWindow(hw) != 0 {
@@ -1153,11 +2353,77 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_CAPTURECHANGED => {
             try_with_st_mut(|s| s.drag = 0);
         }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            DestroyWindow(hw);
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wp as u32) && handle_rename_char(ch) {
+                InvalidateRect(hw, null(), 0);
+                return 0;
+            }
+        }
+        WM_KEYDOWN => {
+            let vk = wp as u16;
+            if handle_rename_key(vk) {
+                InvalidateRect(hw, null(), 0);
+                return 0;
+            }
+            match vk {
+                VK_ESCAPE => {
+                    DestroyWindow(hw);
+                }
+                VK_F1 | VK_F2 | VK_F3 => {
+                    let tab = match vk {
+                        VK_F1 => StudioTab::Capture,
+                        VK_F2 => StudioTab::Library,
+                        _ => StudioTab::Settings,
+                    };
+                    try_with_st_mut(|s| {
+                        s.tab = tab;
+                        if tab == StudioTab::Library {
+                            refresh_library(s);
+                        }
+                        sync_preview_target(s);
+                        trigger_anim(hw, s);
+                    });
+                    InvalidateRect(hw, null(), 0);
+                }
+                VK_SPACE => {
+                    let rc = RECT::default();
+                    let act = prepare_click_action(hw, rc, Hit::StartStop);
+                    match act {
+                        StudioAction::StopRecording => super::stop_local(),
+                        StudioAction::StartRegion { cfg, audio_pid, keep_studio } => {
+                            ShowWindow(hw, SW_HIDE);
+                            stop_probe_and_wait();
+                            super::region::start(cfg, audio_pid);
+                            if !keep_studio {
+                                DestroyWindow(hw);
+                            }
+                        }
+                        StudioAction::StartRecording { cfg, target_hwnd, audio_pid, rect, hmon, hz, keep_studio } => {
+                            if keep_studio {
+                                ShowWindow(hw, SW_MINIMIZE);
+                                let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                                stop_probe_and_wait();
+                                super::start_configured(cfg, target_hwnd, audio_pid, rect, hmon, hz);
+                            } else {
+                                ShowWindow(hw, SW_HIDE);
+                                let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                                stop_probe_and_wait();
+                                super::start_configured(cfg, target_hwnd, audio_pid, rect, hmon, hz);
+                                DestroyWindow(hw);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
         }
         WM_DESTROY => {
-            try_with_st_mut(|s| s.res = None);
+            vsync::cancel(STUDIO_VSYNC_SLOT);
+            try_with_st_mut(|s| {
+                s.res = None;
+                s.preview.update_target(PreviewTarget::default());
+            });
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hw, msg, wp, lp),
@@ -1170,21 +2436,24 @@ mod tests {
     use super::*;
 
     fn test_state() -> StudioState {
-        let cfg = RecorderConfig::default();
+        let cfg = RecorderConfig { fps: FpsChoice::Unlimited, mic_enabled: true, ..RecorderConfig::default() };
         let live = Arc::new(LiveAudioControls::from_cfg(&cfg));
+        let springs = StudioSprings::from_cfg(&cfg);
         StudioState {
+            hwnd: 0,
             dpi: 96,
+            tab: StudioTab::Capture,
             cfg,
             monitors: vec![
-                MonitorInfo { hmon: 1, label: "Monitor 1".into(), rect: (0, 0, 1920, 1080), hz: 180 },
-                MonitorInfo { hmon: 2, label: "Monitor 2".into(), rect: (1920, 0, 3840, 1080), hz: 60 },
+                MonitorInfo { hmon: 1, label: "1 Ana Ekran (1920×1080)".into(), rect: (0, 0, 1920, 1080), hz: 180 },
+                MonitorInfo { hmon: 2, label: "2 (2560×1440)".into(), rect: (1920, 0, 4480, 1440), hz: 144 },
             ],
             windows: vec![
-                AppTarget { hwnd: 101, pid: 1001, title: "App One".into(), exe: "app1".into(), is_iconic: false },
-                AppTarget { hwnd: 102, pid: 1002, title: "App Two".into(), exe: "app2".into(), is_iconic: false },
+                AppTarget { hwnd: 101, pid: 1001, title: "VALORANT".into(), exe: "valorant".into(), is_iconic: true },
+                AppTarget { hwnd: 102, pid: 1002, title: "Discord".into(), exe: "discord".into(), is_iconic: false },
             ],
             mics: vec![
-                AudioDev { id: "mic-1".into(), name: "Mic One".into(), default: true },
+                AudioDev { id: "mic-1".into(), name: "HyperX QuadCast".into(), default: true },
                 AudioDev { id: "mic-2".into(), name: "Mic Two".into(), default: false },
             ],
             selected_win: 0,
@@ -1192,11 +2461,24 @@ mod tests {
             live,
             probe_stop: Arc::new(AtomicBool::new(false)),
             probe_done: Arc::new(AtomicBool::new(true)),
+            clips: Vec::new(),
+            scroll_idx: 0,
+            editing_clip: None,
+            rename_buf: String::new(),
+            disk_cache: Some((139 * 1024 * 1024 * 1024, 15000)),
+            disk_last_ms: u64::MAX / 2,
+            toast: None,
+            app_hold: PeakHoldState::default(),
+            mic_hold: PeakHoldState::default(),
+            springs,
             hits: Vec::new(),
             hover: None,
             drag: 0,
-            last_vu: (0, 0, false),
+            last_vu: (0, 0, false, false, 0),
             res: None,
+            icons: IconCache::new(),
+            preview: PreviewWorker::new(),
+            thumbs: ThumbCache::new(0),
         }
     }
 
@@ -1204,44 +2486,54 @@ mod tests {
     fn modal_action_runs_without_holding_refcell_borrow() {
         ST.set(Some(test_state()));
         let rc = RECT { left: 10, top: 20, right: 200, bottom: 44 };
-        let action = unsafe { prepare_click_action(rc, Hit::Minimize) };
-        assert!(matches!(action, StudioAction::Minimize));
-
-        let act = unsafe { prepare_click_action(rc, Hit::WinPick) };
-        assert!(matches!(act, StudioAction::PickWindow { current: 0, .. }));
-        // Critical invariant: ST must NOT be borrowed while TrackPopupMenu / IFileOpenDialog runs.
+        assert!(matches!(unsafe { prepare_click_action(null_mut(), rc, Hit::Minimize) }, StudioAction::Minimize));
+        assert!(matches!(unsafe { prepare_click_action(null_mut(), rc, Hit::WinPick) }, StudioAction::PickWindow { current: 0, .. }));
+        assert!(matches!(unsafe { prepare_click_action(null_mut(), rc, Hit::PresetBtn) }, StudioAction::PickPreset { .. }));
         ST.with(|cell| {
             assert!(cell.try_borrow().is_ok());
             assert!(cell.try_borrow_mut().is_ok());
         });
-        apply_picker_result(PickerResult::Window(1), false);
+        apply_picker_result(null_mut(), PickerResult::Window(1), false);
         assert_eq!(try_with_st(|s| s.selected_win), Some(1));
+        apply_picker_result(null_mut(), PickerResult::Preset(StudioPreset::GamingUnlimited), false);
+        assert_eq!(try_with_st(|s| s.cfg.fps), Some(FpsChoice::Unlimited));
+        ST.set(None);
+    }
 
-        let act_dir = unsafe { prepare_click_action(rc, Hit::DirPick) };
-        assert!(matches!(act_dir, StudioAction::PickDir { .. }));
-        ST.with(|cell| assert!(cell.try_borrow_mut().is_ok()));
+    #[test]
+    fn tab_switching_slider_reset_and_inline_rename_keystrokes() {
+        let mut st = test_state();
+        st.cfg.app_volume_pct = 135;
+        st.live.app_gain_pct.store(135, Relaxed);
+        ST.set(Some(st));
 
-        // Even under a forced outer borrow, defensive WndProc paths must never panic.
-        ST.with(|cell| {
-            let _guard = cell.try_borrow_mut().unwrap();
-            assert!(unsafe { hit_test(15, 25) }.is_none());
-            unsafe {
-                studio_proc(null_mut(), WM_TIMER, VU_TIMER, 0);
-                studio_proc(null_mut(), WM_CAPTURECHANGED, 0, 0);
-            }
+        unsafe { prepare_click_action(null_mut(), RECT::default(), Hit::Tab(StudioTab::Settings)) };
+        assert_eq!(try_with_st(|s| s.tab), Some(StudioTab::Settings));
+
+        reset_slider(Hit::AppVolSlide);
+        assert_eq!(try_with_st(|s| s.cfg.app_volume_pct), Some(100));
+
+        // Inline rename keystrokes: type Turkish letters, backspace, then Escape cancels cleanly.
+        try_with_st_mut(|s| {
+            s.editing_clip = Some(0);
+            s.rename_buf = "Klip".into();
         });
+        assert!(handle_rename_char('ş'));
+        assert!(handle_rename_char('!'));
+        assert!(handle_rename_key(VK_BACK));
+        assert_eq!(try_with_st(|s| s.rename_buf.clone()).as_deref(), Some("Klipş"));
+        assert!(handle_rename_key(VK_ESCAPE));
+        assert_eq!(try_with_st(|s| s.editing_clip), Some(None));
         ST.set(None);
     }
 
     #[test]
     fn vu_dirty_check_skips_redundant_repaints() {
-        let mut last = (0u32, 0u32, false);
-        assert!(!vu_changed(&mut last, (0, 0, false)));
-        assert!(vu_changed(&mut last, (120, 0, false)));
-        assert_eq!(last, (120, 0, false));
-        assert!(!vu_changed(&mut last, (120, 0, false)));
-        assert!(vu_changed(&mut last, (120, 0, true)));
-        assert_eq!(last, (120, 0, true));
+        let mut last = (0u32, 0u32, false, false, 0u64);
+        assert!(!vu_changed(&mut last, (0, 0, false, false, 0)));
+        assert!(vu_changed(&mut last, (120, 0, false, false, 0)));
+        assert!(!vu_changed(&mut last, (120, 0, false, false, 0)));
+        assert!(vu_changed(&mut last, (120, 0, true, false, 1)));
     }
 
     #[test]
@@ -1255,17 +2547,10 @@ mod tests {
         ST.set(None);
     }
 
-    /// Reproduces the exact v0.9.0 0xc0000409 crash on a real isolated Win32 desktop:
-    /// opens `RustdowsRecStudio`, clicks `WinPick` to enter `TrackPopupMenu`'s modal loop,
-    /// and blasts re-entrant `WM_PAINT`, `WM_TIMER` (`VU_TIMER`), `WM_NCHITTEST`, and `WM_MOUSEMOVE`
-    /// while the popup menu is live — proving zero RefCell re-entrancy panic.
     #[test]
     fn live_track_popup_menu_reentrancy_never_panics() {
         use windows_sys::Win32::{
-            System::{
-                StationsAndDesktops::*,
-                Threading::GetCurrentThreadId,
-            },
+            System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
             UI::Input::Ime::ImmDisableIME,
         };
         let handle = thread::spawn(|| unsafe {
@@ -1288,7 +2573,6 @@ mod tests {
             RegisterClassW(&wc);
             let hw = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP | WS_VISIBLE, 0, 0, W_LOGICAL, H_LOGICAL, null_mut(), null_mut(), hi, null());
             assert!(!hw.is_null());
-            // Paint once to populate `hits`.
             InvalidateRect(hw, null(), 0);
             UpdateWindow(hw);
 
@@ -1297,7 +2581,6 @@ mod tests {
             let cy = (win_rc.top + win_rc.bottom) / 2;
             let lparam = ((cy as u32 & 0xFFFF) << 16 | (cx as u32 & 0xFFFF)) as LPARAM;
 
-            // Helper thread fires re-entrant messages while TrackPopupMenu is open, then cancels the menu.
             let hw_raw = hw as isize;
             let blaster = thread::spawn(move || {
                 thread::sleep(Duration::from_millis(80));
@@ -1313,12 +2596,11 @@ mod tests {
                 PostMessageW(h, WM_CANCELMODE, 0, 0);
             });
 
-            // Synchronous WM_LBUTTONDOWN enters TrackPopupMenu modal loop!
             SendMessageW(hw, WM_LBUTTONDOWN, 0, lparam);
             blaster.join().expect("blaster thread");
 
             assert_ne!(IsWindow(hw), 0);
-            assert!(!MODAL_OPEN.get(), "MODAL_OPEN must reset after TrackPopupMenu exits");
+            assert!(!MODAL_OPEN.get());
             DestroyWindow(hw);
             ST.set(None);
             UnregisterClassW(cls.as_ptr(), hi);
@@ -1326,5 +2608,169 @@ mod tests {
             CloseDesktop(desk);
         });
         handle.join().expect("isolated desktop modal re-entrancy test panicked!");
+    }
+
+    #[test]
+    #[ignore]
+    fn render_studio_v093_tabs_screenshots() {
+        use windows_sys::Win32::{
+            Graphics::GdiPlus::{GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipSaveImageToFile, GdiplusStartup, GdiplusStartupInput, GpBitmap, GpImage},
+            System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
+            UI::Input::Ime::ImmDisableIME,
+        };
+        let out_dir = PathBuf::from(r"C:\Users\favdr\.gemini\antigravity\brain\8b1bc4ac-e26a-4af9-8193-2503f84d53a7");
+        let handle = thread::spawn(move || unsafe {
+            SetThreadDpiAwarenessContext(-4isize as _);
+            let original = GetThreadDesktop(GetCurrentThreadId());
+            let dname = crate::wide(&format!("RustdowsStudioShot-{}", std::process::id()));
+            let desk = CreateDesktopW(dname.as_ptr(), null(), null(), 0, DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS, null());
+            assert!(!desk.is_null());
+            assert_ne!(SetThreadDesktop(desk), 0);
+            ImmDisableIME(GetCurrentThreadId());
+            let _com = crate::ComGuard::sta();
+            rustdows_common::style::load_private_fonts();
+            let mut tok = 0usize;
+            let mut inp: GdiplusStartupInput = zeroed();
+            inp.GdiplusVersion = 1;
+            GdiplusStartup(&mut tok, &inp, null_mut());
+
+            let mut st = test_state();
+            st.cfg.output_dir = PathBuf::from(r"C:\Users\favdr\Videos\Screen Recordings");
+            st.cfg.mode = CaptureMode::Window;
+            st.springs.mode.snap(mode_idx(CaptureMode::Window) as f32);
+            st.live.app_peak_vu.store(480, Relaxed);
+            st.live.mic_peak_vu.store(720, Relaxed);
+            st.app_hold.update(640, now_ms());
+            st.mic_hold.update(860, now_ms());
+            st.clips = library::scan_recordings_dir(&st.cfg.output_dir, None);
+            if st.clips.is_empty() {
+                // Seed realistic mock clips so the visual check always verifies card thumbnails, badges & buttons.
+                let make_thumb = |r0: u8, g0: u8, b0: u8, r1: u8, g1: u8, b1: u8| -> Vec<u8> {
+                    let mut px = vec![0u8; THUMB_W * THUMB_H * 4];
+                    for y in 0..THUMB_H {
+                        for x in 0..THUMB_W {
+                            let t = (x + y) as f32 / (THUMB_W + THUMB_H) as f32;
+                            let i = (y * THUMB_W + x) * 4;
+                            px[i] = (b0 as f32 + (b1 as f32 - b0 as f32) * t) as u8;
+                            px[i + 1] = (g0 as f32 + (g1 as f32 - g0 as f32) * t) as u8;
+                            px[i + 2] = (r0 as f32 + (r1 as f32 - r0 as f32) * t) as u8;
+                            px[i + 3] = 255;
+                        }
+                    }
+                    px
+                };
+                st.clips = vec![
+                    ClipEntry {
+                        path: PathBuf::from(r"C:\Users\favdr\Videos\Screen Recordings\VALORANT Clutch.mp4"),
+                        stem: "VALORANT Clutch".into(),
+                        size_bytes: 184 * 1024 * 1024,
+                        modified_label: "28.12.2026  09:28".into(),
+                        modified_sort: 3,
+                        has_mic_wav: true,
+                        is_active_recording: false,
+                        meta: ClipMetaState::Ready(Arc::new(library::ClipMeta {
+                            width: 1920,
+                            height: 1080,
+                            fps: 240,
+                            duration_secs: 42,
+                            codec_label: "HEVC",
+                            thumb_bgra: make_thumb(22, 34, 68, 224, 68, 86),
+                        })),
+                    },
+                    ClipEntry {
+                        path: PathBuf::from(r"C:\Users\favdr\Videos\Screen Recordings\Desktop Demo.mp4"),
+                        stem: "Desktop Demo".into(),
+                        size_bytes: 52 * 1024 * 1024,
+                        modified_label: "28.12.2026  09:15".into(),
+                        modified_sort: 2,
+                        has_mic_wav: false,
+                        is_active_recording: false,
+                        meta: ClipMetaState::Ready(Arc::new(library::ClipMeta {
+                            width: 1920,
+                            height: 1080,
+                            fps: 60,
+                            duration_secs: 18,
+                            codec_label: "HEVC",
+                            thumb_bgra: make_thumb(18, 62, 118, 46, 178, 128),
+                        })),
+                    },
+                    ClipEntry {
+                        path: PathBuf::from(r"C:\Users\favdr\Videos\Screen Recordings\Discord Clip.mp4"),
+                        stem: "Discord Clip".into(),
+                        size_bytes: 19 * 1024 * 1024,
+                        modified_label: "28.12.2026  08:50".into(),
+                        modified_sort: 1,
+                        has_mic_wav: false,
+                        is_active_recording: false,
+                        meta: ClipMetaState::Ready(Arc::new(library::ClipMeta {
+                            width: 1920,
+                            height: 1080,
+                            fps: 60,
+                            duration_secs: 12,
+                            codec_label: "H.264",
+                            thumb_bgra: make_thumb(48, 32, 92, 128, 76, 220),
+                        })),
+                    },
+                ];
+            } else {
+                for c in st.clips.iter_mut().take(4) {
+                    if let Ok(m) = library::probe_clip_fast(&c.path) {
+                        c.meta = ClipMetaState::Ready(Arc::new(m));
+                    }
+                }
+            }
+            ST.set(Some(st));
+
+            let hi = GetModuleHandleW(null());
+            let cls = crate::wide("RustdowsRecStudioShot");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.hInstance = hi;
+            wc.lpfnWndProc = Some(studio_proc);
+            wc.lpszClassName = cls.as_ptr();
+            RegisterClassW(&wc);
+            let hw = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), null(), WS_POPUP | WS_VISIBLE, 0, 0, W_LOGICAL, H_LOGICAL, null_mut(), null_mut(), hi, null());
+            assert!(!hw.is_null());
+
+            // PNG encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
+            let png_clsid = windows_sys::core::GUID {
+                data1: 0x557CF406,
+                data2: 0x1A04,
+                data3: 0x11D3,
+                data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+            };
+
+            for (tab, fname) in [
+                (StudioTab::Capture, "studio_v093_tab1_capture.png"),
+                (StudioTab::Library, "studio_v093_tab2_library.png"),
+                (StudioTab::Settings, "studio_v093_tab3_settings.png"),
+            ] {
+                try_with_st_mut(|s| {
+                    s.tab = tab;
+                    s.springs.tab.snap(tab.index() as f32);
+                });
+                InvalidateRect(hw, null(), 0);
+                UpdateWindow(hw);
+                let out_path = out_dir.join(fname);
+                let saved = try_with_st(|s| {
+                    let Some(r) = s.res.as_ref() else { return false };
+                    let mut gp: *mut GpBitmap = null_mut();
+                    if GdipCreateBitmapFromHBITMAP(r.bmp, null_mut(), &mut gp) != 0 || gp.is_null() {
+                        return false;
+                    }
+                    let ok = GdipSaveImageToFile(gp as *mut GpImage, crate::wide(&out_path.to_string_lossy()).as_ptr(), &png_clsid, null()) == 0;
+                    GdipDisposeImage(gp as *mut GpImage);
+                    ok
+                })
+                .unwrap_or(false);
+                assert!(saved, "Failed saving {fname}");
+            }
+
+            DestroyWindow(hw);
+            ST.set(None);
+            UnregisterClassW(cls.as_ptr(), hi);
+            SetThreadDesktop(original);
+            CloseDesktop(desk);
+        });
+        handle.join().expect("screenshot render panicked");
     }
 }

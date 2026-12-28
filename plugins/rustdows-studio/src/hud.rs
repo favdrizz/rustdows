@@ -49,6 +49,7 @@ pub(super) struct HudShared {
     pub paused: Arc<AtomicBool>,
     pub time_100ns: Arc<AtomicI64>,
     pub fps: Arc<AtomicU32>,
+    pub unlimited: bool,
     pub live: Arc<LiveAudioControls>,
     pub click_ring: bool,
     pub click_hwnd: HWND,
@@ -208,6 +209,7 @@ pub(super) unsafe fn create_hud(
     hide_hud: bool,
     show_mic: bool,
     click_ring: bool,
+    unlimited: bool,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     time_100ns: Arc<AtomicI64>,
@@ -285,13 +287,13 @@ pub(super) unsafe fn create_hud(
         null_mut()
     };
 
-    // Capsule layout: [ ● 0:00  120 FPS | ⏸ | (🎤) | ⏹ Durdur ]
+    // Capsule layout: [ ● 0:00  MAX / 120 FPS | ⏸ | (🎤) | ⏹ Durdur ]
     let h = px(42);
     let pad = px(6);
     let btn = px(30);
     let stop_w = px(82);
     let mic_w = if show_mic { btn + px(4) } else { 0 };
-    let w = px(14 + 10 + 8 + 56 + 6 + 52 + 8) + btn + px(4) + mic_w + stop_w + pad;
+    let w = px(14 + 10 + 8 + 56 + 6 + 64 + 8) + btn + px(4) + mic_w + stop_w + pad;
     let stop_rc = RECT { left: w - pad - stop_w, top: (h - btn) / 2, right: w - pad, bottom: (h + btn) / 2 };
     let mic_rc = if show_mic {
         RECT { left: stop_rc.left - px(6) - btn, top: (h - btn) / 2, right: stop_rc.left - px(6), bottom: (h + btn) / 2 }
@@ -302,7 +304,7 @@ pub(super) unsafe fn create_hud(
     let pause_rc = RECT { left: pause_right - btn, top: (h - btn) / 2, right: pause_right, bottom: (h + btn) / 2 };
 
     HUD_UI.set(HudState { dpi, pause_rc, mic_rc, stop_rc, show_mic, hot: 0 });
-    HUD_SHARED.set(Some(HudShared { stop, paused, time_100ns, fps, live, click_ring, click_hwnd, click_down: (false, false) }));
+    HUD_SHARED.set(Some(HudShared { stop, paused, time_100ns, fps, unlimited, live, click_ring, click_hwnd, click_down: (false, false) }));
 
     let (x, y) = plan::pill_at(r, (work.left, work.top, work.right, work.bottom), w, h, px(12));
     let pill = CreateWindowExW(ex, pill_cls.as_ptr(), null(), WS_POPUP, x, y, w, h, null_mut(), null_mut(), hi, null());
@@ -337,21 +339,38 @@ unsafe fn paint_hud(hw: HWND) {
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT as i32);
 
-    let (time, paused, saving, fps, mic_muted) = try_with_hud(|sh| {
+    let (time, paused, saving, fps, unlimited, mic_muted, mic_vu) = try_with_hud(|sh| {
         (
             sh.time_100ns.load(Relaxed),
             sh.paused.load(Relaxed),
             sh.stop.load(Relaxed),
             sh.fps.load(Relaxed),
+            sh.unlimited,
             sh.live.mic_muted.load(Relaxed),
+            sh.live.mic_peak_vu.load(Relaxed),
         )
     })
-    .unwrap_or((0, false, false, 60, false));
+    .unwrap_or((0, false, false, 60, false, false, 0));
     let f = ui_font(ui.dpi, 13, 600);
     let fs = ui_font(ui.dpi, 11, 500);
     let fi = ico_font(ui.dpi, 13);
     let of = SelectObject(dc, f);
     let one = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+
+    // Subtle Liquid Glass capsule border
+    crate::widgets::fill_round_bordered(
+        dc,
+        0.5,
+        0.5,
+        c.right as f32 - 1.0,
+        c.bottom as f32 - 1.0,
+        px(8) as f32,
+        bg_col,
+        0.96,
+        rgb(96, 102, 124),
+        0.48,
+        1.0,
+    );
 
     if saving {
         SetTextColor(dc, p.text);
@@ -365,14 +384,23 @@ unsafe fn paint_hud(hw: HWND) {
         crate::fill_round(dc, px(14) as f32, (c.bottom as f32 - d) * 0.5, d, d, d * 0.5, dot_col, 1.0);
         // Timer
         SetTextColor(dc, p.text);
-        let mut tr = RECT { left: px(32), top: 0, right: px(86), bottom: c.bottom };
+        let mut tr = RECT { left: px(32), top: 0, right: px(84), bottom: c.bottom };
         let ttxt = crate::wide(&plan::time_text((time.max(0) / 10_000_000) as u64));
         DrawTextW(dc, ttxt.as_ptr(), -1, &mut tr, one);
-        // FPS badge
+        // FPS badge (`MAX` / live measured FPS in Unlimited VFR mode)
         SelectObject(dc, fs);
-        SetTextColor(dc, p.dim);
-        let mut fr = RECT { left: px(86), top: 0, right: ui.pause_rc.left - px(4), bottom: c.bottom };
-        let ftxt = crate::wide(&format!("{fps} FPS"));
+        SetTextColor(dc, if unlimited { rgb(120, 200, 255) } else { p.dim });
+        let mut fr = RECT { left: px(82), top: 0, right: ui.pause_rc.left - px(4), bottom: c.bottom };
+        let fps_label = if unlimited {
+            if fps > 0 {
+                format!("{fps} MAX")
+            } else {
+                t!("Без лим.", "MAX FPS", tr: "SINIRSIZ", tw: "無限制").into()
+            }
+        } else {
+            format!("{fps} FPS")
+        };
+        let ftxt = crate::wide(&fps_label);
         DrawTextW(dc, ftxt.as_ptr(), -1, &mut fr, one);
 
         // Pause button
@@ -386,13 +414,19 @@ unsafe fn paint_hud(hw: HWND) {
         let pg = crate::wide(if paused { "\u{E768}" } else { "\u{E769}" });
         DrawTextW(dc, pg.as_ptr(), -1, &mut pr, one | DT_CENTER);
 
-        // Optional Mic button
+        // Optional Mic button + live mini activity bar
         if ui.show_mic {
             draw_btn(ui.mic_rc, if mic_muted { rgb(120, 38, 36) } else if ui.hot == 2 { p.active } else { rgb(46, 46, 54) });
             SetTextColor(dc, if mic_muted { rgb(255, 120, 115) } else { rgb(48, 209, 88) });
             let mut mr = ui.mic_rc;
             let mg = crate::wide(if mic_muted { "\u{F781}" } else { "\u{E720}" });
             DrawTextW(dc, mg.as_ptr(), -1, &mut mr, one | DT_CENTER);
+            if !mic_muted && mic_vu > 15 {
+                let frac = (mic_vu as f32 / 1000.0).clamp(0.1, 1.0);
+                let bw = ((ui.mic_rc.right - ui.mic_rc.left - px(8)) as f32 * frac).max(3.0);
+                let bcol = if mic_vu > 850 { rgb(255, 69, 58) } else { rgb(48, 209, 88) };
+                crate::fill_round(dc, (ui.mic_rc.left + px(4)) as f32, (ui.mic_rc.bottom - px(4)) as f32, bw, px(2).max(2) as f32, 1.0, bcol, 1.0);
+            }
         }
 
         // Stop button
