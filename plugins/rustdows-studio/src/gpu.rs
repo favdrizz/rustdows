@@ -20,7 +20,7 @@ use windows::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
 const PATCH: i32 = 256;
-const RING_LEN: usize = 16;
+const RING_LEN: usize = 24;
 
 pub(super) struct RingPool {
     textures: Vec<ID3D11Texture2D>,
@@ -126,6 +126,7 @@ pub(super) struct Gpu {
     output: IDXGIOutput1,
     frames: Option<IDXGIOutputDuplication>,
     tried: Instant,
+    last_ok: Instant,
     from: (i32, i32),
     monitor: (u32, u32),
     size: (i32, i32),
@@ -176,7 +177,7 @@ impl DxgiMonitorDup {
         blitter: &mut Option<VideoBlitter>,
     ) -> bool {
         let Some(dupl) = self.dupl.clone() else {
-            if self.tried.elapsed() > Duration::from_millis(250) {
+            if self.tried.elapsed() > Duration::from_millis(60) {
                 self.tried = Instant::now();
                 self.dupl = self.output.DuplicateOutput(device).ok();
             }
@@ -319,7 +320,22 @@ impl Gpu {
     pub(super) unsafe fn open(mf: &Mf, r: Rt, size: (i32, i32)) -> Option<Gpu> {
         let mut g = Gpu::prepare(mf, r, size)?;
         g.frames = Some(g.output.DuplicateOutput(&g.device).ok()?);
+        g.last_ok = Instant::now();
         (0..5).any(|_| g.update(200)).then_some(g)
+    }
+
+    pub(super) fn stalled_ms(&self) -> u64 {
+        if self.frames.is_none() {
+            self.last_ok.elapsed().as_millis() as u64
+        } else {
+            0
+        }
+    }
+
+    pub(super) unsafe fn poll_recover(&mut self) {
+        if self.frames.is_none() {
+            let _ = self.update(0);
+        }
     }
 
     pub(super) unsafe fn prepare(mf: &Mf, r: Rt, size: (i32, i32)) -> Option<Gpu> {
@@ -334,15 +350,19 @@ impl Gpu {
         let patch = texture(&device, (PATCH, PATCH), D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32).ok()?;
         let monitor = ((m.right - m.left) as u32, (m.bottom - m.top) as u32);
         let blitter = VideoBlitter::new(&device, &ctx, monitor, (size.0 as u32, size.1 as u32)).ok();
-        Some(Gpu { device, ctx, output, frames: None, tried: Instant::now(), from: (r.0 - m.left, r.1 - m.top), monitor, size, last, ring, blitter, patch, manager })
+        let now = Instant::now();
+        Some(Gpu { device, ctx, output, frames: None, tried: now, last_ok: now, from: (r.0 - m.left, r.1 - m.top), monitor, size, last, ring, blitter, patch, manager })
     }
 
     unsafe fn update(&mut self, wait_ms: u32) -> bool {
         let Some(frames) = self.frames.clone() else {
-            if self.tried.elapsed() > Duration::from_millis(250) {
+            if self.tried.elapsed() > Duration::from_millis(60) {
                 self.tried = Instant::now();
                 // Accept any display resolution (including stretched 4:3/5:4 games) and scale smoothly via VideoBlitter.
                 self.frames = self.output.DuplicateOutput(&self.device).ok();
+                if self.frames.is_some() {
+                    self.last_ok = Instant::now();
+                }
             }
             return false;
         };
@@ -350,9 +370,12 @@ impl Gpu {
         if let Err(e) = frames.AcquireNextFrame(wait_ms, &mut info, &mut res) {
             if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
                 self.frames = None;
+            } else {
+                self.last_ok = Instant::now();
             }
             return false;
         }
+        self.last_ok = Instant::now();
         let mut new = false;
         if info.LastPresentTime != 0 {
             if let Some(t) = res.and_then(|r: IDXGIResource| r.cast::<ID3D11Texture2D>().ok()) {
@@ -394,7 +417,6 @@ impl Gpu {
         if let Some((cursor, x, y)) = pointer {
             draw_pointer(&self.ctx, &self.patch, &t, self.size, cursor, x, y)?;
         }
-        self.ctx.Flush();
         Ok(t)
     }
 

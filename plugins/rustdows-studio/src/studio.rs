@@ -1,4 +1,4 @@
-//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v0.9.9`, `920 × 640`).
+//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v1.0.0`, `920 × 640`).
 //! - 3 Tabs (`Stüdyo`, `Kliplerim`, `Gelişmiş`) with uncapped `rustdows_common::vsync` spring animations
 //! - Live `16:9` scene preview (`4 Hz`, `0.0%` CPU when parked or recording)
 //! - True Unlimited FPS (uncapped VFR) + 30 / 60 / 120 FPS modes & Smart Laptop Battery Eco guard
@@ -107,6 +107,7 @@ enum Hit {
     Codec(VideoCodec),
     AppAudio(AppAudioMode),
     AudioAppPick,
+    OutputDevPick,
     AppMuteToggle,
     AppVolSlide,
     MicToggle,
@@ -322,6 +323,7 @@ enum StudioAction {
     PickWindow { rc: RECT, names: Vec<String>, current: usize },
     PickMonitor { rc: RECT, names: Vec<String>, current: usize },
     PickAudioApp { rc: RECT, names: Vec<String>, current: usize },
+    PickOutputDev { rc: RECT, names: Vec<String>, current: usize },
     PickMic { rc: RECT, names: Vec<String>, current: usize },
     PickDir { current: PathBuf },
     OpenDir { path: PathBuf },
@@ -348,6 +350,7 @@ enum PickerResult {
     Window(usize),
     Monitor(usize),
     AudioApp(usize),
+    OutputDev(usize),
     Mic(usize),
     Dir(PathBuf),
 }
@@ -365,6 +368,7 @@ struct StudioState {
     cfg: RecorderConfig,
     monitors: Vec<MonitorInfo>,
     windows: Vec<AppTarget>,
+    outputs: Vec<AudioDev>,
     mics: Vec<AudioDev>,
     selected_win: usize,
     selected_audio_app: usize,
@@ -551,10 +555,11 @@ fn restart_probe(s: &mut StudioState) {
     let live = s.live.clone();
     let app_mode = s.cfg.app_audio;
     let target_pid = audio_target_pid(s);
+    let out_id = s.cfg.output_device_id.clone();
     let mic_on = s.cfg.mic_enabled;
     let mic_id = s.cfg.mic_device_id.clone();
     thread::spawn(move || {
-        unsafe { audio::probe_vu_tick(app_mode, target_pid, mic_on, &mic_id, &live, &stop, my_gen) };
+        unsafe { audio::probe_vu_tick(app_mode, target_pid, &out_id, mic_on, &mic_id, &live, &stop, my_gen) };
         done.store(true, Relaxed);
     });
 }
@@ -644,6 +649,7 @@ unsafe fn run_studio() {
     let cfg = RecorderConfig::load();
     let monitors = list_monitors();
     let windows = audio::list_audio_target_apps();
+    let outputs = audio_devices(false);
     let mics = audio_devices(true);
     let live = Arc::new(LiveAudioControls::from_cfg(&cfg));
     let springs = StudioSprings::from_cfg(&cfg);
@@ -668,6 +674,7 @@ unsafe fn run_studio() {
         cfg,
         monitors,
         windows,
+        outputs,
         mics,
         selected_win: initial_win,
         selected_audio_app: 0,
@@ -836,7 +843,7 @@ unsafe fn paint_studio(hw: HWND) {
         crate::fill_round(dc, px(198, dpi) as f32, px(17, dpi) as f32, px(46, dpi) as f32, px(17, dpi) as f32, px(6, dpi) as f32, rgb(42, 46, 62), 1.0);
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(145, 202, 255));
-        DrawTextW(dc, crate::wide("v0.9.9").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        DrawTextW(dc, crate::wide("v1.0.0").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(140, 146, 164));
@@ -1164,15 +1171,37 @@ unsafe fn paint_studio(hw: HWND) {
                     };
                     let (rc, h) = push(&mut hits, r_dpi(480, 137, 888, 163, dpi), Hit::AudioAppPick);
                     widgets::draw_icon_dropdown(dc, rc, aico, "\u{E767}", &albl, None, h, dpi, f_sm, f_xs, f_ico);
+                } else if s.cfg.app_audio == AppAudioMode::FullSystem {
+                    let (olbl, obadge) = if s.cfg.output_device_id.is_empty() {
+                        let badge = (s.outputs.len() > 1).then_some(t!("Два выхода", "Dual out", tr: "Çift Çıkış", zh: "双输出", tw: "雙輸出", uk: "Два виходи"));
+                        (
+                            t!(
+                                "Авто: все игровые и наушники",
+                                "Auto: all game & headset outputs",
+                                tr: "Otomatik: Tüm oyun & kulaklık çıkışları",
+                                zh: "自动：全部游戏与耳机输出",
+                                tw: "自動：全部遊戲與耳機輸出",
+                                uk: "Авто: усі ігрові та навушники"
+                            )
+                            .to_string(),
+                            badge,
+                        )
+                    } else {
+                        let name = s
+                            .outputs
+                            .iter()
+                            .find(|d| d.id == s.cfg.output_device_id)
+                            .map(|d| d.name.as_str())
+                            .unwrap_or(t!("По умолчанию", "Default output", tr: "Varsayılan çıkış", tw: "預設輸出"));
+                        (name.to_string(), None)
+                    };
+                    let (rc, h) = push(&mut hits, r_dpi(480, 137, 888, 163, dpi), Hit::OutputDevPick);
+                    widgets::draw_icon_dropdown(dc, rc, None, "\u{E7F5}", &olbl, obadge, h, dpi, f_sm, f_xs, f_ico);
                 } else {
                     crate::fill_round(dc, px(480, dpi) as f32, px(137, dpi) as f32, px(408, dpi) as f32, px(26, dpi) as f32, px(7, dpi) as f32, rgb(32, 34, 42), 1.0);
                     SelectObject(dc, f_sm);
                     SetTextColor(dc, rgb(146, 152, 170));
-                    let info = if s.cfg.app_audio == AppAudioMode::FullSystem {
-                        t!("Записывается весь системный звук Windows.", "Capturing full Windows system audio.", tr: "Tüm Windows sistem ve oyun sesleri kaydedilecek.", tw: "正在擷取完整 Windows 系統音訊。")
-                    } else {
-                        t!("Звук приложений выключен.", "Application audio track is muted.", tr: "Program ve sistem sesi kaydı devre dışı.", tw: "應用程式音訊已靜音。")
-                    };
+                    let info = t!("Звук приложений выключен.", "Application audio track is muted.", tr: "Program ve sistem sesi kaydı devre dışı.", tw: "應用程式音訊已靜音。");
                     DrawTextW(dc, crate::wide(info).as_ptr(), -1, &mut r_dpi(492, 137, 876, 163, dpi), DT_SINGLELINE | DT_VCENTER);
                 }
 
@@ -1887,6 +1916,7 @@ unsafe fn prepare_click_action(hw: HWND, rc: RECT, hit: Hit) -> StudioAction {
         }
         Hit::WinRefresh => {
             s.windows = audio::list_audio_target_apps();
+            s.outputs = audio_devices(false);
             s.mics = audio_devices(true);
             s.monitors = list_monitors();
             s.icons.clear();
@@ -1960,6 +1990,26 @@ unsafe fn prepare_click_action(hw: HWND, rc: RECT, hit: Hit) -> StudioAction {
             s.live.mic_muted.store(next, Relaxed);
             super::toggle_mic_mute_local();
             StudioAction::None
+        }
+        Hit::OutputDevPick => {
+            let mut names = vec![
+                t!(
+                    "Авто: все игровые и наушники",
+                    "Auto: all game & headset outputs",
+                    tr: "Otomatik: Tüm oyun & kulaklık çıkışları",
+                    zh: "自动：全部游戏与耳机输出",
+                    tw: "自動：全部遊戲與耳機輸出",
+                    uk: "Авто: усі ігрові та навушники"
+                )
+                .to_string(),
+            ];
+            names.extend(s.outputs.iter().map(|d| d.name.clone()));
+            let cur = if s.cfg.output_device_id.is_empty() {
+                0
+            } else {
+                s.outputs.iter().position(|d| d.id == s.cfg.output_device_id).map_or(0, |i| i + 1)
+            };
+            StudioAction::PickOutputDev { rc, names, current: cur }
         }
         Hit::MicPick => {
             let names: Vec<String> = s.mics.iter().map(|d| d.name.clone()).collect();
@@ -2134,6 +2184,17 @@ fn apply_picker_result(hw: HWND, res: PickerResult, allow_probe: bool) {
         }
         PickerResult::AudioApp(i) if i <= s.windows.len() => {
             s.selected_audio_app = i;
+            if allow_probe {
+                restart_probe(s);
+            }
+        }
+        PickerResult::OutputDev(i) if i <= s.outputs.len() => {
+            s.cfg.output_device_id = if i == 0 {
+                String::new()
+            } else {
+                s.outputs[i - 1].id.clone()
+            };
+            s.cfg.save();
             if allow_probe {
                 restart_probe(s);
             }
@@ -2467,6 +2528,15 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         }
                     }
                 }
+                StudioAction::PickOutputDev { rc, names, current } => {
+                    if !MODAL_OPEN.replace(true) {
+                        let picked = popup_pick(hw, rc, &names, current);
+                        MODAL_OPEN.set(false);
+                        if let Some(i) = picked {
+                            apply_picker_result(hw, PickerResult::OutputDev(i), true);
+                        }
+                    }
+                }
                 StudioAction::PickMic { rc, names, current } => {
                     if !MODAL_OPEN.replace(true) {
                         let picked = popup_pick(hw, rc, &names, current);
@@ -2676,6 +2746,10 @@ mod tests {
                 AppTarget { hwnd: 101, pid: 1001, title: "VALORANT".into(), exe: "valorant".into(), is_iconic: true, is_fullscreen_like: true },
                 AppTarget { hwnd: 102, pid: 1002, title: "Discord".into(), exe: "discord".into(), is_iconic: false, is_fullscreen_like: false },
             ],
+            outputs: vec![
+                AudioDev { id: "out-1".into(), name: "Hoparlör (Realtek Audio)".into(), default: true },
+                AudioDev { id: "out-2".into(), name: "Gaming Headset (USB)".into(), default: false },
+            ],
             mics: vec![
                 AudioDev { id: "mic-1".into(), name: "HyperX QuadCast".into(), default: true },
                 AudioDev { id: "mic-2".into(), name: "Mic Two".into(), default: false },
@@ -2724,6 +2798,29 @@ mod tests {
         assert_eq!(try_with_st(|s| s.selected_win), Some(1));
         apply_picker_result(null_mut(), PickerResult::Preset(StudioPreset::GamingUnlimited), false);
         assert_eq!(try_with_st(|s| s.cfg.fps), Some(FpsChoice::Unlimited));
+        ST.set(None);
+    }
+
+    #[test]
+    fn output_device_picker_updates_config_without_holding_borrow() {
+        ST.set(Some(test_state()));
+        let rc = RECT { left: 480, top: 137, right: 888, bottom: 163 };
+        let act = unsafe { prepare_click_action(null_mut(), rc, Hit::OutputDevPick) };
+        match act {
+            StudioAction::PickOutputDev { names, current, .. } => {
+                assert_eq!(current, 0);
+                assert_eq!(names.len(), 3);
+            }
+            _ => panic!("expected PickOutputDev action"),
+        }
+        ST.with(|cell| {
+            assert!(cell.try_borrow().is_ok());
+            assert!(cell.try_borrow_mut().is_ok());
+        });
+        apply_picker_result(null_mut(), PickerResult::OutputDev(2), false);
+        assert_eq!(try_with_st(|s| s.cfg.output_device_id.clone()).as_deref(), Some("out-2"));
+        apply_picker_result(null_mut(), PickerResult::OutputDev(0), false);
+        assert_eq!(try_with_st(|s| s.cfg.output_device_id.clone()).as_deref(), Some(""));
         ST.set(None);
     }
 

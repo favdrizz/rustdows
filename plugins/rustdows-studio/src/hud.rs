@@ -355,19 +355,21 @@ unsafe fn paint_hud(hw: HWND) {
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT as i32);
 
-    let (time, paused, saving, fps, unlimited, mic_muted, mic_vu, low_bat) = try_with_hud(|sh| {
+    let (time, paused, saving, fps, unlimited, app_muted, app_vu, mic_muted, mic_vu, low_bat) = try_with_hud(|sh| {
         (
             sh.time_100ns.load(Relaxed),
             sh.paused.load(Relaxed),
             sh.stop.load(Relaxed),
             sh.fps.load(Relaxed),
             sh.unlimited,
+            sh.live.app_muted.load(Relaxed),
+            sh.live.app_peak_vu.load(Relaxed),
             sh.live.mic_muted.load(Relaxed),
             sh.live.mic_peak_vu.load(Relaxed),
             sh.low_bat_pct,
         )
     })
-    .unwrap_or((0, false, false, 60, false, false, 0, None));
+    .unwrap_or((0, false, false, 60, false, false, 0, false, 0, None));
     let f = ui_font(ui.dpi, 13, 600);
     let fs = ui_font(ui.dpi, 11, 500);
     let fi = ico_font(ui.dpi, 13);
@@ -423,6 +425,18 @@ unsafe fn paint_hud(hw: HWND) {
         };
         let ftxt = crate::wide(&fps_label);
         DrawTextW(dc, ftxt.as_ptr(), -1, &mut fr, one);
+
+        // Live game / app audio mini-meter bar along the left status zone
+        let meter_w = (ui.pause_rc.left - px(20)).max(px(40)) as f32;
+        let meter_y = (c.bottom - px(5)) as f32;
+        let meter_h = px(2).max(2) as f32;
+        crate::fill_round(dc, px(14) as f32, meter_y, meter_w, meter_h, 1.0, rgb(48, 52, 64), 0.75);
+        if !app_muted && app_vu > 15 {
+            let frac = (app_vu as f32 / 1000.0).clamp(0.06, 1.0);
+            let aw = (meter_w * frac).max(3.0);
+            let acol = if app_vu > 850 { rgb(255, 69, 58) } else { rgb(64, 196, 255) };
+            crate::fill_round(dc, px(14) as f32, meter_y, aw, meter_h, 1.0, acol, 1.0);
+        }
 
         // Pause button
         let draw_btn = |rc: RECT, active_col: u32| {

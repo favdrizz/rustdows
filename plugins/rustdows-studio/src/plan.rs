@@ -110,6 +110,47 @@ impl Clock {
     }
 }
 
+/// Thread-safe master recording clock shared between the real-time MMCSS audio thread
+/// and the GPU/WGC video capture thread so both lock onto the exact same monotonic timeline.
+pub(crate) struct SharedClock {
+    begin: std::time::Instant,
+    inner: std::sync::Mutex<Clock>,
+    latest_100ns: std::sync::atomic::AtomicI64,
+    paused_flag: std::sync::atomic::AtomicBool,
+}
+
+impl SharedClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            begin: std::time::Instant::now(),
+            inner: std::sync::Mutex::new(Clock::default()),
+            latest_100ns: std::sync::atomic::AtomicI64::new(0),
+            paused_flag: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn sample_now_100ns(&self, paused_req: bool) -> i64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let real = (self.begin.elapsed().as_nanos() / 100) as i64;
+        let mut c = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_paused() != paused_req {
+            c.set_paused(real, paused_req);
+        }
+        let now = c.tick(real);
+        self.latest_100ns.store(now, Relaxed);
+        self.paused_flag.store(paused_req, Relaxed);
+        now
+    }
+
+    pub(crate) fn latest_100ns(&self) -> i64 {
+        self.latest_100ns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused_flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn silence(now: i64, written: i64) -> i64 {
     let behind = now * HZ / 10_000_000 - written;
@@ -239,5 +280,40 @@ mod tests {
         assert_eq!(pill_at((100, 600, 500, 1030), work, 200, 40, 10), (200, 550));
         assert_eq!(pill_at(MON, work, 200, 40, 10), (860, 982));
         assert_eq!(pill_at((0, 100, 160, 400), work, 200, 40, 10), (10, 410));
+    }
+
+    #[test]
+    fn shared_clock_stays_monotonic_across_concurrent_video_and_audio_threads() {
+        use std::sync::Arc;
+        use std::thread;
+        let clock = Arc::new(SharedClock::new());
+        let c1 = clock.clone();
+        let c2 = clock.clone();
+        let t1 = thread::spawn(move || {
+            let mut prev = 0i64;
+            for i in 0..400 {
+                let paused = (150..220).contains(&i);
+                let cur = c1.sample_now_100ns(paused);
+                assert!(cur >= prev, "video clock went backwards: {cur} < {prev}");
+                prev = cur;
+                if i % 40 == 0 {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        });
+        let t2 = thread::spawn(move || {
+            let mut prev = 0i64;
+            for i in 0..400 {
+                let cur = c2.sample_now_100ns(c2.is_paused());
+                assert!(cur >= prev, "audio clock went backwards: {cur} < {prev}");
+                prev = cur;
+                if i % 50 == 0 {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(clock.latest_100ns() >= 0);
     }
 }

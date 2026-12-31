@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{
             AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -46,6 +46,7 @@ use windows_sys::Win32::{
 };
 
 mod audio;
+mod audio_rt;
 mod cfg;
 mod gpu;
 mod hud;
@@ -506,47 +507,78 @@ impl Drop for Screen {
 }
 
 /// Maximum video textures allowed in-flight between capture and encoder threads.
-/// Safely bounded inside the 16-slot D3D11 `RingPool` so capture never overwrites a texture NVENC is still reading.
+/// Safely bounded inside the 24-slot D3D11 `RingPool` so capture never overwrites a texture MFT is still reading.
 const MAX_VIDEO_IN_FLIGHT: usize = 6;
 
 enum EncoderMsg {
     VideoGpu { tex: mp4::SendCom<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>, n: i64 },
     VideoCpu { px: Vec<u8>, n: i64 },
-    Audio { pcm: Vec<u8>, from: i64 },
 }
 
-/// Lock-free bounded video gate paired with an unbounded audio channel:
-/// excess video frames drop in O(1) under temporary NVENC/NVMe backpressure without blocking
-/// the capture/game loop or ever dropping WASAPI audio packets.
-struct BoundedVideoSender<M> {
-    tx: mpsc::Sender<M>,
+/// Lock-free bounded video gate paired with a dedicated priority audio channel:
+/// excess video frames drop in O(1) under temporary GPU/NVMe backpressure without blocking
+/// the capture/game loop or ever dropping/starving MMCSS WASAPI audio packets.
+struct BoundedVideoSender<V, A> {
+    video_tx: mpsc::Sender<V>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    audio_tx: mpsc::Sender<A>,
+    wake_cond: Arc<(Mutex<bool>, Condvar)>,
     video_in_flight: Arc<AtomicUsize>,
     max_video_in_flight: usize,
     dropped_video: Arc<AtomicU64>,
 }
 
-impl<M> BoundedVideoSender<M> {
-    fn new(max_video_in_flight: usize) -> (Self, mpsc::Receiver<M>, Arc<AtomicUsize>) {
-        let (tx, rx) = mpsc::channel();
+impl<V, A> BoundedVideoSender<V, A> {
+    #[cfg(test)]
+    fn new(
+        max_video_in_flight: usize,
+    ) -> (Self, mpsc::Receiver<V>, mpsc::Receiver<A>, Arc<(Mutex<bool>, Condvar)>, Arc<AtomicUsize>) {
+        let (video_tx, video_rx) = mpsc::channel();
+        let (audio_tx, audio_rx) = mpsc::channel();
+        let wake_cond = Arc::new((Mutex::new(false), Condvar::new()));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let sender = Self {
-            tx,
+            video_tx,
+            audio_tx,
+            wake_cond: wake_cond.clone(),
             video_in_flight: in_flight.clone(),
             max_video_in_flight: max_video_in_flight.max(1),
             dropped_video: Arc::new(AtomicU64::new(0)),
         };
-        (sender, rx, in_flight)
+        (sender, video_rx, audio_rx, wake_cond, in_flight)
+    }
+
+    fn from_existing_audio(
+        max_video_in_flight: usize,
+        audio_tx: mpsc::Sender<A>,
+        wake_cond: Arc<(Mutex<bool>, Condvar)>,
+    ) -> (Self, mpsc::Receiver<V>, Arc<AtomicUsize>) {
+        let (video_tx, video_rx) = mpsc::channel();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let sender = Self {
+            video_tx,
+            audio_tx,
+            wake_cond,
+            video_in_flight: in_flight.clone(),
+            max_video_in_flight: max_video_in_flight.max(1),
+            dropped_video: Arc::new(AtomicU64::new(0)),
+        };
+        (sender, video_rx, in_flight)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.video_in_flight.load(Acquire)
     }
 
     fn has_video_capacity(&self) -> bool {
-        self.video_in_flight.load(Acquire) < self.max_video_in_flight
+        self.in_flight() < self.max_video_in_flight
     }
 
     fn record_drop(&self) {
         self.dropped_video.fetch_add(1, Relaxed);
     }
 
-    fn try_send_video(&self, msg: M) -> bool {
+    fn try_send_video(&self, msg: V) -> bool {
         let reserved = self
             .video_in_flight
             .try_update(AcqRel, Acquire, |cur| (cur < self.max_video_in_flight).then_some(cur + 1))
@@ -555,15 +587,27 @@ impl<M> BoundedVideoSender<M> {
             self.dropped_video.fetch_add(1, Relaxed);
             return false;
         }
-        if self.tx.send(msg).is_err() {
+        if self.video_tx.send(msg).is_err() {
             self.video_in_flight.fetch_sub(1, Release);
             return false;
         }
+        self.wake_cond.1.notify_one();
         true
     }
 
-    fn send_audio(&self, msg: M) -> bool {
-        self.tx.send(msg).is_ok()
+    #[cfg(test)]
+    fn send_audio(&self, msg: A) -> bool {
+        let ok = self.audio_tx.send(msg).is_ok();
+        if ok {
+            self.wake_cond.1.notify_one();
+        }
+        ok
+    }
+
+    fn signal_shutdown(&self) {
+        let mut g = self.wake_cond.0.lock().unwrap_or_else(|e| e.into_inner());
+        *g = true;
+        self.wake_cond.1.notify_all();
     }
 
     #[cfg(test)]
@@ -581,8 +625,9 @@ impl Drop for VideoSlotGuard<'_> {
 }
 
 struct EncoderHandle {
-    sender: Option<BoundedVideoSender<EncoderMsg>>,
+    sender: Option<BoundedVideoSender<EncoderMsg, audio_rt::AudioMsg>>,
     failed: Arc<AtomicBool>,
+    avg_encode_us: Arc<AtomicU32>,
     fps: u32,
     #[cfg_attr(not(test), allow(dead_code))]
     used_hevc: bool,
@@ -590,6 +635,7 @@ struct EncoderHandle {
 }
 
 impl EncoderHandle {
+    #[allow(clippy::too_many_arguments)]
     unsafe fn spawn(
         path: PathBuf,
         w: i32,
@@ -600,36 +646,42 @@ impl EncoderHandle {
         want_audio: bool,
         gpu_mgr: Option<mp4::SendCom<windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>>,
         first_frame: EncoderMsg,
-    ) -> Result<Self, String> {
-        let (sender, rx, in_flight) = BoundedVideoSender::new(MAX_VIDEO_IN_FLIGHT);
+        audio_tx: mpsc::Sender<audio_rt::AudioMsg>,
+        audio_rx: mpsc::Receiver<audio_rt::AudioMsg>,
+        wake_cond: Arc<(Mutex<bool>, Condvar)>,
+        audio_pool: Arc<audio_rt::AudioPacketPool>,
+    ) -> Result<Self, (String, mpsc::Sender<audio_rt::AudioMsg>, mpsc::Receiver<audio_rt::AudioMsg>)> {
+        let (sender, video_rx, in_flight) =
+            BoundedVideoSender::from_existing_audio(MAX_VIDEO_IN_FLIGHT, audio_tx.clone(), wake_cond.clone());
         let failed = Arc::new(AtomicBool::new(false));
         let failed_w = failed.clone();
-        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(u32, bool), String>>(1);
+        let avg_encode_us = Arc::new(AtomicU32::new(0));
+        let ema_w = avg_encode_us.clone();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(u32, bool), (String, mpsc::Receiver<audio_rt::AudioMsg>)>>(1);
 
-        let join = thread::Builder::new()
+        let join = match thread::Builder::new()
             .name("rustdows-encoder".into())
             .spawn(move || unsafe {
                 let _com = ComGuard::mta();
                 let Some(mf) = mp4::Mf::load() else {
-                    let _ = init_tx.send(Err("Media Foundation load failed".into()));
+                    let _ = init_tx.send(Err(("Media Foundation load failed".into(), audio_rx)));
                     return Ok(());
                 };
                 let out = match mp4::Mp4::create(&mf, &path, w, h, fps, bps, codec, want_audio, gpu_mgr.as_ref().map(|m| &m.0)) {
                     Ok(m) => m,
                     Err(e) => {
-                        let _ = init_tx.send(Err(e.message()));
+                        let _ = init_tx.send(Err((e.message(), audio_rx)));
                         return Ok(());
                     }
                 };
                 let first_res = match first_frame {
                     EncoderMsg::VideoGpu { tex, n } => out.frame_on_gpu(&tex.0, n),
                     EncoderMsg::VideoCpu { px, n } => out.frame(&px, n),
-                    EncoderMsg::Audio { .. } => Ok(()),
                 };
                 if let Err(e) = first_res {
                     drop(out);
                     let _ = std::fs::remove_file(&path);
-                    let _ = init_tx.send(Err(e.message()));
+                    let _ = init_tx.send(Err((e.message(), audio_rx)));
                     return Ok(());
                 }
                 let negotiated_fps = out.fps.max(1);
@@ -639,77 +691,149 @@ impl EncoderHandle {
                 let mut last_video_n = 0i64;
                 let mut write_err: Option<windows::core::Error> = None;
 
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        EncoderMsg::VideoGpu { tex, n } => {
-                            let _slot = VideoSlotGuard(&in_flight);
-                            if write_err.is_some() || n <= last_video_n {
-                                continue;
+                let drain_audio = |we: &mut Option<windows::core::Error>| -> bool {
+                    let mut did = false;
+                    while let Ok(a) = audio_rx.try_recv() {
+                        did = true;
+                        if we.is_none() {
+                            if let Err(e) = out.sound(&a.pcm, a.from) {
+                                failed_w.store(true, Relaxed);
+                                *we = Some(e);
                             }
-                            // Encode each captured frame ONCE at its true presentation timestamp `n` (native MP4 VFR):
-                            // never re-encode duplicate copies after a dropped frame so integrated / mid-range GPUs
-                            // self-pace effortlessly under heavy game load without encoder queue snowballing.
+                        }
+                        audio_pool.recycle(a.pcm);
+                    }
+                    did
+                };
+
+                let record_ema = |elapsed_us: u32| {
+                    let prev = ema_w.load(Relaxed);
+                    let next = if prev == 0 { elapsed_us } else { (prev * 7 + elapsed_us) / 8 };
+                    ema_w.store(next, Relaxed);
+                };
+
+                loop {
+                    let mut did_work = drain_audio(&mut write_err);
+                    if let Ok(v) = video_rx.try_recv() {
+                        did_work = true;
+                        let _slot = VideoSlotGuard(&in_flight);
+                        match v {
+                            EncoderMsg::VideoGpu { tex, n } => {
+                                if write_err.is_none() && n > last_video_n {
+                                    let t0 = Instant::now();
+                                    if let Err(e) = out.frame_on_gpu(&tex.0, n) {
+                                        failed_w.store(true, Relaxed);
+                                        write_err = Some(e);
+                                    } else {
+                                        record_ema(t0.elapsed().as_micros().min(500_000) as u32);
+                                        last_video_n = n;
+                                    }
+                                }
+                            }
+                            EncoderMsg::VideoCpu { px, n } => {
+                                if write_err.is_none() && n > last_video_n {
+                                    let t0 = Instant::now();
+                                    if let Err(e) = out.frame(&px, n) {
+                                        failed_w.store(true, Relaxed);
+                                        write_err = Some(e);
+                                    } else {
+                                        record_ema(t0.elapsed().as_micros().min(500_000) as u32);
+                                        last_video_n = n;
+                                    }
+                                }
+                            }
+                        }
+                        // Re-drain audio immediately after each video frame so AAC blocks never wait behind queued video.
+                        continue;
+                    }
+                    if did_work {
+                        continue;
+                    }
+                    let g = wake_cond.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if *g {
+                        drop(g);
+                        break;
+                    }
+                    let _ = wake_cond.1.wait_timeout(g, Duration::from_millis(2));
+                }
+
+                // Final priority drain so trailing audio + video frames queued right before finish() are muxed.
+                let _ = drain_audio(&mut write_err);
+                while let Ok(v) = video_rx.try_recv() {
+                    let _slot = VideoSlotGuard(&in_flight);
+                    if write_err.is_some() {
+                        continue;
+                    }
+                    match v {
+                        EncoderMsg::VideoGpu { tex, n } if n > last_video_n => {
                             if let Err(e) = out.frame_on_gpu(&tex.0, n) {
                                 failed_w.store(true, Relaxed);
                                 write_err = Some(e);
-                                continue;
+                            } else {
+                                last_video_n = n;
                             }
-                            last_video_n = n;
                         }
-                        EncoderMsg::VideoCpu { px, n } => {
-                            let _slot = VideoSlotGuard(&in_flight);
-                            if write_err.is_some() || n <= last_video_n {
-                                continue;
-                            }
+                        EncoderMsg::VideoCpu { px, n } if n > last_video_n => {
                             if let Err(e) = out.frame(&px, n) {
                                 failed_w.store(true, Relaxed);
                                 write_err = Some(e);
-                                continue;
-                            }
-                            last_video_n = n;
-                        }
-                        EncoderMsg::Audio { pcm, from } => {
-                            if write_err.is_some() {
-                                continue;
-                            }
-                            if let Err(e) = out.sound(&pcm, from) {
-                                failed_w.store(true, Relaxed);
-                                write_err = Some(e);
+                            } else {
+                                last_video_n = n;
                             }
                         }
+                        _ => {}
                     }
                 }
+                let _ = drain_audio(&mut write_err);
+
                 let fin = out.finish();
                 match (write_err, fin) {
                     (Some(e), _) | (None, Err(e)) => Err(e.message()),
                     (None, Ok(())) => Ok(()),
                 }
-            })
-            .map_err(|e| e.to_string())?;
+            }) {
+            Ok(j) => j,
+            Err(e) => {
+                let (_, fallback_rx) = mpsc::channel();
+                return Err((e.to_string(), audio_tx, fallback_rx));
+            }
+        };
 
         match init_rx.recv() {
             Ok(Ok((negotiated_fps, used_hevc))) => Ok(Self {
                 sender: Some(sender),
                 failed,
+                avg_encode_us,
                 fps: negotiated_fps,
                 used_hevc,
                 join: Some(join),
             }),
-            Ok(Err(msg)) => {
+            Ok(Err((msg, arx))) => {
+                sender.signal_shutdown();
                 drop(sender);
                 let _ = join.join();
-                Err(msg)
+                Err((msg, audio_tx, arx))
             }
             Err(_) => {
+                sender.signal_shutdown();
                 drop(sender);
                 let _ = join.join();
-                Err("Encoder thread exited during startup".into())
+                let (_, fallback_rx) = mpsc::channel();
+                Err(("Encoder thread exited during startup".into(), audio_tx, fallback_rx))
             }
         }
     }
 
     fn has_failed(&self) -> bool {
         self.failed.load(Relaxed)
+    }
+
+    fn avg_encode_us(&self) -> u32 {
+        self.avg_encode_us.load(Relaxed)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.sender.as_ref().map_or(0, |s| s.in_flight())
     }
 
     fn has_video_capacity(&self) -> bool {
@@ -726,12 +850,15 @@ impl EncoderHandle {
         self.sender.as_ref().is_some_and(|s| s.try_send_video(msg))
     }
 
+    #[cfg(test)]
     fn send_audio(&self, pcm: Vec<u8>, from: i64) -> bool {
-        self.sender.as_ref().is_some_and(|s| s.send_audio(EncoderMsg::Audio { pcm, from }))
+        self.sender.as_ref().is_some_and(|s| s.send_audio(audio_rt::AudioMsg { pcm, from }))
     }
 
     fn finish(mut self) -> Result<(), String> {
-        self.sender.take();
+        if let Some(s) = self.sender.take() {
+            s.signal_shutdown();
+        }
         match self.join.take() {
             Some(j) => j.join().unwrap_or_else(|_| Err("Encoder thread panicked".into())),
             None => Ok(()),
@@ -741,7 +868,9 @@ impl EncoderHandle {
 
 impl Drop for EncoderHandle {
     fn drop(&mut self) {
-        self.sender.take();
+        if let Some(s) = self.sender.take() {
+            s.signal_shutdown();
+        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -750,7 +879,13 @@ impl Drop for EncoderHandle {
 
 enum Source {
     Wgc(wgc::Wgc),
-    Gpu(gpu::Gpu),
+    Gpu {
+        g: gpu::Gpu,
+        backup: Option<wgc::Wgc>,
+        mon_hmon: isize,
+        r: Rt,
+        hide_yellow_border: bool,
+    },
     Gdi(Screen),
 }
 
@@ -758,15 +893,56 @@ impl Source {
     unsafe fn grab_msg(&mut self, pointer: &mut Pointer, show_cursor: bool, n: i64) -> windows::core::Result<EncoderMsg> {
         match self {
             Source::Wgc(w) => Ok(EncoderMsg::VideoGpu { tex: mp4::SendCom(w.grab()?), n }),
-            Source::Gpu(g) => {
-                let p = if show_cursor { pointer.now() } else { None };
-                Ok(EncoderMsg::VideoGpu { tex: mp4::SendCom(g.grab(p)?), n })
+            Source::Gpu { g, backup, mon_hmon, r, hide_yellow_border } => {
+                if backup.is_some() {
+                    g.poll_recover();
+                    if g.stalled_ms() == 0 {
+                        *backup = None;
+                    }
+                }
+                if g.stalled_ms() > 180 && backup.is_none() && *mon_hmon != 0 && wgc::Wgc::supported() {
+                    *backup = wgc::Wgc::open_on_existing_device(
+                        g.device.clone(),
+                        g.ctx.clone(),
+                        g.manager.clone(),
+                        wgc::WgcTarget::Monitor(*mon_hmon),
+                        *r,
+                        show_cursor,
+                        *hide_yellow_border,
+                    )
+                    .ok();
+                }
+                if let Some(bw) = backup.as_mut() {
+                    Ok(EncoderMsg::VideoGpu { tex: mp4::SendCom(bw.grab()?), n })
+                } else {
+                    let p = if show_cursor { pointer.now() } else { None };
+                    Ok(EncoderMsg::VideoGpu { tex: mp4::SendCom(g.grab(p)?), n })
+                }
             }
             Source::Gdi(s) => Ok(EncoderMsg::VideoCpu {
                 px: s.grab(show_cursor.then_some(pointer)).to_vec(),
                 n,
             }),
         }
+    }
+}
+
+/// Adapts capture pacing when weaker iGPUs or heavy 4K games push MFT encode latency up,
+/// while staying 100% uncapped at target/monitor Hz on fast GPUs.
+struct AdaptivePacer {
+    base_interval_100ns: i64,
+}
+
+impl AdaptivePacer {
+    fn new(fps: u32) -> Self {
+        Self { base_interval_100ns: (10_000_000 / fps.max(1) as i64).max(1_000) }
+    }
+
+    fn next_interval_100ns(&self, avg_encode_us: u32, in_flight: usize) -> i64 {
+        if avg_encode_us < 2_500 && in_flight < 4 {
+            return self.base_interval_100ns;
+        }
+        ((avg_encode_us as i64) * 12).clamp(self.base_interval_100ns, 333_333)
     }
 }
 
@@ -798,6 +974,7 @@ impl Drop for HiResTimer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn open_source(
     mf: &mp4::Mf,
     cfg: &RecorderConfig,
@@ -808,12 +985,17 @@ unsafe fn open_source(
     bps_scale: f64,
     want_audio: bool,
     path: &Path,
+    audio_tx: mpsc::Sender<audio_rt::AudioMsg>,
+    audio_rx: mpsc::Receiver<audio_rt::AudioMsg>,
+    wake_cond: Arc<(Mutex<bool>, Condvar)>,
+    audio_pool: Arc<audio_rt::AudioPacketPool>,
 ) -> Result<(Source, EncoderHandle), String> {
     let scaled_bps = |vw: i32, vh: i32| -> u32 {
         let raw = plan::bitrate_for(vw, vh, fps, cfg.quality, cfg.codec);
         ((raw as f64 * bps_scale).round() as u32).max(4_000_000)
     };
-    let try_open_wgc = |target: wgc::WgcTarget| -> Option<(Source, EncoderHandle)> {
+    let mut audio_slot = Some((audio_tx, audio_rx));
+    let try_open_wgc = |target: wgc::WgcTarget, slot: &mut Option<(mpsc::Sender<audio_rt::AudioMsg>, mpsc::Receiver<audio_rt::AudioMsg>)>| -> Option<(Source, EncoderHandle)> {
         if !wgc::Wgc::supported() {
             return None;
         }
@@ -821,7 +1003,8 @@ unsafe fn open_source(
         let (vw, vh) = w.size;
         let bps = scaled_bps(vw, vh);
         let tex = w.grab().ok()?;
-        let enc = EncoderHandle::spawn(
+        let (atx, arx) = slot.take()?;
+        match EncoderHandle::spawn(
             path.to_path_buf(),
             vw,
             vh,
@@ -831,18 +1014,27 @@ unsafe fn open_source(
             want_audio,
             Some(mp4::SendCom(w.manager.clone())),
             EncoderMsg::VideoGpu { tex: mp4::SendCom(tex), n: 0 },
-        )
-        .ok()?;
-        Some((Source::Wgc(w), enc))
+            atx,
+            arx,
+            wake_cond.clone(),
+            audio_pool.clone(),
+        ) {
+            Ok(enc) => Some((Source::Wgc(w), enc)),
+            Err((_, atx, arx)) => {
+                *slot = Some((atx, arx));
+                None
+            }
+        }
     };
 
-    let try_open_dxgi = || -> Option<(Source, EncoderHandle)> {
+    let try_open_dxgi = |slot: &mut Option<(mpsc::Sender<audio_rt::AudioMsg>, mpsc::Receiver<audio_rt::AudioMsg>)>| -> Option<(Source, EncoderHandle)> {
         let (vw, vh) = plan::video_size(r.2 - r.0, r.3 - r.1);
         let bps = scaled_bps(vw, vh);
         let mut g = gpu::Gpu::open(mf, r, (vw, vh))?;
         let p = if cfg.show_cursor { Pointer::new(r).now() } else { None };
         let tex = g.grab(p).ok()?;
-        let enc = EncoderHandle::spawn(
+        let (atx, arx) = slot.take()?;
+        match EncoderHandle::spawn(
             path.to_path_buf(),
             vw,
             vh,
@@ -852,36 +1044,53 @@ unsafe fn open_source(
             want_audio,
             Some(mp4::SendCom(g.manager.clone())),
             EncoderMsg::VideoGpu { tex: mp4::SendCom(tex), n: 0 },
-        )
-        .ok()?;
-        Some((Source::Gpu(g), enc))
+            atx,
+            arx,
+            wake_cond.clone(),
+            audio_pool.clone(),
+        ) {
+            Ok(enc) => Some((
+                Source::Gpu {
+                    g,
+                    backup: None,
+                    mon_hmon: monitor_hmon,
+                    r,
+                    hide_yellow_border: cfg.hide_yellow_border,
+                },
+                enc,
+            )),
+            Err((_, atx, arx)) => {
+                *slot = Some((atx, arx));
+                None
+            }
+        }
     };
 
     match cfg.mode {
         CaptureMode::Window => {
             if let Some(hw) = target_hwnd
-                && let Some(opened) = try_open_wgc(wgc::WgcTarget::Window(hw))
+                && let Some(opened) = try_open_wgc(wgc::WgcTarget::Window(hw), &mut audio_slot)
             {
                 return Ok(opened);
             }
-            if let Some(opened) = try_open_dxgi() {
+            if let Some(opened) = try_open_dxgi(&mut audio_slot) {
                 return Ok(opened);
             }
         }
         CaptureMode::Monitor => {
             // Prefer DXGI Desktop Duplication first on full monitor: direct scanout captures
             // Exclusive Fullscreen / Direct-Flip & stretched games with zero DWM overhead or yellow border.
-            if let Some(opened) = try_open_dxgi() {
+            if let Some(opened) = try_open_dxgi(&mut audio_slot) {
                 return Ok(opened);
             }
             if monitor_hmon != 0
-                && let Some(opened) = try_open_wgc(wgc::WgcTarget::Monitor(monitor_hmon))
+                && let Some(opened) = try_open_wgc(wgc::WgcTarget::Monitor(monitor_hmon), &mut audio_slot)
             {
                 return Ok(opened);
             }
         }
         CaptureMode::Region => {
-            if let Some(opened) = try_open_dxgi() {
+            if let Some(opened) = try_open_dxgi(&mut audio_slot) {
                 return Ok(opened);
             }
         }
@@ -895,7 +1104,23 @@ unsafe fn open_source(
         px: screen.grab(cfg.show_cursor.then_some(&mut ptr)).to_vec(),
         n: 0,
     };
-    let enc = EncoderHandle::spawn(path.to_path_buf(), vw, vh, fps, bps, cfg::VideoCodec::H264, want_audio, None, first)?;
+    let (atx, arx) = audio_slot.take().ok_or("Audio channel exhausted")?;
+    let enc = EncoderHandle::spawn(
+        path.to_path_buf(),
+        vw,
+        vh,
+        fps,
+        bps,
+        cfg::VideoCodec::H264,
+        want_audio,
+        None,
+        first,
+        atx,
+        arx,
+        wake_cond,
+        audio_pool,
+    )
+    .map_err(|(m, _, _)| m)?;
     Ok((Source::Gdi(screen), enc))
 }
 
@@ -923,15 +1148,58 @@ unsafe fn capture(
         return Err(t!("В этой Windows нет Media Foundation: установите Media Feature Pack", "This Windows has no Media Foundation: install the Media Feature Pack", tr: "Bu Windows'ta Media Foundation bulunamadı: Media Feature Pack yükleyin", zh: "此 Windows 缺少 Media Foundation：请安装媒体功能包", tw: "此 Windows 缺少 Media Foundation：請安裝媒體功能套件", uk: "У цій Windows немає Media Foundation: установіть Media Feature Pack").into());
     };
     let want_audio = cfg.app_audio != AppAudioMode::Muted || cfg.mic_enabled;
+    let clock = Arc::new(plan::SharedClock::new());
+    let audio_pool = Arc::new(audio_rt::AudioPacketPool::new(audio_rt::POOL_INITIAL));
+    let (audio_tx, audio_rx) = mpsc::channel::<audio_rt::AudioMsg>();
+    let wake_cond = Arc::new((Mutex::new(false), Condvar::new()));
 
-    // Warm WASAPI streams BEFORE grabbing video frame 0 so frame 0 (pts=0) and audio sample 0 start together
-    // without a 50–150 ms post-frame-0 activation gap.
-    let mut audio_eng = audio::AudioEngine::open(cfg, audio_pid, path, live);
-    let result = match open_source(&mf, cfg, target_hwnd, r, monitor_hmon, fps, bps_scale, want_audio, path) {
+    // Spawn the real-time MMCSS "Pro Audio" thread BEFORE grabbing video frame 0 so WASAPI warms in parallel
+    // with D3D11/WGC/MediaFoundation startup and aligns sample 0 to frame 0 via `signal_start()`.
+    let audio_rt_handle = if want_audio {
+        let atx_rt = audio_tx.clone();
+        let wc_rt = wake_cond.clone();
+        Some(audio_rt::AudioRuntimeHandle::spawn(
+            cfg,
+            audio_pid,
+            target_hwnd,
+            path,
+            clock.clone(),
+            live,
+            audio_pool.clone(),
+            move |msg| {
+                let ok = atx_rt.send(msg).is_ok();
+                if ok {
+                    wc_rt.1.notify_one();
+                }
+                ok
+            },
+        ))
+    } else {
+        None
+    };
+
+    let result = match open_source(
+        &mf,
+        cfg,
+        target_hwnd,
+        r,
+        monitor_hmon,
+        fps,
+        bps_scale,
+        want_audio,
+        path,
+        audio_tx,
+        audio_rx,
+        wake_cond,
+        audio_pool,
+    ) {
         Ok((mut source, encoder)) => {
-            let recorded = record(
+            if let Some(rt) = audio_rt_handle.as_ref() {
+                rt.signal_start();
+            }
+            let (recorded, final_video_end) = record(
                 &mut source,
-                &mut audio_eng,
+                &clock,
                 &encoder,
                 r,
                 unlimited,
@@ -942,7 +1210,9 @@ unsafe fn capture(
                 time_100ns,
                 fps_atom,
             );
-            audio_eng.finish();
+            if let Some(rt) = audio_rt_handle {
+                rt.stop_and_flush(final_video_end);
+            }
             let closed = encoder.finish();
             match (recorded, closed) {
                 (Err(why), Err(_)) => Err(why.message()),
@@ -952,7 +1222,7 @@ unsafe fn capture(
             }
         }
         Err(e) => {
-            audio_eng.finish();
+            drop(audio_rt_handle);
             let _ = std::fs::remove_file(library::companion_mic_wav(path));
             Err(e)
         }
@@ -967,7 +1237,7 @@ unsafe fn capture(
 #[allow(clippy::too_many_arguments)]
 unsafe fn record(
     source: &mut Source,
-    audio_eng: &mut audio::AudioEngine,
+    clock: &plan::SharedClock,
     encoder: &EncoderHandle,
     r: Rt,
     unlimited: bool,
@@ -977,36 +1247,28 @@ unsafe fn record(
     paused: &AtomicBool,
     time_100ns: &AtomicI64,
     fps_atom: &AtomicU32,
-) -> windows::core::Result<Option<String>> {
+) -> (windows::core::Result<Option<String>>, i64) {
     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     let mut pointer = Pointer::new(r);
     let timer = HiResTimer::new();
-    // Drain WASAPI pre-roll buffered during D3D11/WGC/encoder startup so t=0 aligns with frame 0.
-    audio_eng.flush_preroll();
     let fps = encoder.fps.max(1);
-    let (begin, mut clock) = (Instant::now(), plan::Clock::default());
-    let (mut last, mut written) = (0i64, 0i64);
+    let pacer = AdaptivePacer::new(fps);
+    let (mut last, mut last_grab_100ns) = (0i64, 0i64);
     let mut fps_win_start = 0i64;
     let mut fps_win_frames = 0u32;
-    let mut was_paused = false;
     let mut last_bat_check = 0i64;
     let mut early_note: Option<String> = None;
-    let want_audio = audio_eng.wants_audio_stream();
+    let mut rec_err: Option<windows::core::Error> = None;
 
     while !until.load(Relaxed) && !encoder.has_failed() {
         let round = Instant::now();
-        let real = ((round - begin).as_nanos() / 100) as i64;
         let p = paused.load(Relaxed);
-        if p != was_paused {
-            clock.set_paused(real, p);
-            was_paused = p;
-        }
-        let now = clock.tick(real);
+        let now = clock.sample_now_100ns(p);
         time_100ns.store(now, Relaxed);
 
         // Laptop critical-battery auto-save: finalize cleanly at <= 5% before sudden power loss corrupts the MP4.
-        if battery_guard && real - last_bat_check >= 20_000_000 {
-            last_bat_check = real;
+        if battery_guard && now - last_bat_check >= 20_000_000 {
+            last_bat_check = now;
             let bat = rustdows_common::power::battery_status();
             if bat.is_critical() {
                 early_note = Some(
@@ -1024,13 +1286,22 @@ unsafe fn record(
             }
         }
 
+        let interval = pacer.next_interval_100ns(encoder.avg_encode_us(), encoder.in_flight());
         if !p {
             let n = now * fps as i64 / 10_000_000;
-            if n > last {
+            if n > last && now - last_grab_100ns >= interval - 1_500 {
                 if encoder.has_video_capacity() {
-                    let msg = source.grab_msg(&mut pointer, show_cursor, n)?;
-                    if encoder.try_send_video(msg) {
-                        fps_win_frames = fps_win_frames.saturating_add(1);
+                    match source.grab_msg(&mut pointer, show_cursor, n) {
+                        Ok(msg) => {
+                            if encoder.try_send_video(msg) {
+                                fps_win_frames = fps_win_frames.saturating_add(1);
+                                last_grab_100ns = now;
+                            }
+                        }
+                        Err(e) => {
+                            rec_err = Some(e);
+                            break;
+                        }
                     }
                 } else {
                     encoder.record_drop();
@@ -1047,15 +1318,12 @@ unsafe fn record(
                 }
             }
         }
-        if want_audio
-            && !audio_eng.pump_to_clock(now, p, false, &mut written, |chunk, from| encoder.send_audio(chunk, from))
-        {
-            break;
-        }
         let next_100ns = if p {
             250_000 // 25 ms idle poll while paused
         } else {
-            ((last + 1) * 10_000_000 / fps as i64 + 1 - now).max(2_500)
+            let by_fps = (last + 1) * 10_000_000 / fps as i64 + 1 - now;
+            let by_pace = last_grab_100ns + interval - now;
+            by_fps.max(by_pace).max(2_500)
         };
         let spent = (round.elapsed().as_nanos() / 100) as i64;
         let wait = next_100ns - spent;
@@ -1066,12 +1334,12 @@ unsafe fn record(
             }
         }
     }
-    // Flush the remaining ~20 ms jitter cushion up to the exact end of the final video frame on Stop.
-    if want_audio && !encoder.has_failed() {
-        let final_video_end = ((last + 1) * 10_000_000 / fps as i64).max(time_100ns.load(Relaxed));
-        let _ = audio_eng.pump_to_clock(final_video_end, false, true, &mut written, |chunk, from| encoder.send_audio(chunk, from));
-    }
-    Ok(early_note)
+    let final_video_end = ((last + 1) * 10_000_000 / fps as i64).max(clock.latest_100ns());
+    let res = match rec_err {
+        Some(e) => Err(e),
+        None => Ok(early_note),
+    };
+    (res, final_video_end)
 }
 
 unsafe fn init_dpi_awareness() {
@@ -1104,8 +1372,9 @@ mod tests {
 
     #[test]
     fn async_encoder_drops_excess_frames_without_blocking_capture() {
-        let (tx, rx, in_flight) = BoundedVideoSender::<(bool, u64)>::new(MAX_VIDEO_IN_FLIGHT);
-        // Simulate stalled encoder: send 20 video frames + 4 audio packets without draining rx.
+        let (tx, video_rx, audio_rx, wake_cond, in_flight) =
+            BoundedVideoSender::<(bool, u64), (bool, u64)>::new(MAX_VIDEO_IN_FLIGHT);
+        // Simulate stalled encoder: send 20 video frames + 4 audio packets without draining queues.
         let mut accepted_video = 0usize;
         let t0 = Instant::now();
         for i in 0..20u64 {
@@ -1120,22 +1389,36 @@ mod tests {
         assert_eq!(accepted_video, MAX_VIDEO_IN_FLIGHT);
         assert_eq!(tx.dropped_count(), (20 - MAX_VIDEO_IN_FLIGHT) as u64);
         assert_eq!(in_flight.load(std::sync::atomic::Ordering::Acquire), MAX_VIDEO_IN_FLIGHT);
+        let _ = wake_cond;
 
-        // Drain the queued items on the consumer side and confirm audio was preserved intact.
+        // Drain priority audio FIRST, then bounded video slots.
         drop(tx);
-        let mut got_video = 0usize;
         let mut got_audio = 0usize;
-        while let Ok((is_video, _)) = rx.recv() {
-            if is_video {
-                got_video += 1;
-                in_flight.fetch_sub(1, std::sync::atomic::Ordering::Release);
-            } else {
-                got_audio += 1;
-            }
+        while let Ok((is_video, _)) = audio_rx.recv() {
+            assert!(!is_video);
+            got_audio += 1;
+        }
+        let mut got_video = 0usize;
+        while let Ok((is_video, _)) = video_rx.recv() {
+            assert!(is_video);
+            got_video += 1;
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
         assert_eq!(got_video, MAX_VIDEO_IN_FLIGHT);
         assert_eq!(got_audio, 4);
         assert_eq!(in_flight.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn adaptive_pacer_stays_uncapped_on_fast_gpu_and_smooths_cadence_under_backpressure() {
+        let pacer = AdaptivePacer::new(180);
+        let base = 10_000_000 / 180; // ~55_555 (5.55 ms)
+        // Fast GPU (< 2.5 ms encode, low queue): zero throttling.
+        assert_eq!(pacer.next_interval_100ns(1_400, 1), base);
+        // Mid/weak iGPU under load (6.5 ms encode): widens smoothly to 1.2x encode time (78_000 * 100ns = 7.8 ms).
+        assert_eq!(pacer.next_interval_100ns(6_500, 5), 78_000);
+        // Extreme stall caps cleanly at 30 FPS floor (333_333 * 100ns = 33.3 ms).
+        assert_eq!(pacer.next_interval_100ns(60_000, 6), 333_333);
     }
 
     /// Uploads 4 shifted high-detail textured/checkerboard+gradient 1920x1080 frames (simulating moving game detail)
@@ -1177,6 +1460,9 @@ mod tests {
                 let g = gpu::Gpu::prepare(&mf, (0, 0, w, h), (w, h)).expect("D3D11 GPU");
                 let bps = plan::bitrate_for(w, h, fps, cfg::QualityPreset::ScreenIdentical, cfg::VideoCodec::AutoHevc);
                 let textures: Vec<_> = px_frames.iter().map(|px| g.upload(px).expect("upload")).collect();
+                let pool = Arc::new(audio_rt::AudioPacketPool::new(audio_rt::POOL_INITIAL));
+                let (audio_tx, audio_rx) = mpsc::channel::<audio_rt::AudioMsg>();
+                let wake_cond = Arc::new((Mutex::new(false), Condvar::new()));
                 let t_spawn = Instant::now();
                 let enc = EncoderHandle::spawn(
                     path.clone(),
@@ -1188,6 +1474,10 @@ mod tests {
                     true,
                     Some(mp4::SendCom(g.manager.clone())),
                     EncoderMsg::VideoGpu { tex: mp4::SendCom(textures[0].clone()), n: 0 },
+                    audio_tx,
+                    audio_rx,
+                    wake_cond,
+                    pool,
                 )
                 .expect("async encoder spawn");
                 let startup_ms = t_spawn.elapsed().as_secs_f64() * 1000.0;

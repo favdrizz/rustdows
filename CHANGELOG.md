@@ -2,6 +2,24 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v1.0.0
+
+### Added & Fixed
+- **Dedicated Real-Time MMCSS `"Pro Audio"` Capture Engine (`plugins/rustdows-studio/src/audio_rt.rs`, `audio.rs`, `plan.rs`):**
+  - Decoupled all WASAPI loopback and microphone capture onto a dedicated `rustdows-audio-rt` thread promoted to Windows MMCSS `"Pro Audio"` (`AVRT_PRIORITY_CRITICAL` via dynamic `avrt.dll` with `THREAD_PRIORITY_TIME_CRITICAL` fallback), synchronized with the capture loop via a monotonic `SharedClock`. Video stalls, Alt+Tab transitions, or DXGI `ACCESS_LOST` events can no longer interrupt or stretch game audio.
+  - Added `IMMNotificationClient` endpoint notifications for `0 ms` default playback/microphone hot-swap detection (USB/Bluetooth headsets, HDMI monitors, speakers), event-driven `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` packet waking with polling fallback, and non-blocking `PendingProcessLoopback` activation.
+  - Added Smart Auto multi-output capture (`pick_secondary_loopback_id` + `mix_to_pcm16_with_aux`) so dual-output setups (speakers + USB gaming headset / separate `eCommunications` chat device) capture both game and voice audio simultaneously, plus dynamic launcher→game PID handoff tracking (`AppTargetSpec` + `match_spawned_game_pid`) that follows spawned game subprocesses (e.g. `VALORANT.exe -> Shipping`) without leaking unrelated system audio in `TargetAppOnly` mode.
+  - Expanded silence-aware & drift-adaptive `SourceFifo` (`32 ms` jitter cushion, `200 ms` ceiling, `push_loopback_anchored` idle-silence→gunshot attack preservation, smooth `1.0018x` / `0.9992x` fractional resampling with `128`-frame cross-fade guard) to absorb fast USB microphone crystal skew without clicks or overflow.
+  - Added pre-allocated `AudioPacketPool` recycling (`16` initial / `32` max `4 KB` PCM16 buffers) eliminating hot-path audio allocations.
+- **Priority Dual-Channel Encoder, Universal GPU Optimization & `AdaptivePacer` (`main.rs`, `gpu.rs`, `wgc.rs`, `mp4.rs`):**
+  - Upgraded `EncoderHandle` to separate priority `audio_rx` + bounded `video_rx` channels with `Condvar` waking: every pending audio block is drained and recycled *before* encoding each video frame, guaranteeing heavy 4K/180FPS encoding never starves AAC packets.
+  - Increased D3D11 `RingPool` from `16` to `24` surfaces, removed redundant per-frame `ctx.Flush()` stalls in `gpu.rs` and `wgc.rs`, reduced DXGI `DuplicateOutput` recovery retry from `250 ms` to `60 ms`, and added zero-copy `Wgc::open_on_existing_device` monitor hot-backup when DXGI stalls for `> 180 ms`.
+  - Added `GpuVendor` detection via `IMFDXGIDeviceManager` (`NVIDIA`, `AMD AMF`, `Intel QuickSync`, `Qualcomm`) enabling low-latency single-frame MFT turnaround on AMD/Intel/Qualcomm while preserving NVENC quality (with `BPictureCount = 0` universally), and upgraded AAC-LC encoding to `256 kbps` with automatic `192 kbps` fallback.
+  - Added `AdaptivePacer` staying `100%` uncapped on fast GPUs while smoothly widening capture intervals (`1.2×` EMA encode time, `30 FPS` floor) under iGPU or heavy 4K backpressure.
+- **Studio Output-Device Picker & Live HUD Game-Audio Meter (`studio.rs`, `hud.rs`, `cfg.rs`):**
+  - Added persistent `output_device_id` (`out_dev_id=...`) and an interactive `Hit::OutputDevPick` dropdown in Card 4 (`Otomatik: Tüm oyun & kulaklık çıkışları` with automatic `Çift Çıkış` badge on multi-output PCs, or pin any specific headset/speaker endpoint).
+  - Added a live game/app audio mini-meter bar inside the floating recording HUD reading `app_peak_vu`.
+
 ## v0.9.9
 
 ### Added & Fixed

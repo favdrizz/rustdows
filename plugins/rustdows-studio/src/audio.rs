@@ -20,7 +20,7 @@ use std::{
     mem::{size_of, zeroed},
     path::Path,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -52,16 +52,19 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa0
 
 /// Native Media Foundation AAC-LC frame size (`1024` stereo frames = `21.333 ms` at `48 kHz`).
 pub(super) const AAC_BLOCK_FRAMES: usize = 1024;
-/// `20 ms` (`960` frames) jitter cushion absorbs asynchronous `10 ms` WASAPI hardware interrupts
-/// so neither `app` nor `mic` underruns during normal operation.
-const JITTER_CUSHION_FRAMES: i64 = HZ * 20 / 1000;
-/// `110 ms` (`5,280` frames) drift ceiling before smooth cross-fade trim keeps multi-hour recordings
-/// locked to `< 35 ms` A/V sync even across independent USB crystal clocks.
-const MAX_FIFO_FRAMES: usize = (HZ as usize) * 110 / 1000;
-const TRIM_TARGET_FRAMES: usize = (HZ as usize) * 30 / 1000;
+/// `32 ms` (`1,536` frames) jitter cushion absorbs asynchronous WASAPI hardware interrupts
+/// and brief game-loading spikes without ever underrunning.
+pub(super) const JITTER_CUSHION_FRAMES: i64 = HZ * 32 / 1000;
+/// Smooth click-free fractional drift adaptation bounds:
+/// above `85 ms` gently consume `1.0018x`, melting USB crystal drift with zero audible clicks;
+/// hard `200 ms` ceiling retains a `128`-frame cosine cross-fade guard for runaway drivers.
+const DRIFT_HIGH_FRAMES: usize = (HZ as usize) * 85 / 1000;
+const DRIFT_LOW_FRAMES: usize = (HZ as usize) * 14 / 1000;
+const MAX_FIFO_FRAMES: usize = (HZ as usize) * 200 / 1000;
+const TRIM_TARGET_FRAMES: usize = (HZ as usize) * 45 / 1000;
 /// `32` frames (`0.67 ms`) cosine micro-fade prevents clicks when WASAPI loopback pauses/resumes packets.
 const MICRO_FADE_FRAMES: usize = 32;
-const DRIFT_CROSSFADE_FRAMES: usize = 64;
+const DRIFT_CROSSFADE_FRAMES: usize = 128;
 /// `160 ms` (`7,680` frames) voice hold prevents noise-gate chatter between speech syllables.
 const GATE_HOLD_FRAMES: usize = (HZ as usize) * 160 / 1000;
 const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -146,6 +149,156 @@ pub(crate) struct AppTarget {
     pub exe: String,
     pub is_iconic: bool,
     pub is_fullscreen_like: bool,
+}
+
+/// Identifies a target game/application across launcher→game process handoffs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AppTargetSpec {
+    pub initial_pid: u32,
+    #[allow(dead_code)]
+    pub target_hwnd: Option<isize>,
+    pub exe_stem: String,
+    pub exe_path: String,
+}
+
+impl AppTargetSpec {
+    pub(crate) unsafe fn from_pid_and_hwnd(initial_pid: u32, target_hwnd: Option<isize>) -> Self {
+        let mut pid = initial_pid;
+        if pid == 0 && let Some(hw) = target_hwnd && hw != 0 {
+            GetWindowThreadProcessId(windows::Win32::Foundation::HWND(hw as _), Some(&mut pid));
+        }
+        let exe_path = exe_path_of_pid(pid);
+        let exe_stem = Path::new(&exe_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self { initial_pid: pid, target_hwnd, exe_stem, exe_path }
+    }
+}
+
+fn stem_lower(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Matches a newly spawned game/child audio PID when a launcher (`VALORANT.exe`, Riot Client, Steam, Electron)
+/// spawns its actual audio-producing process after recording started.
+pub(crate) fn match_spawned_game_pid(
+    spec: &AppTargetSpec,
+    active_sessions: &[(String, u32, String)],
+    fg_pid_and_exe: Option<(u32, String, bool)>,
+) -> Option<u32> {
+    if spec.initial_pid != 0 && active_sessions.iter().any(|(_, pid, _)| *pid == spec.initial_pid) {
+        return Some(spec.initial_pid);
+    }
+    if !spec.exe_stem.is_empty() {
+        if let Some((_, spid, _)) = active_sessions.iter().find(|(_, _, spath)| {
+            let st = stem_lower(spath);
+            same_app_family(&st, spath, &spec.exe_stem, &spec.exe_path)
+        }) {
+            return Some(*spid);
+        }
+    }
+    if let Some((fg_pid, fg_path, is_fullscreen_like)) = fg_pid_and_exe
+        && is_fullscreen_like
+        && fg_pid != 0
+        && !is_generic_host_stem(&stem_lower(&fg_path))
+        && active_sessions.iter().any(|(_, spid, _)| *spid == fg_pid)
+    {
+        return Some(fg_pid);
+    }
+    None
+}
+
+/// Chooses an optional secondary playback endpoint for Smart Auto multi-output game capture
+/// so dual setups (e.g. Realtek speakers + USB gaming headset / HDMI monitor / separate `eCommunications`)
+/// capture 100% of game and chat audio. Returns `None` when the user pinned an explicit output device.
+pub(super) fn pick_secondary_loopback_id(
+    explicit_out_id: &str,
+    primary_id: &str,
+    comm_default_id: Option<&str>,
+    active_session_endpoints: &[String],
+) -> Option<String> {
+    if !explicit_out_id.is_empty() {
+        return None;
+    }
+    if let Some(id) = active_session_endpoints.iter().find(|id| !id.is_empty() && id.as_str() != primary_id) {
+        return Some(id.clone());
+    }
+    if let Some(cid) = comm_default_id
+        && !cid.is_empty()
+        && cid != primary_id
+    {
+        return Some(cid.to_string());
+    }
+    None
+}
+
+/// Lists all currently active (`AudioSessionStateActive`) render sessions across every active playback endpoint.
+pub(crate) unsafe fn list_active_audio_sessions() -> Vec<(String, u32, String)> {
+    let mut out = Vec::new();
+    let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        return out;
+    };
+    let Ok(col) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        return out;
+    };
+    let count = col.GetCount().unwrap_or(0);
+    let my_pid = std::process::id();
+    for i in 0..count {
+        let Ok(dev) = col.Item(i) else { continue };
+        let Some(dev_id) = rustdows_common::audio::dev_id(&dev) else { continue };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+        let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+        let sc = se.GetCount().unwrap_or(0);
+        for s in 0..sc {
+            let Ok(ctrl) = se.GetSession(s) else { continue };
+            let Ok(state) = ctrl.GetState() else { continue };
+            if state.0 != 1 /* AudioSessionStateActive */ {
+                continue;
+            }
+            let Ok(c2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let Ok(pid) = c2.GetProcessId() else { continue };
+            if pid == 0 || pid == my_pid {
+                continue;
+            }
+            out.push((dev_id.clone(), pid, exe_path_of_pid(pid)));
+        }
+    }
+    out
+}
+
+pub(crate) unsafe fn comm_default_render_id() -> Option<String> {
+    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let dev = enumerator.GetDefaultAudioEndpoint(eRender, eCommunications).ok()?;
+    rustdows_common::audio::dev_id(&dev)
+}
+
+pub(crate) unsafe fn foreground_app_audio_hint() -> Option<(u32, String, bool)> {
+    let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+    if fg.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, &mut pid);
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut fs_like = false;
+    if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(fg, &mut rc) != 0 {
+        let mon = windows_sys::Win32::Graphics::Gdi::MonitorFromWindow(fg, windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+        let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFO = zeroed();
+        mi.cbSize = size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>() as u32;
+        if windows_sys::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi) != 0 {
+            let mw = mi.rcMonitor.right - mi.rcMonitor.left;
+            let mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+            fs_like = (rc.right - rc.left) >= mw && (rc.bottom - rc.top) >= mh;
+        }
+    }
+    Some((pid, exe_path_of_pid(pid), fs_like))
 }
 
 unsafe fn exe_path_of_pid(pid: u32) -> String {
@@ -499,118 +652,34 @@ fn decode_raw_bytes_to_stereo_frames(raw: &[u8], frames: usize, channels: usize,
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationWaiter {
-    state: Arc<(Mutex<Option<HRESULT>>, Condvar)>,
+    hr: Arc<std::sync::atomic::AtomicI32>,
+    done: Arc<AtomicBool>,
+    wake_event: isize,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationWaiter_Impl {
     fn ActivateCompleted(&self, _op: windows_core::Ref<'_, IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
-        let (lock, cvar) = &*self.state;
-        if let Ok(mut g) = lock.lock() {
-            *g = Some(HRESULT(0));
-            cvar.notify_all();
+        self.hr.store(0, Relaxed);
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if self.wake_event != 0 {
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(self.wake_event as windows_sys::Win32::Foundation::HANDLE) };
         }
         Ok(())
     }
 }
 
-struct CoMemGuard(*mut WAVEFORMATEX);
-impl Drop for CoMemGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CoTaskMemFree(Some(self.0.cast())) };
-        }
-    }
+/// Non-blocking in-flight `ActivateAudioInterfaceAsync` process-loopback activation so the real-time
+/// audio thread never blocks for 3 seconds waiting on Windows Audio Engine.
+pub(super) struct PendingProcessLoopback {
+    op: IActivateAudioInterfaceAsyncOperation,
+    done: Arc<AtomicBool>,
+    pid: u32,
+    started: Instant,
+    _prop: PROPVARIANT,
 }
 
-struct WasapiStream {
-    client: IAudioClient,
-    capture: IAudioCaptureClient,
-    channels: usize,
-    src_hz: u32,
-    fmt: SampleFmt,
-    resample_phase: f64,
-    prev_lr: [f32; 2],
-    has_prev: bool,
-    scratch: Vec<f32>,
-}
-
-impl WasapiStream {
-    unsafe fn from_client(client: IAudioClient, extra_flags: u32, allow_mix_query: bool) -> Option<Self> {
-        let auto_flags = extra_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        // 1) Fast path: direct 48 kHz stereo Float32 (always required for process loopback where GetMixFormat returns E_NOTIMPL).
-        let fmt2 = float48_format(2);
-        if client.Initialize(AUDCLNT_SHAREMODE_SHARED, auto_flags, 5_000_000, 0, &fmt2, None).is_ok() {
-            let capture: IAudioCaptureClient = client.GetService().ok()?;
-            client.Start().ok()?;
-            return Some(Self {
-                client,
-                capture,
-                channels: 2,
-                src_hz: HZ as u32,
-                fmt: SampleFmt::F32,
-                resample_phase: 0.0,
-                prev_lr: [0.0, 0.0],
-                has_prev: false,
-                scratch: Vec::new(),
-            });
-        }
-        if !allow_mix_query {
-            return None;
-        }
-        // 2) Device native channel count (1ch mono mic, 6ch/8ch 5.1/7.1 surround headset) converted to 48 kHz Float32 by WASAPI.
-        let mix_ptr = client.GetMixFormat().ok()?;
-        let _guard = CoMemGuard(mix_ptr);
-        let native_ch = (*mix_ptr).nChannels.clamp(1, 16);
-        let fmt_n = float48_format(native_ch);
-        if client.Initialize(AUDCLNT_SHAREMODE_SHARED, auto_flags, 5_000_000, 0, &fmt_n, None).is_ok() {
-            let capture: IAudioCaptureClient = client.GetService().ok()?;
-            client.Start().ok()?;
-            return Some(Self {
-                client,
-                capture,
-                channels: native_ch as usize,
-                src_hz: HZ as u32,
-                fmt: SampleFmt::F32,
-                resample_phase: 0.0,
-                prev_lr: [0.0, 0.0],
-                has_prev: false,
-                scratch: Vec::new(),
-            });
-        }
-        // 3) Raw device mix format fallback with in-engine decoding & resampling.
-        let (channels, src_hz, fmt) = parse_waveformat(mix_ptr)?;
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, extra_flags, 5_000_000, 0, mix_ptr, None).ok()?;
-        let capture: IAudioCaptureClient = client.GetService().ok()?;
-        client.Start().ok()?;
-        Some(Self {
-            client,
-            capture,
-            channels,
-            src_hz,
-            fmt,
-            resample_phase: 0.0,
-            prev_lr: [0.0, 0.0],
-            has_prev: false,
-            scratch: Vec::with_capacity(4096),
-        })
-    }
-
-    /// Opens per-application process loopback including all child audio subprocesses of `pid`.
-    unsafe fn open_process_loopback(pid: u32) -> Option<Self> {
-        if pid == 0 {
-            return None;
-        }
-        let tree_pid = resolve_audio_tree_pid(pid);
-        Self::open_process_loopback_exact(tree_pid).or_else(|| {
-            if tree_pid != pid {
-                Self::open_process_loopback_exact(pid)
-            } else {
-                None
-            }
-        })
-    }
-
-    unsafe fn open_process_loopback_exact(pid: u32) -> Option<Self> {
+impl PendingProcessLoopback {
+    pub(super) unsafe fn start(pid: u32, wake_event: isize) -> Option<Self> {
         if pid == 0 {
             return None;
         }
@@ -635,39 +704,237 @@ impl WasapiStream {
             cbSize: sz as u32,
             pBlobData: heap_params.cast(),
         };
-        let state = Arc::new((Mutex::new(None::<HRESULT>), Condvar::new()));
-        let handler: IActivateAudioInterfaceCompletionHandler = ActivationWaiter { state: state.clone() }.into();
+        let hr = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+        let done = Arc::new(AtomicBool::new(false));
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationWaiter {
+            hr,
+            done: done.clone(),
+            wake_event,
+        }
+        .into();
         let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&prop), &handler).ok()?;
-        let (lock, cvar) = &*state;
-        let done = cvar
-            .wait_timeout_while(lock.lock().ok()?, Duration::from_secs(3), |s| s.is_none())
-            .ok()?
-            .0
-            .is_some();
-        drop(prop);
-        if !done {
+        Some(Self { op, done, pid, started: Instant::now(), _prop: prop })
+    }
+
+    /// Returns `Some(Ok(stream))` when activation completed cleanly, `Some(Err(()))` on failure/timeout,
+    /// or `None` while still activating in the background.
+    pub(super) unsafe fn poll(&mut self) -> Option<Result<WasapiStream, ()>> {
+        if !self.done.load(std::sync::atomic::Ordering::Acquire) {
+            if self.started.elapsed() > Duration::from_secs(3) {
+                return Some(Err(()));
+            }
             return None;
         }
         let mut hr = HRESULT(0);
         let mut unk = None;
-        op.GetActivateResult(&mut hr, &mut unk).ok()?;
-        if hr.is_err() {
-            return None;
+        if self.op.GetActivateResult(&mut hr, &mut unk).is_err() || hr.is_err() {
+            return Some(Err(()));
         }
-        let client: IAudioClient = unk?.cast().ok()?;
-        Self::from_client(client, AUDCLNT_STREAMFLAGS_LOOPBACK, false)
+        let Some(client) = unk.and_then(|u| u.cast::<IAudioClient>().ok()) else {
+            return Some(Err(()));
+        };
+        WasapiStream::from_client(client, AUDCLNT_STREAMFLAGS_LOOPBACK, false)
+            .map(Ok)
+            .or(Some(Err(())))
     }
 
-    unsafe fn open_system_loopback() -> Option<(Self, String)> {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+struct CoMemGuard(*mut WAVEFORMATEX);
+impl Drop for CoMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CoTaskMemFree(Some(self.0.cast())) };
+        }
+    }
+}
+
+pub(super) struct WasapiStream {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    event: Option<windows_sys::Win32::Foundation::HANDLE>,
+    channels: usize,
+    src_hz: u32,
+    fmt: SampleFmt,
+    resample_phase: f64,
+    prev_lr: [f32; 2],
+    has_prev: bool,
+    scratch: Vec<f32>,
+}
+
+impl WasapiStream {
+    pub(super) fn event_handle(&self) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        self.event
+    }
+
+    unsafe fn try_init_with_format(
+        client: &IAudioClient,
+        base_flags: u32,
+        fmt: *const WAVEFORMATEX,
+        use_event: bool,
+    ) -> Option<Option<windows_sys::Win32::Foundation::HANDLE>> {
+        if use_event {
+            let ev = windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if !ev.is_null() {
+                if client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        400_000, // 40 ms shared-mode ring buffer
+                        0,
+                        fmt,
+                        None,
+                    )
+                    .is_ok()
+                    && client.SetEventHandle(windows::Win32::Foundation::HANDLE(ev)).is_ok()
+                {
+                    return Some(Some(ev));
+                }
+                windows_sys::Win32::Foundation::CloseHandle(ev);
+            }
+            return None;
+        }
+        client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 5_000_000, 0, fmt, None)
+            .ok()
+            .map(|()| None)
+    }
+
+    unsafe fn from_client(client: IAudioClient, extra_flags: u32, allow_mix_query: bool) -> Option<Self> {
+        let auto_flags = extra_flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        // 1) Fast path: direct 48 kHz stereo Float32 with event callback (loopback/mic wake instantaneously),
+        //    falling back to timer polling on drivers that reject EVENTCALLBACK.
+        let fmt2 = float48_format(2);
+        for use_ev in [true, false] {
+            if let Some(ev) = Self::try_init_with_format(&client, auto_flags, &fmt2, use_ev) {
+                if let Ok(capture) = client.GetService::<IAudioCaptureClient>()
+                    && client.Start().is_ok()
+                {
+                    return Some(Self {
+                        client,
+                        capture,
+                        event: ev,
+                        channels: 2,
+                        src_hz: HZ as u32,
+                        fmt: SampleFmt::F32,
+                        resample_phase: 0.0,
+                        prev_lr: [0.0, 0.0],
+                        has_prev: false,
+                        scratch: Vec::new(),
+                    });
+                }
+                if let Some(h) = ev {
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+                return None;
+            }
+        }
+        if !allow_mix_query {
+            return None;
+        }
+        // 2) Device native channel count (1ch mono mic, 6ch/8ch 5.1/7.1 surround headset) converted to 48 kHz Float32 by WASAPI.
+        let mix_ptr = client.GetMixFormat().ok()?;
+        let _guard = CoMemGuard(mix_ptr);
+        let native_ch = (*mix_ptr).nChannels.clamp(1, 16);
+        let fmt_n = float48_format(native_ch);
+        for use_ev in [true, false] {
+            if let Some(ev) = Self::try_init_with_format(&client, auto_flags, &fmt_n, use_ev) {
+                if let Ok(capture) = client.GetService::<IAudioCaptureClient>()
+                    && client.Start().is_ok()
+                {
+                    return Some(Self {
+                        client,
+                        capture,
+                        event: ev,
+                        channels: native_ch as usize,
+                        src_hz: HZ as u32,
+                        fmt: SampleFmt::F32,
+                        resample_phase: 0.0,
+                        prev_lr: [0.0, 0.0],
+                        has_prev: false,
+                        scratch: Vec::new(),
+                    });
+                }
+                if let Some(h) = ev {
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+                return None;
+            }
+        }
+        // 3) Raw device mix format fallback with in-engine decoding & resampling.
+        let (channels, src_hz, fmt) = parse_waveformat(mix_ptr)?;
+        let ev = Self::try_init_with_format(&client, extra_flags, mix_ptr, true)
+            .or_else(|| Self::try_init_with_format(&client, extra_flags, mix_ptr, false))?;
+        let Ok(capture) = client.GetService::<IAudioCaptureClient>() else {
+            if let Some(h) = ev {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+            return None;
+        };
+        if client.Start().is_err() {
+            if let Some(h) = ev {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+            return None;
+        }
+        Some(Self {
+            client,
+            capture,
+            event: ev,
+            channels,
+            src_hz,
+            fmt,
+            resample_phase: 0.0,
+            prev_lr: [0.0, 0.0],
+            has_prev: false,
+            scratch: Vec::with_capacity(4096),
+        })
+    }
+
+    /// Opens per-application process loopback including all child audio subprocesses of `pid`.
+    pub(super) unsafe fn open_process_loopback(pid: u32) -> Option<Self> {
+        if pid == 0 {
+            return None;
+        }
+        let tree_pid = resolve_audio_tree_pid(pid);
+        Self::open_process_loopback_exact(tree_pid).or_else(|| {
+            if tree_pid != pid {
+                Self::open_process_loopback_exact(pid)
+            } else {
+                None
+            }
+        })
+    }
+
+    unsafe fn open_process_loopback_exact(pid: u32) -> Option<Self> {
+        let mut pending = PendingProcessLoopback::start(pid, 0)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(res) = pending.poll() {
+                return res.ok();
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        None
+    }
+
+    pub(super) unsafe fn open_render_loopback_by_id(device_id: &str) -> Option<(Self, String)> {
+        let dev = if device_id.is_empty() {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?
+        } else {
+            rustdows_common::audio::device_by_id(device_id)?
+        };
         let id = rustdows_common::audio::dev_id(&dev).unwrap_or_default();
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
         let stream = Self::from_client(client, AUDCLNT_STREAMFLAGS_LOOPBACK, true)?;
         Some((stream, id))
     }
 
-    unsafe fn open_mic(device_id: &str) -> Option<(Self, String)> {
+    pub(super) unsafe fn open_mic(device_id: &str) -> Option<(Self, String)> {
         let dev = rustdows_common::audio::device_by_id(device_id)
             .or_else(|| rustdows_common::audio::default_device(true))?;
         let id = rustdows_common::audio::dev_id(&dev).unwrap_or_default();
@@ -678,7 +945,7 @@ impl WasapiStream {
 
     /// Reads all queued packets and converts them to 48 kHz stereo Float32 samples into `out`.
     /// Returns `false` if the underlying endpoint invalidated or disconnected.
-    unsafe fn read_f32(&mut self, out: &mut Vec<f32>) -> bool {
+    pub(super) unsafe fn read_f32(&mut self, out: &mut Vec<f32>) -> bool {
         let direct_48k = self.src_hz == HZ as u32;
         if !direct_48k {
             self.scratch.clear();
@@ -746,18 +1013,21 @@ impl WasapiStream {
 impl Drop for WasapiStream {
     fn drop(&mut self) {
         let _ = unsafe { self.client.Stop() };
+        if let Some(ev) = self.event.take() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(ev) };
+        }
     }
 }
 
 /// First-order `~20 Hz` DC-blocking high-pass filter for microphone capture (removes sub-bass rumble & DC offset clicks).
 #[derive(Default, Clone, Copy)]
-struct DcBlocker {
+pub(super) struct DcBlocker {
     prev_in: [f32; 2],
     prev_out: [f32; 2],
 }
 
 impl DcBlocker {
-    fn process_stereo(&mut self, buf: &mut [f32]) {
+    pub(super) fn process_stereo(&mut self, buf: &mut [f32]) {
         const R: f32 = 0.9974; // ~20 Hz pole at 48 kHz
         for pair in buf.chunks_exact_mut(2) {
             for ch in 0..2 {
@@ -770,18 +1040,20 @@ impl DcBlocker {
         }
     }
 
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         *self = Self::default();
     }
 }
 
 /// Per-source stereo sample FIFO synchronized to the recording master clock:
-/// - Smoothly pads silent intervals with `0.67 ms` cosine micro-fades when WASAPI loopback stops emitting packets.
-/// - Smoothly cross-fade trims excess latency if an asynchronous USB audio clock runs fast over long sessions.
+/// - Wall-clock anchored silence pre-padding prevents fake underruns when WASAPI loopback pauses during game silence.
+/// - Smooth fractional drift adaptation (`1.0018x` above `85 ms`) eliminates USB crystal skew with zero clicks.
+/// - Cosine micro-fades (`0.67 ms`) prevent pops at genuine stream boundaries.
 pub(super) struct SourceFifo {
     q: VecDeque<f32>,
     was_underrun: bool,
     last_lr: [f32; 2],
+    read_frac: f64,
 }
 
 impl SourceFifo {
@@ -790,6 +1062,7 @@ impl SourceFifo {
             q: VecDeque::with_capacity(MAX_FIFO_FRAMES * 2 + 2048),
             was_underrun: true,
             last_lr: [0.0, 0.0],
+            read_frac: 0.0,
         }
     }
 
@@ -801,6 +1074,27 @@ impl SourceFifo {
         self.q.clear();
         self.was_underrun = true;
         self.last_lr = [0.0, 0.0];
+        self.read_frac = 0.0;
+    }
+
+    /// Anchors incoming WASAPI loopback audio after an idle silence interval (`GetNextPacketSize == 0`)
+    /// so the attack lands at its exact wall-clock position and immediately restores the jitter cushion.
+    pub(super) fn push_loopback_anchored(&mut self, samples: &[f32], target_buffered_frames: usize) {
+        let new_frames = samples.len() / 2;
+        if new_frames == 0 {
+            return;
+        }
+        if self.was_underrun && self.frames() == 0 {
+            let cap = (JITTER_CUSHION_FRAMES as usize) + AAC_BLOCK_FRAMES;
+            let pad_frames = target_buffered_frames.saturating_sub(new_frames).min(cap);
+            if pad_frames > 0 {
+                self.q.reserve(pad_frames * 2 + new_frames * 2);
+                for _ in 0..pad_frames * 2 {
+                    self.q.push_back(0.0);
+                }
+            }
+        }
+        self.push_stereo(samples);
     }
 
     pub(super) fn push_stereo(&mut self, samples: &[f32]) {
@@ -812,7 +1106,7 @@ impl SourceFifo {
         for &s in &samples[..even_len] {
             self.q.push_back(sanitize_sample(s));
         }
-        // Clock-drift overrun protection: cross-fade trim down to 30 ms if latency exceeds 110 ms.
+        // Hard safety ceiling (200 ms): cross-fade trim down to 45 ms only if a driver dumps a runaway burst.
         if self.frames() > MAX_FIFO_FRAMES {
             let drop_frames = self.frames().saturating_sub(TRIM_TARGET_FRAMES);
             let xf = DRIFT_CROSSFADE_FRAMES.min(drop_frames).min(TRIM_TARGET_FRAMES);
@@ -828,15 +1122,58 @@ impl SourceFifo {
                 self.q[i * 2] = tail[i * 2] * (1.0 - t) + l_new * t;
                 self.q[i * 2 + 1] = tail[i * 2 + 1] * (1.0 - t) + r_new * t;
             }
+            self.read_frac = 0.0;
         }
     }
 
     pub(super) fn pull_frames(&mut self, n_frames: usize, out: &mut Vec<f32>) {
         out.clear();
         out.reserve(n_frames * 2);
-        let avail = self.frames().min(n_frames);
-        for _ in 0..avail * 2 {
-            out.push(self.q.pop_front().unwrap_or(0.0));
+        let cur_frames = self.frames();
+        let step = if !self.was_underrun && cur_frames > DRIFT_HIGH_FRAMES {
+            1.0018
+        } else if !self.was_underrun && cur_frames > 240 && cur_frames < DRIFT_LOW_FRAMES {
+            0.9992
+        } else {
+            1.0
+        };
+
+        let mut avail = 0usize;
+        if step == 1.0 && self.read_frac == 0.0 {
+            avail = cur_frames.min(n_frames);
+            for _ in 0..avail * 2 {
+                out.push(self.q.pop_front().unwrap_or(0.0));
+            }
+        } else {
+            for _ in 0..n_frames {
+                if self.frames() < 2 {
+                    if self.frames() == 1 && avail < n_frames {
+                        out.push(self.q.pop_front().unwrap_or(0.0));
+                        out.push(self.q.pop_front().unwrap_or(0.0));
+                        avail += 1;
+                    }
+                    self.read_frac = 0.0;
+                    break;
+                }
+                let f = self.read_frac as f32;
+                let l = self.q[0] + (self.q[2] - self.q[0]) * f;
+                let r = self.q[1] + (self.q[3] - self.q[1]) * f;
+                out.push(l);
+                out.push(r);
+                avail += 1;
+                self.read_frac += step;
+                let adv = self.read_frac.floor() as usize;
+                if adv > 0 {
+                    self.read_frac -= adv as f64;
+                    let drop_n = adv.min(self.frames());
+                    for _ in 0..drop_n * 2 {
+                        let _ = self.q.pop_front();
+                    }
+                }
+            }
+            if step == 1.0 && self.read_frac < 0.01 {
+                self.read_frac = 0.0;
+            }
         }
         if avail > 0 {
             if self.was_underrun {
@@ -865,6 +1202,7 @@ impl SourceFifo {
             }
             self.last_lr = [0.0, 0.0];
             self.was_underrun = true;
+            self.read_frac = 0.0;
         } else {
             self.was_underrun = false;
         }
@@ -932,11 +1270,13 @@ pub(super) fn apply_noise_gate(buf: &mut [f32], gate: NoiseGate, state: &mut Gat
     peak.clamp(0.0, 1.5)
 }
 
-/// Mixes aligned stereo Float32 `app` + `mic` blocks into interleaved 16-bit PCM bytes (`out_pcm`).
+/// Mixes aligned stereo Float32 `app` + optional `aux_app` + `mic` blocks into interleaved 16-bit PCM bytes (`out_pcm`).
 /// When `separate_mic` is provided, writes gained/gated microphone PCM16 bytes there too.
 /// Returns `(app_peak, mic_peak)` in `0.0..=1.0`.
-pub(super) fn mix_to_pcm16(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mix_to_pcm16_with_aux(
     app: &[f32],
+    aux_app: &[f32],
     mic: &mut [f32],
     app_gain: f32,
     mic_gain: f32,
@@ -948,7 +1288,7 @@ pub(super) fn mix_to_pcm16(
 ) -> (f32, f32) {
     let raw_mic_peak = apply_noise_gate(mic, gate, gate_state);
     let eff_mic_gain = if mic_muted { 0.0 } else { mic_gain };
-    let frames = (app.len() / 2).max(mic.len() / 2);
+    let frames = (app.len() / 2).max(aux_app.len() / 2).max(mic.len() / 2);
     out_pcm.reserve(frames * 4);
     if let Some(sep) = separate_mic.as_deref_mut() {
         sep.reserve(frames * 4);
@@ -956,7 +1296,9 @@ pub(super) fn mix_to_pcm16(
     let mut app_peak = 0.0f32;
     let mut mic_peak = 0.0f32;
     for i in 0..frames * 2 {
-        let a = sanitize_sample(app.get(i).copied().unwrap_or(0.0)) * app_gain;
+        let a_pri = sanitize_sample(app.get(i).copied().unwrap_or(0.0));
+        let a_aux = sanitize_sample(aux_app.get(i).copied().unwrap_or(0.0));
+        let a = (a_pri + a_aux) * app_gain;
         let m = sanitize_sample(mic.get(i).copied().unwrap_or(0.0)) * eff_mic_gain;
         app_peak = app_peak.max(a.abs());
         mic_peak = mic_peak.max(m.abs());
@@ -975,25 +1317,41 @@ pub(super) fn mix_to_pcm16(
     (app_peak.min(1.0), mic_peak.min(1.0))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mix_to_pcm16(
+    app: &[f32],
+    mic: &mut [f32],
+    app_gain: f32,
+    mic_gain: f32,
+    mic_muted: bool,
+    gate: NoiseGate,
+    gate_state: &mut GateState,
+    out_pcm: &mut Vec<u8>,
+    separate_mic: Option<&mut Vec<u8>>,
+) -> (f32, f32) {
+    mix_to_pcm16_with_aux(app, &[], mic, app_gain, mic_gain, mic_muted, gate, gate_state, out_pcm, separate_mic)
+}
+
 pub(super) struct WavWriter {
     f: BufWriter<File>,
     data_bytes: u32,
 }
 
 impl WavWriter {
-    fn create(path: &Path) -> Option<Self> {
+    pub(super) fn create(path: &Path) -> Option<Self> {
         let mut f = BufWriter::new(File::create(path).ok()?);
         f.write_all(&[0u8; 44]).ok()?;
         Some(Self { f, data_bytes: 0 })
     }
 
-    fn write_pcm(&mut self, pcm: &[u8]) {
+    pub(super) fn write_pcm(&mut self, pcm: &[u8]) {
         if self.f.write_all(pcm).is_ok() {
             self.data_bytes = self.data_bytes.saturating_add(pcm.len() as u32);
         }
     }
 
-    fn finish(mut self) {
+    pub(super) fn finish(mut self) {
         let byte_rate = (HZ * 4) as u32;
         let _ = self.f.seek(SeekFrom::Start(0));
         let _ = self.f.write_all(b"RIFF");
@@ -1012,259 +1370,8 @@ impl WavWriter {
     }
 }
 
-pub(super) struct AudioEngine {
-    mode: AppAudioMode,
-    target_pid: u32,
-    mic_enabled: bool,
-    mic_id: String,
-    gate: NoiseGate,
-    live: Arc<LiveAudioControls>,
-    app_stream: Option<WasapiStream>,
-    app_dev_id: String,
-    mic_stream: Option<WasapiStream>,
-    mic_dev_id: String,
-    wav: Option<WavWriter>,
-    read_buf: Vec<f32>,
-    app_fifo: SourceFifo,
-    mic_fifo: SourceFifo,
-    app_block: Vec<f32>,
-    mic_block: Vec<f32>,
-    sep_buf: Vec<u8>,
-    mic_dc: DcBlocker,
-    gate_state: GateState,
-    app_retry: Instant,
-    mic_retry: Instant,
-    hot_swap_check: Instant,
-    #[allow(dead_code)]
-    pub(super) used_process_loopback: bool,
-}
-
-impl AudioEngine {
-    pub(super) unsafe fn open(cfg: &RecorderConfig, target_pid: u32, video_path: &Path, live: Arc<LiveAudioControls>) -> Self {
-        let mut used_process_loopback = false;
-        let mut app_dev_id = String::new();
-        let app_stream = match cfg.app_audio {
-            AppAudioMode::TargetAppOnly => {
-                if let Some(s) = WasapiStream::open_process_loopback(target_pid) {
-                    used_process_loopback = true;
-                    Some(s)
-                } else if let Some((s, id)) = WasapiStream::open_system_loopback() {
-                    app_dev_id = id;
-                    Some(s)
-                } else {
-                    None
-                }
-            }
-            AppAudioMode::FullSystem => WasapiStream::open_system_loopback().map(|(s, id)| {
-                app_dev_id = id;
-                s
-            }),
-            AppAudioMode::Muted => None,
-        };
-        // Privacy rule: NEVER open an eCapture endpoint when mic_enabled is false.
-        let mut mic_dev_id = String::new();
-        let mic_stream = if cfg.mic_enabled {
-            WasapiStream::open_mic(&cfg.mic_device_id).map(|(s, id)| {
-                mic_dev_id = id;
-                s
-            })
-        } else {
-            None
-        };
-        let wav = if cfg.mic_enabled && cfg.separate_mic_wav {
-            let stem = video_path.file_stem().unwrap_or_default().to_string_lossy();
-            let wav_path = video_path.with_file_name(format!("{stem}.mic.wav"));
-            WavWriter::create(&wav_path)
-        } else {
-            None
-        };
-        let now = Instant::now();
-        Self {
-            mode: cfg.app_audio,
-            target_pid,
-            mic_enabled: cfg.mic_enabled,
-            mic_id: cfg.mic_device_id.clone(),
-            gate: cfg.noise_gate,
-            live,
-            app_stream,
-            app_dev_id,
-            mic_stream,
-            mic_dev_id,
-            wav,
-            read_buf: Vec::with_capacity(8192),
-            app_fifo: SourceFifo::new(),
-            mic_fifo: SourceFifo::new(),
-            app_block: Vec::with_capacity(AAC_BLOCK_FRAMES * 2),
-            mic_block: Vec::with_capacity(AAC_BLOCK_FRAMES * 2),
-            sep_buf: Vec::with_capacity(AAC_BLOCK_FRAMES * 4),
-            mic_dc: DcBlocker::default(),
-            gate_state: GateState::default(),
-            app_retry: now,
-            mic_retry: now,
-            hot_swap_check: now,
-            used_process_loopback,
-        }
-    }
-
-    pub(super) fn wants_audio_stream(&self) -> bool {
-        self.mode != AppAudioMode::Muted || self.mic_enabled
-    }
-
-    /// Drains any WASAPI pre-roll packets queued during D3D11/WGC/MediaFoundation startup
-    /// so audio sample `t = 0` aligns cleanly with video frame `0`.
-    pub(super) unsafe fn flush_preroll(&mut self) {
-        self.read_buf.clear();
-        if let Some(s) = self.app_stream.as_mut() {
-            let _ = s.read_f32(&mut self.read_buf);
-        }
-        self.read_buf.clear();
-        if let Some(s) = self.mic_stream.as_mut() {
-            let _ = s.read_f32(&mut self.read_buf);
-        }
-        self.read_buf.clear();
-        self.app_fifo.clear();
-        self.mic_fifo.clear();
-        self.mic_dc.reset();
-    }
-
-    unsafe fn check_default_endpoint_changes(&mut self) {
-        if self.hot_swap_check.elapsed() < Duration::from_millis(1500) {
-            return;
-        }
-        self.hot_swap_check = Instant::now();
-        // Follow default playback endpoint switches (e.g. speakers -> wireless gaming headset).
-        let using_system_endpoint = self.mode == AppAudioMode::FullSystem
-            || (self.mode == AppAudioMode::TargetAppOnly && !self.used_process_loopback);
-        if using_system_endpoint && self.app_stream.is_some() {
-            if let Some(cur_id) = rustdows_common::audio::default_device(false).and_then(|d| rustdows_common::audio::dev_id(&d))
-                && !cur_id.is_empty()
-                && cur_id != self.app_dev_id
-            {
-                self.app_stream = None;
-                self.app_retry = Instant::now() - Duration::from_secs(2);
-            }
-        }
-        // Follow default microphone switches when the user chose "Default mic".
-        if self.mic_enabled && self.mic_id.is_empty() && self.mic_stream.is_some() {
-            if let Some(cur_id) = rustdows_common::audio::default_device(true).and_then(|d| rustdows_common::audio::dev_id(&d))
-                && !cur_id.is_empty()
-                && cur_id != self.mic_dev_id
-            {
-                self.mic_stream = None;
-                self.mic_retry = Instant::now() - Duration::from_secs(2);
-            }
-        }
-    }
-
-    unsafe fn drain_devices(&mut self, paused: bool) {
-        self.check_default_endpoint_changes();
-        if self.mode != AppAudioMode::Muted {
-            self.read_buf.clear();
-            if self.app_stream.as_mut().is_some_and(|s| !s.read_f32(&mut self.read_buf)) {
-                self.app_stream = None;
-            }
-            if !paused && !self.read_buf.is_empty() {
-                self.app_fifo.push_stereo(&self.read_buf);
-            }
-            if self.app_stream.is_none() && self.app_retry.elapsed() >= Duration::from_secs(1) {
-                self.app_retry = Instant::now();
-                self.app_stream = match self.mode {
-                    AppAudioMode::TargetAppOnly => {
-                        if let Some(s) = WasapiStream::open_process_loopback(self.target_pid) {
-                            self.used_process_loopback = true;
-                            Some(s)
-                        } else if let Some((s, id)) = WasapiStream::open_system_loopback() {
-                            self.used_process_loopback = false;
-                            self.app_dev_id = id;
-                            Some(s)
-                        } else {
-                            None
-                        }
-                    }
-                    AppAudioMode::FullSystem => WasapiStream::open_system_loopback().map(|(s, id)| {
-                        self.app_dev_id = id;
-                        s
-                    }),
-                    AppAudioMode::Muted => None,
-                };
-            }
-        }
-        if self.mic_enabled {
-            self.read_buf.clear();
-            if self.mic_stream.as_mut().is_some_and(|s| !s.read_f32(&mut self.read_buf)) {
-                self.mic_stream = None;
-            }
-            if !paused && !self.read_buf.is_empty() {
-                self.mic_dc.process_stereo(&mut self.read_buf);
-                self.mic_fifo.push_stereo(&self.read_buf);
-            }
-            if self.mic_stream.is_none() && self.mic_retry.elapsed() >= Duration::from_secs(1) {
-                self.mic_retry = Instant::now();
-                self.mic_stream = WasapiStream::open_mic(&self.mic_id).map(|(s, id)| {
-                    self.mic_dev_id = id;
-                    s
-                });
-            }
-        }
-    }
-
-    /// Drains live WASAPI endpoints and emits master-clock-synchronized `1024`-frame AAC blocks
-    /// (plus the exact final remainder block when `final_flush == true`).
-    /// Returns `false` only if `send_block` reports that the encoder channel closed.
-    pub(super) unsafe fn pump_to_clock(
-        &mut self,
-        now_100ns: i64,
-        paused: bool,
-        final_flush: bool,
-        written: &mut i64,
-        mut send_block: impl FnMut(Vec<u8>, i64) -> bool,
-    ) -> bool {
-        self.drain_devices(paused);
-        if paused {
-            self.app_fifo.clear();
-            self.mic_fifo.clear();
-            self.live.app_peak_vu.store(0, Relaxed);
-            self.live.mic_peak_vu.store(0, Relaxed);
-            return true;
-        }
-        let app_gain = if self.live.app_muted.load(Relaxed) {
-            0.0
-        } else {
-            self.live.app_gain_pct.load(Relaxed) as f32 / 100.0
-        };
-        let mic_gain = self.live.mic_gain_pct.load(Relaxed) as f32 / 100.0;
-        let mic_muted = self.live.mic_muted.load(Relaxed);
-
-        emit_clocked_blocks(
-            &mut self.app_fifo,
-            &mut self.mic_fifo,
-            self.mode != AppAudioMode::Muted,
-            self.mic_enabled,
-            now_100ns,
-            final_flush,
-            app_gain,
-            mic_gain,
-            mic_muted,
-            self.gate,
-            &mut self.gate_state,
-            &mut self.app_block,
-            &mut self.mic_block,
-            &mut self.sep_buf,
-            self.wav.as_mut(),
-            Some(&self.live),
-            written,
-            &mut send_block,
-        )
-    }
-
-    pub(super) fn finish(mut self) {
-        if let Some(w) = self.wav.take() {
-            w.finish();
-        }
-    }
-}
-
 /// Core deterministic master-clock block scheduler (pure & unit-testable without hardware WASAPI handles).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_clocked_blocks(
     app_fifo: &mut SourceFifo,
@@ -1345,6 +1452,7 @@ pub(super) fn emit_clocked_blocks(
 pub(crate) unsafe fn probe_vu_tick(
     app_mode: AppAudioMode,
     target_pid: u32,
+    output_device_id: &str,
     mic_enabled: bool,
     mic_id: &str,
     live: &LiveAudioControls,
@@ -1356,9 +1464,14 @@ pub(crate) unsafe fn probe_vu_tick(
         None
     } else {
         match app_mode {
-            AppAudioMode::TargetAppOnly => WasapiStream::open_process_loopback(target_pid)
-                .or_else(|| (target_pid == 0).then(|| WasapiStream::open_system_loopback().map(|(s, _)| s)).flatten()),
-            AppAudioMode::FullSystem => WasapiStream::open_system_loopback().map(|(s, _)| s),
+            AppAudioMode::TargetAppOnly => {
+                if target_pid != 0 {
+                    WasapiStream::open_process_loopback(target_pid)
+                } else {
+                    WasapiStream::open_render_loopback_by_id(output_device_id).map(|(s, _)| s)
+                }
+            }
+            AppAudioMode::FullSystem => WasapiStream::open_render_loopback_by_id(output_device_id).map(|(s, _)| s),
             AppAudioMode::Muted => None,
         }
     };
@@ -1668,6 +1781,155 @@ mod tests {
         live.clear_probe_vu(g2);
         assert_eq!(live.app_peak_vu.load(Relaxed), 0);
         assert_eq!(live.mic_peak_vu.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn loopback_silence_gap_then_gunshot_preserves_attack_without_mid_burst_underrun() {
+        let mut fifo = SourceFifo::new();
+        let mut out = Vec::new();
+        // 500 ms silent game menu: pull blocks with zero packets pushed.
+        for _ in 0..24 {
+            fifo.pull_frames(AAC_BLOCK_FRAMES, &mut out);
+        }
+        assert!(fifo.was_underrun);
+        // Sudden 10 ms gunshot burst (480 frames) arrives while clock is 32 ms ahead of written.
+        let mut phase = 0usize;
+        let mut make_10ms = || {
+            let mut pkt = Vec::with_capacity(960);
+            for _ in 0..480 {
+                let s = 0.6 * (2.0 * std::f32::consts::PI * 1000.0 * phase as f32 / 48_000.0).sin();
+                pkt.extend_from_slice(&[s, s]);
+                phase += 1;
+            }
+            pkt
+        };
+        fifo.push_loopback_anchored(&make_10ms(), JITTER_CUSHION_FRAMES as usize);
+        assert!(fifo.frames() >= JITTER_CUSHION_FRAMES as usize, "anchor cushion must restore full jitter margin");
+        let mut captured = Vec::new();
+        for _ in 0..20 {
+            fifo.push_loopback_anchored(&make_10ms(), JITTER_CUSHION_FRAMES as usize);
+            fifo.push_loopback_anchored(&make_10ms(), JITTER_CUSHION_FRAMES as usize);
+            fifo.pull_frames(AAC_BLOCK_FRAMES, &mut out);
+            captured.extend_from_slice(&out);
+        }
+        // Once onset begins, zero mid-burst silence holes across the next 300 ms!
+        let onset = captured.chunks_exact(2).position(|p| p[0].abs() > 0.25).expect("gunshot onset missing");
+        let end = (onset + 14_400).min(captured.len() / 2);
+        let mut win_idx = onset;
+        while win_idx + 240 <= end {
+            let peak = (win_idx..win_idx + 240)
+                .map(|i| captured[i * 2].abs())
+                .fold(0.0f32, f32::max);
+            assert!(peak > 0.45, "mid-gunshot underrun dip at frame {win_idx}: peak={peak}");
+            win_idx += 240;
+        }
+    }
+
+    #[test]
+    fn clock_skew_fast_usb_mic_glides_without_clicks_or_overflow() {
+        let mut fifo = SourceFifo::new();
+        let mut out = Vec::new();
+        // Start with 32 ms cushion filled.
+        let freq = 440.0f32;
+        let mut phase = 0usize;
+        let mut make_sine = |n: usize| {
+            let mut v = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                let s = 0.5 * (2.0 * std::f32::consts::PI * freq * phase as f32 / 48_000.0).sin();
+                v.extend_from_slice(&[s, s]);
+                phase += 1;
+            }
+            v
+        };
+        fifo.push_stereo(&make_sine(JITTER_CUSHION_FRAMES as usize));
+        let theoretical_step = 0.5 * 2.0 * std::f32::consts::PI * freq / 48_000.0;
+        let mut prev_s: Option<f32> = None;
+        let mut max_step = 0.0f32;
+        let mut max_buffered = 0usize;
+        // 20 seconds of +0.16% fast USB crystal (~77 extra frames/sec = ~1,540 extra frames accumulated).
+        for tick in 0..937 {
+            let push_n = if tick % 13 == 0 { 1026 } else { 1025 };
+            fifo.push_stereo(&make_sine(push_n));
+            max_buffered = max_buffered.max(fifo.frames());
+            fifo.pull_frames(AAC_BLOCK_FRAMES, &mut out);
+            for p in out.chunks_exact(2) {
+                if let Some(ps) = prev_s {
+                    max_step = max_step.max((p[0] - ps).abs());
+                }
+                prev_s = Some(p[0]);
+            }
+        }
+        assert!(max_buffered < (HZ as usize) * 120 / 1000, "FIFO overflowed to {max_buffered} frames");
+        assert!(max_step <= theoretical_step * 1.35, "audible click detected: max_step={max_step}, expected<={}", theoretical_step * 1.35);
+    }
+
+    #[test]
+    fn target_app_tracker_switches_from_launcher_to_spawned_game_pid() {
+        let spec = AppTargetSpec {
+            initial_pid: 100,
+            target_hwnd: Some(500),
+            exe_stem: "valorant".into(),
+            exe_path: r"c:\riot games\valorant\live\valorant.exe".into(),
+        };
+        // Launcher PID 100 spawned Shipping game PID 250 in binaries\win64.
+        let sessions = vec![
+            ("dev-1".into(), 999, r"c:\apps\discord.exe".into()),
+            ("dev-1".into(), 250, r"c:\riot games\valorant\live\shootergame\binaries\win64\valorant-win64-shipping.exe".into()),
+        ];
+        assert_eq!(match_spawned_game_pid(&spec, &sessions, None), Some(250));
+
+        // If launcher exited and a fullscreen game window took focus with active audio, follow it.
+        let spec_launcher = AppTargetSpec {
+            initial_pid: 10,
+            target_hwnd: None,
+            exe_stem: "riotclientservices".into(),
+            exe_path: r"c:\riot games\riot client\riotclientservices.exe".into(),
+        };
+        assert_eq!(
+            match_spawned_game_pid(&spec_launcher, &sessions, Some((250, sessions[1].2.clone(), true))),
+            Some(250)
+        );
+    }
+
+    #[test]
+    fn pick_secondary_loopback_selects_active_game_or_comms_device_and_respects_manual_override() {
+        // Manual override disables dual-output auto capture.
+        assert_eq!(
+            pick_secondary_loopback_id("usb-1", "realtek", Some("comms-2"), &["hdmi-3".into()]),
+            None
+        );
+        // Smart Auto picks active secondary game endpoint over default eCommunications.
+        assert_eq!(
+            pick_secondary_loopback_id("", "realtek", Some("comms-2"), &["realtek".into(), "hdmi-3".into()]),
+            Some("hdmi-3".into())
+        );
+        // Smart Auto picks separate eCommunications headset when no other session endpoint is active.
+        assert_eq!(
+            pick_secondary_loopback_id("", "realtek", Some("comms-2"), &["realtek".into()]),
+            Some("comms-2".into())
+        );
+        // Single device -> None (no duplicate loopback).
+        assert_eq!(
+            pick_secondary_loopback_id("", "realtek", Some("realtek"), &["realtek".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn mix_to_pcm16_merges_primary_and_aux_loopback_with_soft_clip_headroom() {
+        let app = vec![0.4f32, 0.4, 0.7, -0.7];
+        let aux = vec![0.3f32, 0.3, 0.8, -0.8];
+        let mut mic = vec![0.0f32; 4];
+        let mut out = Vec::new();
+        let mut gs = GateState::default();
+        let (ap, _) = mix_to_pcm16_with_aux(&app, &aux, &mut mic, 1.0, 1.0, false, NoiseGate::Off, &mut gs, &mut out, None);
+        assert!(ap > 0.99);
+        let s0 = i16::from_le_bytes([out[0], out[1]]);
+        let s2 = i16::from_le_bytes([out[4], out[5]]);
+        // 0.4 + 0.3 = 0.7 linear (~22937)
+        assert!((s0 - 22_937).abs() < 80, "s0={s0}");
+        // 0.7 + 0.8 = 1.5 soft-clipped safely near full-scale headroom
+        assert!(s2 > 31_000, "s2={s2}");
     }
 
     #[test]

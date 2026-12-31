@@ -215,6 +215,7 @@ pub(crate) struct RecorderConfig {
     pub quality: QualityPreset,
     pub codec: VideoCodec,
     pub app_audio: AppAudioMode,
+    pub output_device_id: String,
     pub app_volume_pct: u32,
     pub mic_enabled: bool,
     pub mic_device_id: String,
@@ -242,6 +243,7 @@ impl Default for RecorderConfig {
             quality: QualityPreset::ScreenIdentical,
             codec: VideoCodec::AutoHevc,
             app_audio: AppAudioMode::FullSystem,
+            output_device_id: String::new(),
             app_volume_pct: 100,
             mic_enabled: false,
             mic_device_id: String::new(),
@@ -353,13 +355,14 @@ impl RecorderConfig {
     pub(crate) fn serialize(&self) -> String {
         let b = |v: bool| if v { "1" } else { "0" };
         format!(
-            "mode={}\nmonitor={}\nfps={}\nquality={}\ncodec={}\napp_audio={}\napp_vol={}\napp_muted={}\nmic_on={}\nmic_id={}\nmic_vol={}\nnoise_gate={}\nseparate_wav={}\ncursor={}\nclick_ring={}\nhide_border={}\nhide_hud={}\ncountdown={}\nauto_copy={}\nkeep_studio={}\nbattery_eco={}\noutput_dir={}\n",
+            "mode={}\nmonitor={}\nfps={}\nquality={}\ncodec={}\napp_audio={}\nout_dev_id={}\napp_vol={}\napp_muted={}\nmic_on={}\nmic_id={}\nmic_vol={}\nnoise_gate={}\nseparate_wav={}\ncursor={}\nclick_ring={}\nhide_border={}\nhide_hud={}\ncountdown={}\nauto_copy={}\nkeep_studio={}\nbattery_eco={}\noutput_dir={}\n",
             self.mode.as_str(),
             self.monitor_idx,
             self.fps.as_str(),
             self.quality.as_str(),
             self.codec.as_str(),
             self.app_audio.as_str(),
+            self.output_device_id.replace(['\r', '\n'], ""),
             self.app_volume_pct.min(150),
             b(self.app_muted),
             b(self.mic_enabled),
@@ -392,6 +395,7 @@ impl RecorderConfig {
                 "quality" => c.quality = QualityPreset::parse(v),
                 "codec" => c.codec = VideoCodec::parse(v),
                 "app_audio" => c.app_audio = AppAudioMode::parse(v),
+                "out_dev_id" => c.output_device_id = v.to_string(),
                 "app_vol" => c.app_volume_pct = v.parse::<u32>().unwrap_or(100).min(150),
                 "app_muted" => c.app_muted = flag(v),
                 "mic_on" => c.mic_enabled = flag(v),
@@ -473,6 +477,7 @@ mod tests {
             quality: QualityPreset::High,
             codec: VideoCodec::H264,
             app_audio: AppAudioMode::TargetAppOnly,
+            output_device_id: "{0.0.0.00000000}.{out}".into(),
             app_volume_pct: 125,
             mic_enabled: true,
             mic_device_id: "{0.0.1.00000000}.{abc}".into(),
@@ -593,5 +598,19 @@ mod tests {
         assert_eq!(FpsChoice::Fps120.nominal_fps(360), 120);
         assert_eq!(FpsChoice::Fps60.nominal_fps(360), 60);
         assert_eq!(FpsChoice::Fps30.nominal_fps(360), 30);
+    }
+
+    #[test]
+    fn output_device_id_roundtrips_and_survives_presets() {
+        let mut cfg = RecorderConfig {
+            output_device_id: "{0.0.0.00000000}.{headset-123}".into(),
+            ..RecorderConfig::default()
+        };
+        let parsed = RecorderConfig::parse(&cfg.serialize());
+        assert_eq!(parsed.output_device_id, "{0.0.0.00000000}.{headset-123}");
+        cfg.apply_preset(StudioPreset::GamingUnlimited);
+        assert_eq!(cfg.output_device_id, "{0.0.0.00000000}.{headset-123}");
+        // Older recorder.txt without out_dev_id defaults cleanly to Smart Auto (empty string).
+        assert_eq!(RecorderConfig::parse("mode=monitor\n").output_device_id, "");
     }
 }

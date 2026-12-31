@@ -8,7 +8,10 @@ use super::{
 use std::{ffi::c_void, mem::size_of, path::Path, ptr::null_mut, sync::OnceLock};
 use windows::{
     Win32::{
-        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
+        Graphics::{
+            Direct3D11::{ID3D11Device, ID3D11Texture2D},
+            Dxgi::IDXGIDevice,
+        },
         Media::MediaFoundation::*,
         System::{Com::CoTaskMemFree, Variant::VARIANT},
     },
@@ -16,7 +19,46 @@ use windows::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 
-pub(super) const AAC_BYTES_PER_SEC: u32 = 24_000;
+pub(super) const AAC_BYTES_PER_SEC: u32 = 32_000;
+pub(super) const AAC_FALLBACK_BYTES_PER_SEC: u32 = 24_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Qualcomm,
+    Other,
+}
+
+pub(super) fn vendor_from_id(vendor_id: u32) -> GpuVendor {
+    match vendor_id {
+        0x10DE => GpuVendor::Nvidia,
+        0x1002 | 0x1022 => GpuVendor::Amd,
+        0x8086 => GpuVendor::Intel,
+        0x5143 | 0x4D4F4351 => GpuVendor::Qualcomm,
+        _ => GpuVendor::Other,
+    }
+}
+
+unsafe fn detect_gpu_vendor(mgr: &IMFDXGIDeviceManager) -> GpuVendor {
+    let Ok(handle) = mgr.OpenDeviceHandle() else { return GpuVendor::Other };
+    let mut raw: *mut c_void = null_mut();
+    let mut vendor = GpuVendor::Other;
+    if mgr.LockDevice(handle, &ID3D11Device::IID, &mut raw, true).is_ok() && !raw.is_null() {
+        let dev = ID3D11Device::from_raw(raw);
+        if let Ok(dxgi) = dev.cast::<IDXGIDevice>()
+            && let Ok(adapter) = dxgi.GetAdapter()
+            && let Ok(desc) = adapter.GetDesc()
+        {
+            vendor = vendor_from_id(desc.VendorId);
+        }
+        drop(dev);
+        let _ = mgr.UnlockDevice(handle, false);
+    }
+    let _ = mgr.CloseDeviceHandle(handle);
+    vendor
+}
 
 #[repr(C)]
 struct RawVar {
@@ -47,7 +89,7 @@ unsafe impl<T> Send for SendCom<T> {}
 
 /// Tunes any hardware MFT video encoder (NVIDIA, AMD AMF, Intel QuickSync, Qualcomm) for smooth real-time
 /// capture without multi-frame B-picture lookahead stalls, negotiating the best supported VBR mode per vendor.
-unsafe fn tune_hardware_encoder(out: &IMFSinkWriter, stream: u32, bitrate_bps: u32, fps: u32) {
+unsafe fn tune_hardware_encoder(out: &IMFSinkWriter, stream: u32, bitrate_bps: u32, fps: u32, vendor: GpuVendor) {
     let mut api_raw = null_mut();
     if out.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut api_raw).is_err() || api_raw.is_null() {
         return;
@@ -56,7 +98,9 @@ unsafe fn tune_hardware_encoder(out: &IMFSinkWriter, stream: u32, bitrate_bps: u
     let set_if_ok = |key: &GUID, val: VARIANT| -> bool { api.SetValue(key, &val).is_ok() };
     // Zero B-frames eliminates reorder/lookahead texture holding across all vendors so RingPool never stalls.
     set_if_ok(&CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0));
-    set_if_ok(&CODECAPI_AVEncCommonLowLatency, var_bool(false));
+    // Enable low-latency single-frame turnaround on AMD AMF, Intel QSV, Qualcomm, and fallback GPUs
+    // while keeping NVIDIA NVENC's higher-quality non-low-latency rate control.
+    set_if_ok(&CODECAPI_AVEncCommonLowLatency, var_bool(vendor != GpuVendor::Nvidia));
     // Balanced 50/100 real-time quality/speed trade-off supported across Intel QSV, AMD AMF, and NVIDIA MFTs.
     set_if_ok(&CODECAPI_AVEncCommonQualityVsSpeed, var_u32(50));
     set_if_ok(&CODECAPI_AVEncMPVGOPSize, var_u32(fps.max(30) * 2));
@@ -254,6 +298,7 @@ impl<'a> Mp4<'a> {
     ) -> Result<Mp4<'a>> {
         let mut last_err = None;
         if let Some(gpu_mgr) = gpu {
+            let vendor = detect_gpu_vendor(gpu_mgr);
             let hw_rates = encoder_rate_ladder(fps, true);
             let try_hevc = codec == VideoCodec::AutoHevc && system_has_hevc_decoder(mf.plat);
             let codecs: &[bool] = if try_hevc { &[true, false] } else { &[false] };
@@ -264,11 +309,14 @@ impl<'a> Mp4<'a> {
                     } else {
                         bitrate_bps
                     };
-                    match Self::create_with(mf, path, w, h, rate, scaled_bps, hevc, sound, Some(gpu_mgr)) {
-                        Ok(m) => return Ok(m),
-                        Err(e) => {
-                            let _ = std::fs::remove_file(path);
-                            last_err = Some(e);
+                    let aac_rates: &[u32] = if sound { &[AAC_BYTES_PER_SEC, AAC_FALLBACK_BYTES_PER_SEC] } else { &[AAC_BYTES_PER_SEC] };
+                    for &aac_bps in aac_rates {
+                        match Self::create_with(mf, path, w, h, rate, scaled_bps, hevc, sound, aac_bps, Some(gpu_mgr), vendor) {
+                            Ok(m) => return Ok(m),
+                            Err(e) => {
+                                let _ = std::fs::remove_file(path);
+                                last_err = Some(e);
+                            }
                         }
                     }
                 }
@@ -278,17 +326,21 @@ impl<'a> Mp4<'a> {
         // with no hardware video encoder MFT while keeping D3D11/WGC frame capture intact.
         for &rate in &encoder_rate_ladder(fps, false) {
             let sw_bps = bitrate_bps.min(28_000_000);
-            match Self::create_with(mf, path, w, h, rate, sw_bps, false, sound, None) {
-                Ok(m) => return Ok(m),
-                Err(e) => {
-                    let _ = std::fs::remove_file(path);
-                    last_err = Some(e);
+            let aac_rates: &[u32] = if sound { &[AAC_BYTES_PER_SEC, AAC_FALLBACK_BYTES_PER_SEC] } else { &[AAC_BYTES_PER_SEC] };
+            for &aac_bps in aac_rates {
+                match Self::create_with(mf, path, w, h, rate, sw_bps, false, sound, aac_bps, None, GpuVendor::Other) {
+                    Ok(m) => return Ok(m),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(path);
+                        last_err = Some(e);
+                    }
                 }
             }
         }
         Err(last_err.unwrap_or_else(windows::core::Error::empty))
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn create_with(
         mf: &'a Mf,
         path: &Path,
@@ -298,7 +350,9 @@ impl<'a> Mp4<'a> {
         bitrate_bps: u32,
         hevc: bool,
         sound: bool,
+        aac_bps: u32,
         gpu: Option<&IMFDXGIDeviceManager>,
+        vendor: GpuVendor,
     ) -> Result<Mp4<'a>> {
         let a: IMFAttributes = made(|p| (mf.attributes)(p, 3))?;
         let _ = a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
@@ -323,13 +377,13 @@ impl<'a> Mp4<'a> {
         raw.SetUINT32(&MF_MT_DEFAULT_STRIDE, w as u32 * 4)?;
         out.SetInputMediaType(video, &raw, None)?;
         if gpu.is_some() {
-            tune_hardware_encoder(&out, video, bitrate_bps, fps);
+            tune_hardware_encoder(&out, video, bitrate_bps, fps, vendor);
         }
 
         let mut audio = None;
         if sound {
             let coded_a = mf.sound(&MFAudioFormat_AAC)?;
-            coded_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SEC)?;
+            coded_a.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, aac_bps)?;
             let i = out.AddStream(&coded_a)?;
             let raw_a = mf.sound(&MFAudioFormat_PCM)?;
             raw_a.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
@@ -482,5 +536,16 @@ mod tests {
         // Software CPU fallback caps cleanly at 60 -> 30 FPS on any monitor.
         assert_eq!(encoder_rate_ladder(240, false), vec![60, 30]);
         assert_eq!(encoder_rate_ladder(30, false), vec![30]);
+    }
+
+    #[test]
+    fn vendor_from_id_classifies_all_vendors() {
+        assert_eq!(vendor_from_id(0x10DE), GpuVendor::Nvidia);
+        assert_eq!(vendor_from_id(0x1002), GpuVendor::Amd);
+        assert_eq!(vendor_from_id(0x1022), GpuVendor::Amd);
+        assert_eq!(vendor_from_id(0x8086), GpuVendor::Intel);
+        assert_eq!(vendor_from_id(0x5143), GpuVendor::Qualcomm);
+        assert_eq!(vendor_from_id(0x4D4F4351), GpuVendor::Qualcomm);
+        assert_eq!(vendor_from_id(0x1234), GpuVendor::Other);
     }
 }
