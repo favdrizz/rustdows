@@ -382,7 +382,22 @@ fn as_session_user(cmdline: &str) -> bool {
         }
         CloseHandle(snap);
         donors.sort();
-        let dir = std::env::var("USERPROFILE").map(|d| wide(&d)).unwrap_or_else(|_| vec![0]);
+        // Dynamically load userenv.dll so split-admin UAC callers launch with the session user's %APPDATA%/%USERPROFILE%.
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+        type CreateEnvFn = unsafe extern "system" fn(*mut *mut c_void, HANDLE, i32) -> i32;
+        type DestroyEnvFn = unsafe extern "system" fn(*mut c_void) -> i32;
+        let userenv_name = wide("userenv.dll");
+        let userenv = LoadLibraryExW(userenv_name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let (create_env, destroy_env): (Option<CreateEnvFn>, Option<DestroyEnvFn>) = if !userenv.is_null() {
+            let ce = GetProcAddress(userenv, c"CreateEnvironmentBlock".as_ptr().cast()).map(|f| std::mem::transmute::<_, CreateEnvFn>(f));
+            let de = GetProcAddress(userenv, c"DestroyEnvironmentBlock".as_ptr().cast()).map(|f| std::mem::transmute::<_, DestroyEnvFn>(f));
+            (ce, de)
+        } else {
+            (None, None)
+        };
+        let mut started = false;
         for (_, pid) in donors {
             let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if p.is_null() {
@@ -399,19 +414,35 @@ fn as_session_user(cmdline: &str) -> bool {
             if !dup {
                 continue;
             }
+            let mut env: *mut c_void = std::ptr::null_mut();
+            if let (Some(ce), Some(_)) = (create_env, destroy_env) {
+                if ce(&mut env, prim, 0) == 0 {
+                    env = std::ptr::null_mut();
+                }
+            }
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = size_of::<STARTUPINFOW>() as u32;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut cmd = wide(cmdline);
-            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, std::ptr::null(), dir.as_ptr(), &si, &mut pi) != 0;
+            let env_ptr = if env.is_null() { std::ptr::null() } else { env.cast_const() };
+            let ok = CreateProcessWithTokenW(prim, 0, std::ptr::null(), cmd.as_mut_ptr(), CREATE_UNICODE_ENVIRONMENT, env_ptr, std::ptr::null(), &si, &mut pi) != 0;
+            if !env.is_null()
+                && let Some(de) = destroy_env
+            {
+                de(env);
+            }
             CloseHandle(prim);
             if ok {
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
-                return true;
+                started = true;
+                break;
             }
         }
-        false
+        if !userenv.is_null() {
+            FreeLibrary(userenv);
+        }
+        started
     }
 }
 

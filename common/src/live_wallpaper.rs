@@ -77,7 +77,30 @@ impl Live {
 
     pub fn save(&self) -> std::io::Result<()> {
         let f = file().ok_or(std::io::ErrorKind::NotFound)?;
-        self.save_to(&f)
+        let res = self.save_to(&f);
+        if res.is_ok() {
+            notify_player_reload();
+        }
+        res
+    }
+}
+
+/// Window class of `rs-wallpaper.exe`'s hidden `HWND_MESSAGE` control window.
+pub const PLAYER_CTL_CLASS: &str = "RustdowsWallpaperCtl";
+/// Posted to `PLAYER_CTL_CLASS` windows after `wallpaper.txt` changes for immediate reload.
+pub const WM_PLAYER_RELOAD: u32 = 0x8000 + 2;
+
+/// Notifies running `rs-wallpaper.exe --player` instances that `wallpaper.txt` changed.
+pub fn notify_player_reload() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE, PostMessageW};
+    let cls: Vec<u16> = PLAYER_CTL_CLASS.encode_utf16().chain([0]).collect();
+    let mut hwnd = std::ptr::null_mut();
+    loop {
+        hwnd = unsafe { FindWindowExW(HWND_MESSAGE, hwnd, cls.as_ptr(), std::ptr::null()) };
+        if hwnd.is_null() {
+            break;
+        }
+        unsafe { PostMessageW(hwnd, WM_PLAYER_RELOAD, 0, 0) };
     }
 }
 

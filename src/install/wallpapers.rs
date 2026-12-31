@@ -25,6 +25,8 @@ pub(crate) fn detect_saved_os_mode() -> profile::OsMode {
     profile::OsMode::from_build(i18n::windows_build())
 }
 
+pub(crate) const FRAMERUST_LNK: &str = "Rustdows FrameRust";
+
 pub(crate) fn wp_dir() -> PathBuf {
     program_files().join("rustdows-wallpapers")
 }
@@ -170,10 +172,23 @@ pub(crate) fn wp_install() -> Result<(), String> {
     let preset = profile::preset_for(opts.os_mode, opts.oxid_glass);
 
     with_payload(&["rs-wallpaper.exe"], |d| {
+        let src = d.join("rs-wallpaper.exe");
         let dst = wp_dir().join("rs-wallpaper.exe");
+        let st_copy = st_dir().join("rs-wallpaper.exe");
         i18n::proc::kill_exe(&dst);
+        if st_dir().is_dir() {
+            i18n::proc::kill_exe(&st_copy);
+        }
         fs::create_dir_all(wp_dir()).map_err(|e| e.to_string())?;
-        put(&d.join("rs-wallpaper.exe"), &dst)
+        put(&src, &dst)?;
+        if st_dir().is_dir() {
+            soft("rust-settings/rs-wallpaper.exe", put(&src, &st_copy));
+        }
+        soft(
+            FRAMERUST_LNK,
+            shortcut(&start_lnk(FRAMERUST_LNK), &dst, "--ui"),
+        );
+        Ok(())
     })?;
 
     let (wp_w, wp_h) = detect_wallpaper_resolution();
@@ -213,7 +228,8 @@ pub(crate) fn wp_install() -> Result<(), String> {
     if opts.enable_live_wallpaper {
         let slug = preset.live_wallpaper_id;
         let fr_exe = i18n::frame_catalog::find_frame_rust_exe_for_user(local_ad.as_deref());
-        match (fr_exe, roaming_ad, local_ad) {
+        let fr_running = !i18n::proc::pids("frame-rust.exe").is_empty();
+        match (fr_exe.filter(|_| fr_running), roaming_ad, local_ad) {
             (Some(fr), Some(ad), Some(la)) => {
                 soft("frame-rust live", i18n::frame_catalog::activate_frame_rust(&fr, &ad, &la, Path::new(slug)));
             }
@@ -226,9 +242,9 @@ pub(crate) fn wp_install() -> Result<(), String> {
                 live.set_video(None, &format!("catalog:{slug}"));
                 match write_atomic(&live_file, live.text().as_bytes()) {
                     Ok(()) => {
-                        let cmd = format!("\"{}\"", player.display());
+                        let cmd = format!("\"{}\" --player", player.display());
                         soft("RustdowsWallpaper run key", run("reg", &["add", RUN_KEY, "/v", "RustdowsWallpaper", "/t", "REG_SZ", "/d", &cmd, "/f"]));
-                        if !i18n::launch::executable_args(&player, &[]) {
+                        if !i18n::launch::executable_args(&player, &["--player"]) {
                             soft("rs-wallpaper launch", Err(format!("could not launch {}", player.display())));
                         }
                     }
@@ -281,5 +297,8 @@ pub(crate) fn wp_uninstall() -> Result<(), String> {
     }
     let _ = fs::remove_dir_all(wp_data_dir());
     let _ = fs::remove_dir_all(wp_dir());
+    if !st_dir().join("rs-wallpaper.exe").is_file() {
+        let _ = fs::remove_file(start_lnk(FRAMERUST_LNK));
+    }
     Ok(())
 }

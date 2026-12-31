@@ -461,17 +461,14 @@ pub(super) fn pages() -> Vec<Page> {
             rows.extend([
                 Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…", es: "Elegir una imagen…", de: "Bild auswählen …", fr: "Choisir une image…", tr: "Bir resim seç…", tw: "選擇圖片…", ko: "사진 선택…", uk: "Вибрати зображення…").into(), String::new(), Cmd::Wallpaper),
             ]);
-            for spec in rustdows_common::frame_catalog::ALL_SPECS {
+            for spec in rustdows_common::frame_catalog::ALL_SPECS.iter().filter(|s| !s.is_live) {
                 rows.push(Row::Item(
                     rustdows_common::frame_catalog::localized_title(spec).into(),
-                    if spec.is_live {
-                        t!("Статичный снимок FrameRust", "FrameRust still", tr: "FrameRust statik", tw: "FrameRust 靜態", uk: "Статичний кадр FrameRust").into()
-                    } else {
-                        t!("По умолчанию", "Default", tr: "Varsayılan", tw: "預設", uk: "За замовчуванням").into()
-                    },
+                    t!("По умолчанию", "Default", tr: "Varsayılan", tw: "預設", uk: "За замовчуванням").into(),
                     Cmd::StaticWallpaper(spec.id),
                 ));
             }
+            rows.extend(live::rows());
             rows.extend([
                 head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观", es: "Apariencia", de: "Darstellung", fr: "Apparence", tr: "Görünüm", tw: "外觀", ko: "모양", uk: "Оформлення")),
                 toggle_row(t!("Тёмная тема для приложений", "Dark theme for apps", ja: "アプリのダーク テーマ", pt: "Tema escuro para apps", zh: "应用深色主题", es: "Tema oscuro para las aplicaciones", de: "Dunkles Design für Apps", fr: "Thème sombre pour les applications", tr: "Uygulamalar için koyu tema", tw: "應用程式深色主題", ko: "앱에 어두운 테마 사용", uk: "Темна тема для програм"), PERSONALIZE, "AppsUseLightTheme", 0, 1),
@@ -484,7 +481,6 @@ pub(super) fn pages() -> Vec<Page> {
                     head(t!("Язык", "Language", ja: "言語", pt: "Idioma", zh: "语言", es: "Idioma", de: "Sprache", fr: "Langue", tr: "Dil", tw: "語言", ko: "언어", uk: "Мова")),
                 Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言", es: "Idioma de la interfaz", de: "Sprache der Oberfläche", fr: "Langue de l’interface", tr: "Arayüz dili", tw: "介面語言", ko: "인터페이스 언어", uk: "Мова інтерфейсу").into(), lang_text, Op::UiLang),
                 ]);
-            rows.extend(live::rows());
                 rows
             },
         },

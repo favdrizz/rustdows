@@ -1,4 +1,4 @@
-//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v1.0.0`, `920 × 640`).
+//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v1.0.1`, `920 × 640`).
 //! - 3 Tabs (`Stüdyo`, `Kliplerim`, `Gelişmiş`) with uncapped `rustdows_common::vsync` spring animations
 //! - Live `16:9` scene preview (`4 Hz`, `0.0%` CPU when parked or recording)
 //! - True Unlimited FPS (uncapped VFR) + 30 / 60 / 120 FPS modes & Smart Laptop Battery Eco guard
@@ -843,7 +843,7 @@ unsafe fn paint_studio(hw: HWND) {
         crate::fill_round(dc, px(198, dpi) as f32, px(17, dpi) as f32, px(46, dpi) as f32, px(17, dpi) as f32, px(6, dpi) as f32, rgb(42, 46, 62), 1.0);
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(145, 202, 255));
-        DrawTextW(dc, crate::wide("v1.0.0").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        DrawTextW(dc, crate::wide("v1.0.1").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(140, 146, 164));

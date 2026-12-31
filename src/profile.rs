@@ -101,6 +101,24 @@ impl SetupOptions {
     }
 }
 
+/// GUI defaults for `(install_wallpapers, enable_live_wallpaper)`.
+/// Fresh PCs without Wallpaper Engine get the built-in FrameRust pack enabled by default;
+/// existing installs preserve the user's choice, and running Wallpaper Engine is never overridden.
+pub(crate) fn default_gui_wallpaper_opts(
+    any_installed: bool,
+    wp_already_installed: bool,
+    live_already_active: bool,
+    we_running: bool,
+) -> (bool, bool) {
+    if we_running {
+        (any_installed && wp_already_installed, false)
+    } else if !any_installed {
+        (true, true)
+    } else {
+        (wp_already_installed, live_already_active)
+    }
+}
+
 /// Adapts the generated static wallpaper resolution to the user's real monitor (supports 1080p, 1440p, 4K),
 /// clamping between 1920x1080 minimum and 3840x2160 maximum while preserving aspect ratio.
 pub fn target_wallpaper_size(monitor_w: u32, monitor_h: u32) -> (u32, u32) {
@@ -276,5 +294,15 @@ mod tests {
         assert_eq!(target_wallpaper_size(3440, 1440), (3440, 1440));
         assert_eq!(target_wallpaper_size(3840, 2160), (3840, 2160));
         assert_eq!(target_wallpaper_size(5120, 2880), (3840, 2160));
+    }
+
+    #[test]
+    fn default_gui_wallpaper_opts_enables_on_fresh_pc_and_respects_we() {
+        assert_eq!(default_gui_wallpaper_opts(false, false, false, false), (true, true));
+        assert_eq!(default_gui_wallpaper_opts(false, false, false, true), (false, false));
+        assert_eq!(default_gui_wallpaper_opts(true, true, false, false), (true, false));
+        assert_eq!(default_gui_wallpaper_opts(true, true, true, false), (true, true));
+        assert_eq!(default_gui_wallpaper_opts(true, false, false, false), (false, false));
+        assert_eq!(default_gui_wallpaper_opts(true, true, true, true), (true, false));
     }
 }

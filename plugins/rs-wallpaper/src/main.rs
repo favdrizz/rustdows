@@ -1,29 +1,142 @@
 //! rs-wallpaper: video and built-in animated wallpapers behind the desktop icons, one window per display.
-//! Uses `frame-rust`'s 3-mode desktop hierarchy embedding (Win11 24H2 Raised Desktop `Progman` child behind
+//! Uses `frame-rust`'s 3-mode desktop hierarchy embedding (Win11 24H2+ Raised Desktop `Progman` child behind
 //! `SHELLDLL_DefView`, Win10/23H2 classic sibling `WorkerW`, and `rust-explorer` child `WorkerW` fallback).
-//! `rust-settings` writes what to play; the player follows the file and exits once nothing is chosen.
+//! Runs with zero static `mfplat.dll` import so Windows N/KN and stripped gaming ISOs still render all 6
+//! built-in animated scenes cleanly. Supports `--player`, `--ui` (standalone FrameRust gallery), and legacy no-arg mode.
 #![windows_subsystem = "windows"]
 
 mod scenes;
+mod ui;
 
-use std::{cell::RefCell, ptr::null, ptr::null_mut, time::SystemTime};
+use std::{cell::RefCell, ffi::c_void, ptr::null, ptr::null_mut, time::SystemTime};
+use rustdows_common::live_wallpaper::{self, Display, Live, displays, fill_crop};
 use windows::Win32::{Media::MediaFoundation::*, System::Com::*};
 use windows_core::{BSTR, Interface, implement};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{ERROR_ALREADY_EXISTS, FreeLibrary, GetLastError, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, Gdi::*},
-    System::{LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}},
+    System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+        Threading::{CreateMutexW, GetCurrentThreadId},
+    },
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
-use rustdows_common::live_wallpaper::{self, Display, Live, displays, fill_crop};
 
 /// The video's size is known: the crop can be set.
 const WM_LOADED: u32 = WM_APP + 1;
 const TIMER_POLL: usize = 1;
+const POLL_MS: u32 = 250;
 const WS_EX_NOREDIRECTIONBITMAP_FLAG: isize = 0x0020_0000;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunMode {
+    Player,
+    Ui,
+}
+
+fn resolve_run_mode(args: &[String], live_active: bool, we_running: bool) -> RunMode {
+    if args.iter().any(|a| a.eq_ignore_ascii_case("--ui") || a.eq_ignore_ascii_case("-ui")) {
+        return RunMode::Ui;
+    }
+    if args.iter().any(|a| a.eq_ignore_ascii_case("--player") || a.eq_ignore_ascii_case("-player")) {
+        return RunMode::Player;
+    }
+    // Legacy no-arg launch stays headless when live wallpaper is configured or Wallpaper Engine is running
+    // (avoiding surprising login popups); double-clicking with nothing configured opens the gallery UI.
+    if live_active || we_running {
+        RunMode::Player
+    } else {
+        RunMode::Ui
+    }
+}
+
+/// Child window extended style: `Kind::Scene` needs `WS_EX_LAYERED` so DWM allocates a GDI redirection surface
+/// under Win11 24H2+ Raised Desktop `Progman` (`WS_EX_NOREDIRECTIONBITMAP`). `Kind::Video` stays unlayered for MF.
+fn surface_ex_style(is_scene: bool) -> u32 {
+    let base = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    if is_scene { base | WS_EX_LAYERED } else { base }
+}
+
+/// Lazily loaded `mfplat.dll` entrypoints so `rs-wallpaper.exe` has zero static Media Foundation import.
+struct MfApi {
+    module: HMODULE,
+    shutdown: unsafe extern "system" fn() -> i32,
+    create_attributes: unsafe extern "system" fn(*mut *mut c_void, u32) -> i32,
+    started: bool,
+}
+
+impl MfApi {
+    fn load() -> windows_core::Result<Self> {
+        type StartupFn = unsafe extern "system" fn(u32, u32) -> i32;
+        type ShutdownFn = unsafe extern "system" fn() -> i32;
+        type CreateAttrsFn = unsafe extern "system" fn(*mut *mut c_void, u32) -> i32;
+        unsafe {
+            let dll = wide("mfplat.dll");
+            let module = LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if module.is_null() {
+                return Err(windows_core::Error::from_thread());
+            }
+            let (Some(su), Some(sd), Some(ca)) = (
+                GetProcAddress(module, c"MFStartup".as_ptr().cast()),
+                GetProcAddress(module, c"MFShutdown".as_ptr().cast()),
+                GetProcAddress(module, c"MFCreateAttributes".as_ptr().cast()),
+            ) else {
+                FreeLibrary(module);
+                return Err(windows_core::Error::from_hresult(windows_core::HRESULT(0x8007_007F_u32 as i32)));
+            };
+            let startup: StartupFn = std::mem::transmute(su);
+            let shutdown: ShutdownFn = std::mem::transmute(sd);
+            let create_attributes: CreateAttrsFn = std::mem::transmute(ca);
+            let hr = startup(MF_VERSION, MFSTARTUP_FULL);
+            if hr < 0 {
+                FreeLibrary(module);
+                return Err(windows_core::Error::from_hresult(windows_core::HRESULT(hr)));
+            }
+            Ok(Self { module, shutdown, create_attributes, started: true })
+        }
+    }
+
+    fn create_attributes(&self, init_size: u32) -> windows_core::Result<IMFAttributes> {
+        let mut raw: *mut c_void = null_mut();
+        let hr = unsafe { (self.create_attributes)(&mut raw, init_size) };
+        if hr < 0 || raw.is_null() {
+            return Err(windows_core::Error::from_hresult(windows_core::HRESULT(hr)));
+        }
+        Ok(unsafe { IMFAttributes::from_raw(raw) })
+    }
+}
+
+impl Drop for MfApi {
+    fn drop(&mut self) {
+        unsafe {
+            if self.started {
+                let _ = (self.shutdown)();
+            }
+            if !self.module.is_null() {
+                FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static MF_API: RefCell<Option<MfApi>> = const { RefCell::new(None) };
+    static SURFACES: RefCell<Vec<Surface>> = const { RefCell::new(Vec::new()) };
+    static PLAYER_STATE: RefCell<(Live, Option<SystemTime>, HWND)> = RefCell::new((Live::default(), None, null_mut()));
+}
+
+fn mf_create_attributes(init_size: u32) -> windows_core::Result<IMFAttributes> {
+    MF_API.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(MfApi::load()?);
+        }
+        slot.as_ref().unwrap().create_attributes(init_size)
+    })
 }
 
 #[implement(IMFMediaEngineNotify)]
@@ -40,57 +153,141 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
-/// Resolved desktop host parent and optional Z-order sibling (`SHELLDLL_DefView` on Win11 24H2 Raised Desktop).
-#[derive(Clone, Copy)]
+/// Resolved desktop host parent and optional Z-order sibling (`SHELLDLL_DefView` on Win11 24H2+ Raised Desktop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EmbedTarget {
     parent: HWND,
     insert_after: Option<HWND>,
 }
 
-/// Probes the live Windows 10 / Windows 11 24H2+ / `rust-explorer` desktop hierarchy (ported from `frame-rust/desktop-host`).
-fn host() -> Option<EmbedTarget> {
+/// Snapshot of one top-level `Progman` window and its related desktop child/sibling handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostCandidate {
+    progman: usize,
+    is_rs_desktop: bool,
+    visible: bool,
+    ex_noredir: bool,
+    child_defview: usize,
+    child_worker: usize,
+    classic_worker: usize,
+}
+
+/// Pure host selector: prefers visible `rs-desktop`'s child `WorkerW`, skips empty `Progman` stubs,
+/// handles Win11 24H2+ Raised Desktop (`Progman` + `insert_after: SHELLDLL_DefView`), classic sibling
+/// `WorkerW`, and child `WorkerW` fallback.
+fn pick_host_candidate(cands: &[HostCandidate]) -> Option<EmbedTarget> {
+    let target_from = |c: &HostCandidate| -> Option<EmbedTarget> {
+        if c.is_rs_desktop && c.child_worker != 0 {
+            return Some(EmbedTarget { parent: c.child_worker as HWND, insert_after: None });
+        }
+        if c.child_defview != 0 && (c.ex_noredir || (c.child_worker != 0 && c.classic_worker == 0)) {
+            return Some(EmbedTarget { parent: c.progman as HWND, insert_after: Some(c.child_defview as HWND) });
+        }
+        if c.classic_worker != 0 {
+            return Some(EmbedTarget { parent: c.classic_worker as HWND, insert_after: None });
+        }
+        if c.child_worker != 0 {
+            return Some(EmbedTarget { parent: c.child_worker as HWND, insert_after: None });
+        }
+        (c.child_defview != 0).then_some(EmbedTarget { parent: c.progman as HWND, insert_after: Some(c.child_defview as HWND) })
+    };
+
+    if let Some(c) = cands.iter().find(|c| c.visible && c.is_rs_desktop && c.child_worker != 0) {
+        return target_from(c);
+    }
+    if let Some(t) = cands.iter().filter(|c| c.visible).find_map(target_from) {
+        return Some(t);
+    }
+    cands.iter().find_map(target_from)
+}
+
+unsafe fn window_class_is(hwnd: HWND, expected: &str) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case(expected)
+}
+
+unsafe fn window_text_string(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// Enumerates all top-level `Progman` windows (avoiding dual-`Progman` collisions between `rs-desktop`
+/// and an empty Explorer stub) and selects the best desktop wallpaper host.
+fn host(send_spawn: bool) -> Option<EmbedTarget> {
     unsafe {
-        let (progman, worker, defview_cls) = (wide("Progman"), wide("WorkerW"), wide("SHELLDLL_DefView"));
-        let p = FindWindowW(progman.as_ptr(), null());
-        if p.is_null() {
-            return None;
+        unsafe extern "system" fn collect_progman(w: HWND, out: LPARAM) -> i32 {
+            unsafe {
+                if window_class_is(w, "Progman") {
+                    (*(out as *mut Vec<HWND>)).push(w);
+                }
+                1
+            }
         }
-        SendMessageTimeoutW(p, 0x052C, 0xD, 1, SMTO_ABORTIFHUNG, 1000, null_mut());
-        SendMessageTimeoutW(p, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, null_mut());
-
-        let ex_style = GetWindowLongPtrW(p, GWL_EXSTYLE);
-        let child_defview = FindWindowExW(p, null_mut(), defview_cls.as_ptr(), null());
-        let child_worker = FindWindowExW(p, null_mut(), worker.as_ptr(), null());
-
-        // Mode 1: Windows 11 24H2+ Raised Desktop (`Progman` owns `SHELLDLL_DefView` directly with `WS_EX_NOREDIRECTIONBITMAP`).
-        if !child_defview.is_null() && ((ex_style & WS_EX_NOREDIRECTIONBITMAP_FLAG) != 0 || !child_worker.is_null()) {
-            return Some(EmbedTarget { parent: p, insert_after: Some(child_defview) });
-        }
-
-        // Mode 2: Windows 10 / Windows 11 <=23H2 classic sibling top-level `WorkerW` behind the `SHELLDLL_DefView` owner.
         unsafe extern "system" fn find_classic(w: HWND, out: LPARAM) -> i32 {
             unsafe {
+                if window_text_string(w).eq_ignore_ascii_case("rs-desktop") {
+                    return 1;
+                }
                 let view = wide("SHELLDLL_DefView");
                 if FindWindowExW(w, null_mut(), view.as_ptr(), null()).is_null() {
                     return 1;
                 }
-                *(out as *mut HWND) = FindWindowExW(null_mut(), w, wide("WorkerW").as_ptr(), null());
-                0
+                let worker = FindWindowExW(null_mut(), w, wide("WorkerW").as_ptr(), null());
+                if !worker.is_null() {
+                    *(out as *mut HWND) = worker;
+                    return 0;
+                }
+                1
             }
         }
-        let mut classic: HWND = null_mut();
-        EnumWindows(Some(find_classic), &mut classic as *mut _ as LPARAM);
-        if !classic.is_null() {
-            return Some(EmbedTarget { parent: classic, insert_after: None });
-        }
 
-        // Mode 3: `rust-explorer --desktop` or 24H2 with hidden desktop icons (direct child `WorkerW` under `Progman`).
-        if !child_worker.is_null() {
-            return Some(EmbedTarget { parent: child_worker, insert_after: None });
+        let mut progmans: Vec<HWND> = Vec::new();
+        EnumWindows(Some(collect_progman), &mut progmans as *mut _ as LPARAM);
+        if progmans.is_empty() {
+            return None;
         }
-
-        (!child_defview.is_null()).then_some(EmbedTarget { parent: p, insert_after: Some(child_defview) })
+        let (worker_cls, defview_cls) = (wide("WorkerW"), wide("SHELLDLL_DefView"));
+        let mut cands = Vec::with_capacity(progmans.len());
+        for p in progmans {
+            let is_rs_desktop = window_text_string(p).eq_ignore_ascii_case("rs-desktop");
+            let visible = IsWindowVisible(p) != 0;
+            if send_spawn && !is_rs_desktop {
+                SendMessageTimeoutW(p, 0x052C, 0xD, 1, SMTO_ABORTIFHUNG, 1000, null_mut());
+                SendMessageTimeoutW(p, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, null_mut());
+            }
+            let ex_noredir = (GetWindowLongPtrW(p, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP_FLAG) != 0;
+            let child_defview = FindWindowExW(p, null_mut(), defview_cls.as_ptr(), null());
+            let child_worker = FindWindowExW(p, null_mut(), worker_cls.as_ptr(), null());
+            let mut classic: HWND = null_mut();
+            if !is_rs_desktop && (!ex_noredir || child_defview.is_null()) {
+                EnumWindows(Some(find_classic), &mut classic as *mut _ as LPARAM);
+            }
+            cands.push(HostCandidate {
+                progman: p as usize,
+                is_rs_desktop,
+                visible,
+                ex_noredir,
+                child_defview: child_defview as usize,
+                child_worker: child_worker as usize,
+                classic_worker: classic as usize,
+            });
+        }
+        pick_host_candidate(&cands)
     }
+}
+
+/// Returns true if `hwnd` appears anywhere behind `after` in the sibling Z-order chain.
+unsafe fn is_behind(hwnd: HWND, after: HWND) -> bool {
+    let mut cur = unsafe { GetWindow(after, GW_HWNDNEXT) };
+    while !cur.is_null() {
+        if cur == hwnd {
+            return true;
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+    }
+    false
 }
 
 /// What hides the desktop: the screen of every maximized window and the rectangle of a fullscreen window in front.
@@ -141,25 +338,24 @@ enum Kind {
 
 struct Surface {
     hwnd: HWND,
+    parent: HWND,
     display: Display,
     video: String,
     kind: Kind,
-}
-
-thread_local! {
-    static SURFACES: RefCell<Vec<Surface>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Surface {
     fn new(target: EmbedTarget, display: Display, video: String) -> windows_core::Result<Surface> {
         let (l, t, r, b) = display.rect;
         let (w, h) = (r - l, b - t);
+        let scene_id = scenes::parse_scene_id(&video);
+        let is_scene = scene_id.is_some();
         unsafe {
             let mut at = POINT { x: l, y: t };
             ScreenToClient(target.parent, &mut at);
             let class = wide("RustdowsWallpaper");
             let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                surface_ex_style(is_scene),
                 class.as_ptr(),
                 null(),
                 WS_CHILD | WS_VISIBLE,
@@ -175,20 +371,25 @@ impl Surface {
             if hwnd.is_null() {
                 return Err(windows_core::Error::from_thread());
             }
+            if is_scene {
+                // Required so Win11 24H2+ Raised Desktop (`WS_EX_NOREDIRECTIONBITMAP`) allocates a bitmap for GDI paint.
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
             if let Some(after) = target.insert_after {
                 SetWindowPos(hwnd, after, at.x, at.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            } else {
+                ShowWindow(target.parent, SW_SHOWNA);
             }
 
-            if let Some(scene_id) = scenes::parse_scene_id(&video) {
-                let state = scenes::SceneState::new(scene_id, w, h);
-                return Ok(Surface { hwnd, display, video, kind: Kind::Scene(state) });
+            if let Some(id) = scene_id {
+                let state = scenes::SceneState::new(id, w, h);
+                InvalidateRect(hwnd, null(), 0);
+                return Ok(Surface { hwnd, parent: target.parent, display, video, kind: Kind::Scene(state) });
             }
 
             let made = (|| {
+                let attrs = mf_create_attributes(2)?;
                 let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-                let mut attrs = None;
-                MFCreateAttributes(&mut attrs, 2)?;
-                let attrs: IMFAttributes = attrs.ok_or_else(windows_core::Error::empty)?;
                 let notify: IMFMediaEngineNotify = Notify(GetCurrentThreadId()).into();
                 attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
                 attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, hwnd as usize as u64)?;
@@ -199,7 +400,7 @@ impl Surface {
                 Ok::<_, windows_core::Error>(engine)
             })();
             match made {
-                Ok(engine) => Ok(Surface { hwnd, display, video, kind: Kind::Video(engine) }),
+                Ok(engine) => Ok(Surface { hwnd, parent: target.parent, display, video, kind: Kind::Video(engine) }),
                 Err(e) => {
                     DestroyWindow(hwnd);
                     Err(e)
@@ -248,7 +449,6 @@ impl Surface {
             },
         }
     }
-
 }
 
 impl Drop for Surface {
@@ -267,7 +467,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let painted = SURFACES.with(|cell| {
-                let list = cell.borrow();
+                let Ok(list) = cell.try_borrow() else { return false };
                 let Some(s) = list.iter().find(|s| s.hwnd == hwnd) else { return false };
                 let Kind::Scene(st) = &s.kind else { return false };
                 unsafe {
@@ -306,27 +506,47 @@ fn modified() -> Option<SystemTime> {
     std::fs::metadata(live_wallpaper::file()?).and_then(|m| m.modified()).ok()
 }
 
-/// Makes the windows match the settings and the displays. true = something was made or removed.
-fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> bool {
+/// Makes the windows match the settings, displays, and live desktop host. Returns `(changed, new_scene_hwnds)`.
+fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> (bool, Vec<HWND>) {
     let want: Vec<(Display, String)> = displays().into_iter().filter_map(|d| live.video_for(&d.key).map(|v| (d.clone(), v.to_string()))).collect();
+    let probe = host(false);
     let before = surfaces.len();
-    surfaces.retain(|s| unsafe { IsWindow(s.hwnd) != 0 } && want.iter().any(|(d, v)| *d == s.display && *v == s.video));
+    surfaces.retain(|s| {
+        (unsafe { IsWindow(s.hwnd) != 0 })
+            && want.iter().any(|(d, v)| *d == s.display && *v == s.video)
+            && probe.is_none_or(|t| s.parent == t.parent)
+    });
+    if let Some(target) = probe {
+        if let Some(after) = target.insert_after {
+            for s in surfaces.iter() {
+                unsafe {
+                    if !is_behind(s.hwnd, after) {
+                        SetWindowPos(s.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                }
+            }
+        }
+    }
     let mut changed = surfaces.len() != before;
     let missing: Vec<_> = want.into_iter().filter(|(d, _)| !surfaces.iter().any(|s| s.display == *d)).collect();
+    let mut fresh_scenes = Vec::new();
     if missing.is_empty() {
-        return changed;
+        return (changed, fresh_scenes);
     }
-    let Some(target) = host() else { return changed };
+    let Some(target) = host(true).or(probe) else { return (changed, fresh_scenes) };
     for (d, v) in missing {
         match Surface::new(target, d, v) {
             Ok(s) => {
+                if matches!(s.kind, Kind::Scene(_)) {
+                    fresh_scenes.push(s.hwnd);
+                }
                 surfaces.push(s);
                 changed = true;
             }
             Err(e) => eprintln!("player: {e}"),
         }
     }
-    changed
+    (changed, fresh_scenes)
 }
 
 fn apply_all(surfaces: &mut [Surface], live: &Live) {
@@ -337,92 +557,151 @@ fn apply_all(surfaces: &mut [Surface], live: &Live) {
     }
 }
 
-fn main() -> windows_core::Result<()> {
+fn poll_player(force_reload: bool) {
+    let (live, anim_hwnd) = PLAYER_STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let now = modified();
+        let edited = force_reload || now != s.1;
+        if edited {
+            s.0 = Live::load();
+            s.1 = now;
+        }
+        (s.0.clone(), s.2)
+    });
+    if !live_wallpaper::should_run_player(live.active(), live_wallpaper::wallpaper_engine_running()) {
+        unsafe { PostQuitMessage(0) };
+        return;
+    }
+    let front = covering();
+    let game = rustdows_common::eco::game_on();
+    // Animated scenes share the native VSync pacer: one slot on the first running scene window.
+    let (scene, fresh_scenes): (HWND, Vec<HWND>) = SURFACES.with(|cell| {
+        let mut list = cell.borrow_mut();
+        let (changed, fresh) = sync(&mut list, &live);
+        if changed || force_reload {
+            apply_all(&mut list, &live);
+        }
+        for s in list.iter_mut() {
+            s.pause(live.pause && (game || front.iter().any(|&w| covers(w, s.display.rect))));
+        }
+        let active_scene = list
+            .iter()
+            .find_map(|s| match &s.kind {
+                Kind::Scene(st) if !st.paused => Some(s.hwnd),
+                _ => None,
+            })
+            .unwrap_or(null_mut());
+        (active_scene, fresh)
+    });
+    // Trigger immediate first paint outside SURFACES borrow_mut to avoid re-entrant WM_PAINT borrows.
+    for h in fresh_scenes {
+        unsafe {
+            InvalidateRect(h, null(), 0);
+            UpdateWindow(h);
+        }
+    }
+    if scene != anim_hwnd && !anim_hwnd.is_null() {
+        rustdows_common::vsync::cancel(0);
+    }
+    if !scene.is_null() {
+        rustdows_common::vsync::request(scene, 0);
+    }
+    PLAYER_STATE.with(|st| st.borrow_mut().2 = scene);
+}
+
+unsafe extern "system" fn ctl_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER if wp == TIMER_POLL => {
+            poll_player(false);
+            0
+        }
+        m if m == live_wallpaper::WM_PLAYER_RELOAD => {
+            poll_player(true);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn run_player() -> windows_core::Result<()> {
     unsafe {
         let name = wide(r"Local\RustdowsWallpaper");
         CreateMutexW(null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
-        let (mut live, mut stamp) = (Live::load(), modified());
+        let (live, stamp) = (Live::load(), modified());
         if !live_wallpaper::should_run_player(live.active(), live_wallpaper::wallpaper_engine_running()) {
             return Ok(());
         }
+        PLAYER_STATE.with(|st| *st.borrow_mut() = (live, stamp, null_mut()));
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+
+        let hinst = GetModuleHandleW(null());
         let class = wide("RustdowsWallpaper");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
-            hInstance: GetModuleHandleW(null()),
+            hInstance: hinst,
             lpszClassName: class.as_ptr(),
             hbrBackground: GetStockObject(BLACK_BRUSH) as _,
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
 
-        let mut anim_hwnd: HWND = null_mut();
-        let poll_timer_id = SetTimer(null_mut(), TIMER_POLL, 500, None);
-        let mut m: MSG = std::mem::zeroed();
-        PostThreadMessageW(GetCurrentThreadId(), WM_TIMER, poll_timer_id, 0);
+        let ctl_class = wide(live_wallpaper::PLAYER_CTL_CLASS);
+        let cwc = WNDCLASSW {
+            lpfnWndProc: Some(ctl_wnd_proc),
+            hInstance: hinst,
+            lpszClassName: ctl_class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&cwc);
+        let ctl_hwnd = CreateWindowExW(0, ctl_class.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), hinst, null());
+        if !ctl_hwnd.is_null() {
+            SetTimer(ctl_hwnd, TIMER_POLL, POLL_MS, None);
+        }
 
+        poll_player(true);
+        let mut m: MSG = std::mem::zeroed();
         while rustdows_common::msg::next(&mut m) {
-            match m.message {
-                WM_TIMER if m.hwnd.is_null() => {
-                    let now = modified();
-                    let edited = now != stamp;
-                    if edited {
-                        (live, stamp) = (Live::load(), now);
-                    }
-                    if !live_wallpaper::should_run_player(live.active(), live_wallpaper::wallpaper_engine_running()) {
-                        break;
-                    }
-                    let front = covering();
-                    let game = rustdows_common::eco::game_on();
-                    // Animated scenes share the native VSync pacer: one slot on the first running scene window.
-                    let scene: HWND = SURFACES.with(|cell| {
-                        let mut list = cell.borrow_mut();
-                        if sync(&mut list, &live) || edited {
-                            apply_all(&mut list, &live);
-                        }
-                        for s in list.iter_mut() {
-                            s.pause(live.pause && (game || front.iter().any(|&w| covers(w, s.display.rect))));
-                        }
-                        list.iter().find_map(|s| match &s.kind {
-                            Kind::Scene(st) if !st.paused => Some(s.hwnd),
-                            _ => None,
-                        })
-                    }).unwrap_or(null_mut());
-                    if scene != anim_hwnd && !anim_hwnd.is_null() {
-                        rustdows_common::vsync::cancel(0);
-                    }
-                    if !scene.is_null() {
-                        // Re-request every poll: cheap while active, and it wakes the slot again if a post failed.
-                        rustdows_common::vsync::request(scene, 0);
-                    }
-                    anim_hwnd = scene;
-                }
-                WM_LOADED if m.hwnd.is_null() => {
-                    SURFACES.with(|cell| apply_all(&mut cell.borrow_mut(), &live));
-                }
-                _ => {
-                    TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                }
+            if m.message == WM_LOADED && m.hwnd.is_null() {
+                let live = PLAYER_STATE.with(|st| st.borrow().0.clone());
+                SURFACES.with(|cell| apply_all(&mut cell.borrow_mut(), &live));
+            } else {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
             }
         }
+        let anim_hwnd = PLAYER_STATE.with(|st| st.borrow().2);
         if !anim_hwnd.is_null() {
             rustdows_common::vsync::cancel(0);
         }
         rustdows_common::vsync::stop();
+        if !ctl_hwnd.is_null() {
+            KillTimer(ctl_hwnd, TIMER_POLL);
+            DestroyWindow(ctl_hwnd);
+        }
         SURFACES.with(|cell| cell.borrow_mut().clear());
-        MFShutdown()?;
+        // Drop lazy Media Foundation handle only after every IMFMediaEngine has shut down.
+        MF_API.with(|cell| *cell.borrow_mut() = None);
     }
     Ok(())
 }
 
+fn main() -> windows_core::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = resolve_run_mode(&args, Live::load().active(), live_wallpaper::wallpaper_engine_running());
+    match mode {
+        RunMode::Ui => ui::run_ui(),
+        RunMode::Player => run_player(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn only_a_window_over_the_whole_display_pauses_it() {
         let screen = (0, 0, 1920, 1080);
@@ -430,5 +709,78 @@ mod tests {
         assert!(super::covers((-8, -8, 1928, 1088), screen));
         assert!(!super::covers((0, 0, 1920, 1032), screen));
         assert!(!super::covers((1920, 0, 3840, 1080), screen));
+    }
+
+    #[test]
+    fn cli_mode_routes_player_ui_and_legacy_autostart() {
+        assert_eq!(resolve_run_mode(&["--ui".into()], true, true), RunMode::Ui);
+        assert_eq!(resolve_run_mode(&["--player".into()], false, false), RunMode::Player);
+        assert_eq!(resolve_run_mode(&[], true, false), RunMode::Player);
+        assert_eq!(resolve_run_mode(&[], true, true), RunMode::Player);
+        assert_eq!(resolve_run_mode(&[], false, false), RunMode::Ui);
+    }
+
+    #[test]
+    fn select_host_prefers_rs_desktop_worker_and_handles_24h2_and_classic() {
+        let empty = HostCandidate {
+            progman: 0x204CA,
+            is_rs_desktop: false,
+            visible: true,
+            ex_noredir: false,
+            child_defview: 0,
+            child_worker: 0,
+            classic_worker: 0,
+        };
+        let rs_desktop = HostCandidate {
+            progman: 0x303A4,
+            is_rs_desktop: true,
+            visible: true,
+            ex_noredir: false,
+            child_defview: 0x101,
+            child_worker: 0x2020C,
+            classic_worker: 0x999,
+        };
+        assert_eq!(
+            pick_host_candidate(&[empty, rs_desktop]),
+            Some(EmbedTarget { parent: 0x2020C as HWND, insert_after: None }),
+        );
+
+        let win11_24h2 = HostCandidate {
+            progman: 0x5000,
+            is_rs_desktop: false,
+            visible: true,
+            ex_noredir: true,
+            child_defview: 0x6000,
+            child_worker: 0,
+            classic_worker: 0x7000,
+        };
+        assert_eq!(
+            pick_host_candidate(&[empty, win11_24h2]),
+            Some(EmbedTarget { parent: 0x5000 as HWND, insert_after: Some(0x6000 as HWND) }),
+        );
+
+        let win10_classic = HostCandidate {
+            progman: 0x5000,
+            is_rs_desktop: false,
+            visible: true,
+            ex_noredir: false,
+            child_defview: 0x6000,
+            child_worker: 0,
+            classic_worker: 0x7000,
+        };
+        assert_eq!(
+            pick_host_candidate(&[empty, win10_classic]),
+            Some(EmbedTarget { parent: 0x7000 as HWND, insert_after: None }),
+        );
+
+        assert_eq!(pick_host_candidate(&[empty]), None);
+    }
+
+    #[test]
+    fn scene_surface_uses_layered_child_flag_while_video_stays_direct() {
+        assert_ne!(surface_ex_style(true) & WS_EX_LAYERED, 0);
+        assert_eq!(surface_ex_style(false) & WS_EX_LAYERED, 0);
+        assert_ne!(surface_ex_style(true) & WS_EX_NOACTIVATE, 0);
+        assert_ne!(surface_ex_style(false) & WS_EX_TOOLWINDOW, 0);
     }
 }

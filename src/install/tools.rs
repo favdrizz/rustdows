@@ -222,16 +222,35 @@ pub(crate) fn wt_uninstall() -> Result<(), String> {
 }
 
 pub(crate) fn st_install() -> Result<(), String> {
-    let r = tool_install("rust-settings.exe", &st_dir(), Some("Rustdows Settings")).and_then(|_| tool_install("rs-wallpaper.exe", &st_dir(), None));
+    let r = tool_install("rust-settings.exe", &st_dir(), Some("Rustdows Settings")).and_then(|_| {
+        with_payload(&["rs-wallpaper.exe"], |d| {
+            let src = d.join("rs-wallpaper.exe");
+            let dst = st_dir().join("rs-wallpaper.exe");
+            let wp_copy = wp_dir().join("rs-wallpaper.exe");
+            i18n::proc::kill_exe(&dst);
+            if wp_dir().is_dir() {
+                i18n::proc::kill_exe(&wp_copy);
+            }
+            fs::create_dir_all(st_dir()).map_err(|e| e.to_string())?;
+            put(&src, &dst)?;
+            if wp_dir().is_dir() {
+                soft("rustdows-wallpapers/rs-wallpaper.exe", put(&src, &wp_copy));
+            }
+            let lnk_target = if wp_copy.is_file() { &wp_copy } else { &dst };
+            soft(FRAMERUST_LNK, shortcut(&start_lnk(FRAMERUST_LNK), lnk_target, "--ui"));
+            Ok(())
+        })
+    });
     // Only restart rs-wallpaper when a Rustdows live wallpaper is actually chosen and Wallpaper Engine is not running.
-    let player = st_dir().join("rs-wallpaper.exe");
+    let wp_player = wp_dir().join("rs-wallpaper.exe");
+    let player = if wp_player.is_file() { wp_player } else { st_dir().join("rs-wallpaper.exe") };
     if player.is_file()
         && i18n::live_wallpaper::should_run_player(
             i18n::live_wallpaper::Live::load().active(),
             i18n::live_wallpaper::wallpaper_engine_running(),
         )
     {
-        let _ = rustdows_common::launch::executable_args(&player, &[]);
+        let _ = rustdows_common::launch::executable_args(&player, &["--player"]);
     }
     // replacing the exe ended the night-light helper (same exe), and the filter then went away for good at the next game or
     // sleep. Only while it is on: a helper started with the filter off puts neutral colours over a calibrated screen.
@@ -244,7 +263,10 @@ pub(crate) fn st_install() -> Result<(), String> {
 
 pub(crate) fn st_uninstall() -> Result<(), String> {
     i18n::proc::kill_exe(&st_dir().join("rs-wallpaper.exe"));
-    let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "RustdowsWallpaper", "/f"]);
+    if !wp_dir().join("rs-wallpaper.exe").is_file() {
+        let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "RustdowsWallpaper", "/f"]);
+        let _ = fs::remove_file(start_lnk(FRAMERUST_LNK));
+    }
     tool_remove("rust-settings.exe", &st_dir(), Some("Rustdows Settings")); // also ends the night-light helper (same exe)
     // what the night-light switch left for the user: its autostart value and its setting
     let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "RustdowsNightLight", "/f"]);

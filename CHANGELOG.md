@@ -2,6 +2,17 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v1.0.1
+
+### Added & Fixed
+- **Built-in Animated FrameRust Wallpapers Working Out of the Box on Fresh PCs (`plugins/rs-wallpaper`, `common`, `plugins/rust-settings`, `src`):**
+  - **Win11 24H2/25H2/26H2 Visibility Fix (`plugins/rs-wallpaper/src/main.rs`):** Added `WS_EX_LAYERED` + `SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)` on `Kind::Scene` child windows so DWM allocates a real redirection surface behind `SHELLDLL_DefView` under Raised Desktop `Progman` (`WS_EX_NOREDIRECTIONBITMAP`), keeping `Kind::Video` unlayered for `IMFMediaEngine`.
+  - **Dual-`Progman` & Self-Healing Host Selection (`plugins/rs-wallpaper/src/main.rs`):** Enumerates all top-level `Progman` windows, prefers visible `rs-desktop`'s child `WorkerW`, skips empty `Program Manager` stubs, supports Win11 24H2+ Raised Desktop (`insert_after: SHELLDLL_DefView`) and classic sibling `WorkerW` (`SW_SHOWNA`), and automatically recreates/re-orders surfaces if the desktop host changes.
+  - **Zero Static `mfplat.dll` Import (`plugins/rs-wallpaper/src/main.rs`):** Loads `mfplat.dll` (`MFStartup`, `MFShutdown`, `MFCreateAttributes`) lazily via `LoadLibraryExW` only when playing a `Kind::Video` file, so all 6 animated pure-Rust scenes run cleanly on Windows N/KN and stripped gaming ISOs.
+  - **Standalone `Rustdows FrameRust` Gallery UI (`plugins/rs-wallpaper/src/ui.rs`, `build.rs`):** Added a single-instance dark Fluent/Oxid gallery (`--ui`) with live animated 3×2 scene previews, header controls (`Hız`, `Oyunlarda Duraklat`, `Video Ekle…`, `Canlıyı Kapat`), static OS theme chips, custom video picker, custom multi-size Aurora icon, and Start Menu shortcut.
+  - **Instant Reload IPC & Split-Admin UAC Environment (`common/src/live_wallpaper.rs`, `launch.rs`, `eco.rs`):** Added `RustdowsWallpaperCtl` (`HWND_MESSAGE`) + `WM_PLAYER_RELOAD` notifications on `Live::save()`/`off()`, added `CreateEnvironmentBlock` + null cwd in `as_session_user()` so split-admin launches resolve the desktop user's `%APPDATA%`, and added `rs-wallpaper.exe` / `frame-rust.exe` to `eco::KEEP`.
+  - **Settings & Setup Defaults (`plugins/rust-settings`, `src/profile.rs`, `src/ui.rs`, `src/install`):** Enabled built-in FrameRust live wallpapers by default on fresh PCs when Wallpaper Engine is not running, synced both `rustdows-wallpapers\rs-wallpaper.exe` and `rust-settings\rs-wallpaper.exe` on install, passed `--player` to headless autostart/launches, kept Wallpaper Engine strictly hands-off when running, and promoted live FrameRust scenes right below static OS defaults in Settings.
+
 ## v1.0.0
 
 ### Added & Fixed

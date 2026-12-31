@@ -259,10 +259,58 @@ fn local_appdata_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayRoute {
+    WallpaperEngine,
+    WallpaperEngineBlocked,
+    ExternalFrameRust,
+    BuiltinPlayer,
+}
+
+fn pick_newest_existing(candidates: &[(PathBuf, Option<std::time::SystemTime>)]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .filter_map(|(p, ts)| ts.map(|t| (t, p)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p.clone())
+}
+
+fn route_play(video: Option<&str>, we_running: bool, ext_frame_running: bool, we_installed: bool) -> PlayRoute {
+    let is_catalog = video.is_some_and(|v| catalog_slug(v).is_some());
+    let is_we_project = video.is_some_and(|v| !is_catalog && v.to_ascii_lowercase().ends_with("project.json"));
+    if is_catalog {
+        if we_running {
+            PlayRoute::WallpaperEngineBlocked
+        } else if ext_frame_running {
+            PlayRoute::ExternalFrameRust
+        } else {
+            PlayRoute::BuiltinPlayer
+        }
+    } else if we_running || (we_installed && is_we_project) {
+        PlayRoute::WallpaperEngine
+    } else {
+        PlayRoute::BuiltinPlayer
+    }
+}
+
+fn ext_frame_running() -> bool {
+    !rustdows_common::proc::pids("frame-rust.exe").is_empty()
+}
+
 fn wallpaper_player_exe() -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().map(|p| p.with_file_name("rs-wallpaper.exe"));
     let shared = PathBuf::from(rustdows_common::launch::program_files_dir()).join(r"rustdows-wallpapers\rs-wallpaper.exe");
-    [beside, Some(shared)].into_iter().flatten().find(|p| p.is_file())
+    let st_shared = PathBuf::from(rustdows_common::launch::program_files_dir()).join(r"rust-settings\rs-wallpaper.exe");
+    let cands: Vec<(PathBuf, Option<std::time::SystemTime>)> = [beside, Some(shared), Some(st_shared)]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            (p, m)
+        })
+        .collect();
+    pick_newest_existing(&cands).or_else(|| cands.into_iter().next().map(|(p, _)| p))
 }
 
 fn catalog_items() -> Vec<Video> {
@@ -287,10 +335,17 @@ fn frame_active_slug() -> Option<&'static str> {
     rustdows_common::frame_catalog::find_spec(name).map(|s| s.id)
 }
 
-/// Opens FrameRust's own UI window.
+/// Opens FrameRust's gallery UI: external `frame-rust.exe` only when installed AND running,
+/// otherwise the built-in `rs-wallpaper.exe --ui` studio.
 pub fn open_frame_engine() {
-    if let Some(exe) = frame_engine() {
-        rustdows_common::launch::executable_args(&exe, &[]);
+    if ext_frame_running() {
+        if let Some(exe) = frame_engine() {
+            rustdows_common::launch::executable_args(&exe, &[]);
+            return;
+        }
+    }
+    if let Some(exe) = wallpaper_player_exe() {
+        rustdows_common::launch::executable_args(&exe, &["--ui"]);
     }
 }
 
@@ -307,11 +362,13 @@ fn screen() -> Option<String> {
 }
 
 pub fn chosen(live: &Live, path: &str) -> bool {
-    if let Some(exe) = engine() {
-        return engine_shown(&exe).iter().any(|s| same(path, s));
+    if rustdows_common::live_wallpaper::wallpaper_engine_running() {
+        if let Some(exe) = engine() {
+            return engine_shown(&exe).iter().any(|s| same(path, s));
+        }
     }
     if let Some(slug) = catalog_slug(path) {
-        if frame_active_slug() == Some(slug) {
+        if ext_frame_running() && frame_active_slug() == Some(slug) {
             return true;
         }
     }
@@ -320,9 +377,11 @@ pub fn chosen(live: &Live, path: &str) -> bool {
 
 /// The still picture standing for the video that plays, for the preview box. None = no video.
 pub fn shown(live: &Live) -> Option<(Option<PathBuf>, Option<std::time::SystemTime>)> {
-    if let Some(exe) = engine() {
-        let file = engine_shown(&exe).into_iter().find(|f| !f.is_empty())?;
-        return Some((engine_preview(&file), None));
+    if rustdows_common::live_wallpaper::wallpaper_engine_running() {
+        if let Some(exe) = engine() {
+            let file = engine_shown(&exe).into_iter().find(|f| !f.is_empty())?;
+            return Some((engine_preview(&file), None));
+        }
     }
     let path = match screen() {
         Some(m) => live.video_for(&m),
@@ -336,34 +395,52 @@ pub fn shown(live: &Live) -> Option<(Option<PathBuf>, Option<std::time::SystemTi
         let preview = ["preview.bmp", "preview.jpg", "preview.gif", "preview.png"].iter().map(|n| dir.join(n)).find(|p| p.is_file()).or_else(|| Some(p.into()));
         return Some((preview, None));
     }
-    if let Some(slug) = frame_active_slug() {
-        return Some((rustdows_common::frame_catalog::ensure_preview_bmp(slug), None));
+    if ext_frame_running() {
+        if let Some(slug) = frame_active_slug() {
+            return Some((rustdows_common::frame_catalog::ensure_preview_bmp(slug), None));
+        }
     }
     None
 }
 
 /// Plays `video` on the chosen display (None: stops it), starts the player and keeps it starting at sign-in.
 pub fn play(video: Option<&str>) -> Result<(), String> {
-    if let Some(exe) = engine() {
-        engine_play(&exe, video);
-        return Ok(());
+    let we_exe = engine();
+    let we_run = rustdows_common::live_wallpaper::wallpaper_engine_running();
+    let fr_run = ext_frame_running();
+    match route_play(video, we_run, fr_run, we_exe.is_some()) {
+        PlayRoute::WallpaperEngineBlocked => {
+            return Err(t!(
+                "Wallpaper Engine сейчас работает — сначала закройте его, чтобы включить сцены FrameRust.",
+                "Wallpaper Engine is running — close it first to play FrameRust scenes.",
+                tr: "Wallpaper Engine çalışıyor — FrameRust sahneleri için önce kapatın.",
+                tw: "Wallpaper Engine 正在執行 — 請先關閉以播放 FrameRust 場景。"
+            ).into());
+        }
+        PlayRoute::WallpaperEngine => {
+            if let Some(exe) = we_exe {
+                engine_play(&exe, video);
+                return Ok(());
+            }
+        }
+        PlayRoute::ExternalFrameRust => {
+            if let (Some(v), Some(fr), Some(ad), Some(la)) = (video, frame_engine(), appdata_dir(), local_appdata_dir()) {
+                if let Some(slug) = catalog_slug(v) {
+                    return rustdows_common::frame_catalog::activate_frame_rust(&fr, &ad, &la, Path::new(slug));
+                }
+            }
+        }
+        PlayRoute::BuiltinPlayer => {}
     }
     if video.is_none() {
         if let (Some(fr), Some(ad)) = (frame_engine(), appdata_dir()) {
             rustdows_common::frame_catalog::deactivate_frame_rust(&fr, &ad);
         }
     }
-    if let Some(v) = video {
-        if let Some(slug) = catalog_slug(v) {
-            if let (Some(fr), Some(ad), Some(la)) = (frame_engine(), appdata_dir(), local_appdata_dir()) {
-                return rustdows_common::frame_catalog::activate_frame_rust(&fr, &ad, &la, Path::new(slug));
-            }
-        }
-    }
     let exe = wallpaper_player_exe().ok_or_else(|| {
         t!("Нет rs-wallpaper.exe: переустановите «Параметры» через Rustdows", "rs-wallpaper.exe is missing: reinstall Settings with Rustdows", ja: "rs-wallpaper.exe がありません。Rustdows で設定を再インストールしてください", pt: "Falta rs-wallpaper.exe: reinstale as Configurações pelo Rustdows", zh: "缺少 rs-wallpaper.exe：请用 Rustdows 重新安装“设置”", es: "Falta rs-wallpaper.exe: reinstala Configuración con Rustdows", de: "rs-wallpaper.exe fehlt: Einstellungen mit Rustdows neu installieren", fr: "rs-wallpaper.exe est absent : réinstallez Paramètres avec Rustdows", tr: "rs-wallpaper.exe yok: Ayarlar’ı Rustdows ile yeniden kurun", tw: "缺少 rs-wallpaper.exe：請用 Rustdows 重新安裝「設定」", ko: "rs-wallpaper.exe가 없습니다. Rustdows로 설정을 다시 설치하세요", uk: "Немає rs-wallpaper.exe: перевстановіть «Параметри» через Rustdows").to_string()
     })?;
-    if video.is_some() {
+    if video.is_some() && fr_run {
         if let (Some(fr), Some(ad)) = (frame_engine(), appdata_dir()) {
             rustdows_common::frame_catalog::deactivate_frame_rust(&fr, &ad);
         }
@@ -371,10 +448,10 @@ pub fn play(video: Option<&str>) -> Result<(), String> {
     let mut live = Live::load();
     live.set_video(screen().as_deref(), video.unwrap_or_default());
     live.save().map_err(|e| e.to_string())?;
-    let run = if live.active() { format!("\"{}\"", exe.display()) } else { String::new() };
+    let run = if live.active() { format!("\"{}\" --player", exe.display()) } else { String::new() };
     sys::set_hkcu_string(RUN, RUN_NAME, &run);
     if video.is_some() {
-        rustdows_common::launch::executable_args(&exe, &[]);
+        rustdows_common::launch::executable_args(&exe, &["--player"]);
     }
     Ok(())
 }
@@ -436,18 +513,14 @@ fn fit_text() -> String {
 }
 fn pause_on() -> Option<bool> { Some(Live::load().pause) }
 
-/// The end of the Personalization page.
+/// Personalization live wallpaper section: always shows the built-in FrameRust gallery + all 6 animated scenes;
+/// appends Wallpaper Engine below when installed on disk.
 pub(super) fn rows() -> Vec<Row> {
     let mut rows = vec![
         Row::Header(t!("Живые обои", "Live wallpapers", ja: "ライブ壁紙", pt: "Planos de fundo animados", zh: "动态壁纸", es: "Fondos animados", de: "Live-Hintergründe", fr: "Fonds animés", tr: "Canlı duvar kâğıtları", tw: "動態桌布", ko: "라이브 배경 화면", uk: "Живі шпалери").into()),
+        Row::Item(t!("Открыть студию FrameRust", "Open FrameRust Studio", tr: "FrameRust Stüdyosu'nu aç", tw: "開啟 FrameRust 工作室", uk: "Відкрити студію FrameRust").into(), String::new(), Cmd::FrameRust),
         Row::Item(t!("Добавить видео…", "Add a video…", ja: "動画を追加…", pt: "Adicionar vídeo…", zh: "添加视频…", es: "Añadir un vídeo…", de: "Video hinzufügen …", fr: "Ajouter une vidéo…", tr: "Video ekle…", tw: "新增影片…", ko: "동영상 추가…", uk: "Додати відео…").into(), String::new(), Cmd::AddVideo),
     ];
-    if let Some(exe) = engine() {
-        return engine_rows(rows, &exe);
-    }
-    if frame_engine().is_some() {
-        rows.push(Row::Item(t!("Открыть FrameRust", "Open FrameRust", tr: "FrameRust'ı aç", tw: "開啟 FrameRust", uk: "Відкрити FrameRust").into(), String::new(), Cmd::FrameRust));
-    }
     let videos = own_dir().map(|d| own(&d)).unwrap_or_default();
     if displays().len() > 1 {
         rows.push(Row::Cycle(t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이", uk: "Екран").into(), screen_text, Op::LiveScreen));
@@ -459,29 +532,17 @@ pub(super) fn rows() -> Vec<Row> {
         Row::Switch(t!("Пауза в играх и на весь экран", "Pause in games and fullscreen", ja: "ゲームと全画面表示中は一時停止", pt: "Pausar em jogos e tela cheia", zh: "游戏和全屏时暂停", es: "Pausar en juegos y pantalla completa", de: "Bei Spielen und Vollbild anhalten", fr: "Pause en jeu et en plein écran", tr: "Oyunlarda ve tam ekranda duraklat", tw: "遊戲與全螢幕時暫停", ko: "게임 및 전체 화면에서 일시 중지", uk: "Пауза в іграх і на весь екран").into(), pause_on, Op::LivePause),
         Row::Item(t!("Выключить живые обои", "Turn live wallpaper off", ja: "ライブ壁紙をオフにする", pt: "Desativar plano de fundo animado", zh: "关闭动态壁纸", es: "Desactivar el fondo animado", de: "Live-Hintergrund ausschalten", fr: "Désactiver le fond animé", tr: "Canlı duvar kâğıdını kapat", tw: "關閉動態桌布", ko: "라이브 배경 화면 끄기", uk: "Вимкнути живі шпалери").into(), String::new(), Cmd::LiveOff),
     ]);
-    rows.push(Row::Header(t!("Встроенные обои FrameRust", "FrameRust defaults", tr: "FrameRust varsayılanları", tw: "FrameRust 預設桌布", uk: "Вбудовані шпалери FrameRust").into()));
+    rows.push(Row::Header(t!("Анимированные обои FrameRust", "Animated FrameRust wallpapers", tr: "Animasyonlu FrameRust duvar kâğıtları", tw: "FrameRust 動態桌布", uk: "Анімовані шпалери FrameRust").into()));
     rows.extend(catalog_items().into_iter().map(|v| Row::Item(v.title.clone(), String::new(), Cmd::Video(v))));
     if !videos.is_empty() {
         rows.push(Row::Header(t!("Ваши видео", "Your videos", ja: "自分の動画", pt: "Seus vídeos", zh: "你的视频", es: "Tus vídeos", de: "Eigene Videos", fr: "Vos vidéos", tr: "Videolarınız", tw: "你的影片", ko: "내 동영상", uk: "Ваші відео").into()));
         rows.extend(videos.into_iter().map(|v| Row::Item(v.title.clone(), String::new(), Cmd::Video(v))));
     }
-    rows
-}
-
-/// With Wallpaper Engine: it plays everything, and its own window has the settings of each wallpaper.
-fn engine_rows(mut rows: Vec<Row>, exe: &Path) -> Vec<Row> {
-    if displays().len() > 1 {
-        rows.push(Row::Cycle(t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이", uk: "Екран").into(), screen_text, Op::LiveScreen));
+    if let Some(exe) = engine() {
+        rows.push(Row::Header("Wallpaper Engine".into()));
+        rows.push(Row::Item(t!("Открыть Wallpaper Engine", "Open Wallpaper Engine", ja: "Wallpaper Engine を開く", pt: "Abrir o Wallpaper Engine", zh: "打开 Wallpaper Engine", es: "Abrir Wallpaper Engine", de: "Wallpaper Engine öffnen", fr: "Ouvrir Wallpaper Engine", tr: "Wallpaper Engine'i aç", tw: "開啟 Wallpaper Engine", ko: "Wallpaper Engine 열기", uk: "Відкрити Wallpaper Engine").into(), String::new(), Cmd::Engine));
+        rows.extend(workshop(&exe).into_iter().map(|v| Row::Item(v.title.clone(), String::new(), Cmd::Video(v))));
     }
-    rows.push(Row::Item(t!("Открыть Wallpaper Engine", "Open Wallpaper Engine", ja: "Wallpaper Engine を開く", pt: "Abrir o Wallpaper Engine", zh: "打开 Wallpaper Engine", es: "Abrir Wallpaper Engine", de: "Wallpaper Engine öffnen", fr: "Ouvrir Wallpaper Engine", tr: "Wallpaper Engine'i aç", tw: "開啟 Wallpaper Engine", ko: "Wallpaper Engine 열기", uk: "Відкрити Wallpaper Engine").into(), String::new(), Cmd::Engine));
-    rows.push(Row::Item(t!("Выключить живые обои", "Turn live wallpaper off", ja: "ライブ壁紙をオフにする", pt: "Desativar plano de fundo animado", zh: "关闭动态壁纸", es: "Desactivar el fondo animado", de: "Live-Hintergrund ausschalten", fr: "Désactiver le fond animé", tr: "Canlı duvar kâğıdını kapat", tw: "關閉動態桌布", ko: "라이브 배경 화면 끄기", uk: "Вимкнути живі шпалери").into(), String::new(), Cmd::LiveOff));
-    let own = own_dir().map(|d| own(&d)).unwrap_or_default();
-    if !own.is_empty() {
-        rows.push(Row::Header(t!("Ваши видео", "Your videos", ja: "自分の動画", pt: "Seus vídeos", zh: "你的视频", es: "Tus vídeos", de: "Eigene Videos", fr: "Vos vidéos", tr: "Videolarınız", tw: "你的影片", ko: "내 동영상", uk: "Ваші відео").into()));
-        rows.extend(own.into_iter().map(|v| Row::Item(v.title.clone(), String::new(), Cmd::Video(v))));
-    }
-    rows.push(Row::Header("Wallpaper Engine".into()));
-    rows.extend(workshop(exe).into_iter().map(|v| Row::Item(v.title.clone(), String::new(), Cmd::Video(v))));
     rows
 }
 
@@ -555,5 +616,28 @@ mod tests {
         assert!(!super::same(item, "D:/SteamLibrary/steamapps/workshop/content/431960/27228101970/scene.pkg"));
         assert!(super::same(r"C:\Users\a\Videos\Rustdows Wallpapers\Rain.mp4", "C:/Users/a/Videos/Rustdows Wallpapers/Rain.mp4"));
         assert!(!super::same(r"C:\Users\a\Videos\Rustdows Wallpapers\Rain.mp4", "C:/Users/a/Videos/Rustdows Wallpapers/Rain (2).mp4"));
+    }
+
+    #[test]
+    fn wallpaper_player_selection_and_catalog_routing() {
+        use std::path::PathBuf;
+        use std::time::{Duration, SystemTime};
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let old = PathBuf::from(r"C:\Program Files\rust-settings\rs-wallpaper.exe");
+        let new = PathBuf::from(r"C:\Program Files\rustdows-wallpapers\rs-wallpaper.exe");
+        assert_eq!(super::pick_newest_existing(&[(old.clone(), Some(t1)), (new.clone(), Some(t2))]), Some(new.clone()));
+        assert_eq!(super::pick_newest_existing(&[(old.clone(), Some(t2)), (new.clone(), Some(t1))]), Some(old.clone()));
+        assert_eq!(super::pick_newest_existing(&[(old, None)]), None);
+
+        // Catalog scenes never route to Wallpaper Engine; external FrameRust only when already running.
+        assert_eq!(super::route_play(Some("catalog:aurora-borealis"), true, false, true), super::PlayRoute::WallpaperEngineBlocked);
+        assert_eq!(super::route_play(Some("catalog:aurora-borealis"), false, false, true), super::PlayRoute::BuiltinPlayer);
+        assert_eq!(super::route_play(Some("catalog:aurora-borealis"), false, true, true), super::PlayRoute::ExternalFrameRust);
+        // WE Workshop projects route to Wallpaper Engine when installed; WE running handles non-catalog items.
+        assert_eq!(super::route_play(Some(r"D:\Steam\workshop\content\431960\123\project.json"), false, false, true), super::PlayRoute::WallpaperEngine);
+        assert_eq!(super::route_play(Some(r"C:\Videos\a.mp4"), true, false, true), super::PlayRoute::WallpaperEngine);
+        assert_eq!(super::route_play(Some(r"C:\Videos\a.mp4"), false, false, true), super::PlayRoute::BuiltinPlayer);
+        assert_eq!(super::route_play(None, false, true, false), super::PlayRoute::BuiltinPlayer);
     }
 }

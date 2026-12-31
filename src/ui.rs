@@ -171,10 +171,16 @@ pub(crate) fn init_setup_options() {
     let oxid_glass = i18n::style::data_file("style.txt")
         .and_then(|f| fs::read_to_string(f).ok())
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("oxid"));
+    let any_installed = rows().any(|i| INSTALLED[i].load(Relaxed));
+    let wp_already = wp_installed();
+    let live_active = i18n::live_wallpaper::Live::load().active();
+    let we_running = i18n::live_wallpaper::wallpaper_engine_running();
+    let (install_wallpapers, enable_live_wallpaper) =
+        profile::default_gui_wallpaper_opts(any_installed, wp_already, live_active, we_running);
     let opts = profile::SetupOptions {
         os_mode,
-        install_wallpapers: false,
-        enable_live_wallpaper: false,
+        install_wallpapers,
+        enable_live_wallpaper,
         oxid_glass,
         replace_explorer: rx_installed(),
     };
@@ -1320,9 +1326,8 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
         (0, ID_OPT_WALLPAPERS) => {
             let mut opts = current_setup_opts();
             opts.install_wallpapers = !opts.install_wallpapers;
-            if !opts.install_wallpapers {
-                opts.enable_live_wallpaper = false;
-            }
+            opts.enable_live_wallpaper =
+                opts.install_wallpapers && !i18n::live_wallpaper::wallpaper_engine_running();
             set_active_setup_opts(opts);
             sync_wp_selected(opts.install_wallpapers);
             repaint();
@@ -1439,9 +1444,8 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
                 if PLUGINS[i].name == "wallpapers" {
                     let mut opts = current_setup_opts();
                     opts.install_wallpapers = on;
-                    if !on {
-                        opts.enable_live_wallpaper = false;
-                    }
+                    opts.enable_live_wallpaper =
+                        on && !i18n::live_wallpaper::wallpaper_engine_running();
                     set_active_setup_opts(opts);
                 }
                 if let Some((other, v)) = linked(PLUGINS[i].name, on) {
