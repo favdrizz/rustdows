@@ -2,6 +2,21 @@
 
 All notable changes to **Rustdows** are documented in this file.
 
+## v0.9.9
+
+### Added & Fixed
+- **Universal Laptop & Battery Hardware Detection (`rustdows-common`, `topbar`, `rustdows-studio`):**
+  - Added `rustdows_common::power::{BatteryStatus, battery_status}` combining `GetSystemPowerStatus` and `GetPwrCapabilities` (`LidPresent`, `SystemBatteriesPresent`, `BatteriesAreShortTerm`) to accurately distinguish **Desktop PCs** (no battery), **Desktop UPS units** (short-term backup power — never misreported as a laptop battery), and **Laptops** (on battery, plugged in, actively charging, remaining runtime, Battery Saver, removable-battery-pulled chassis, and atomic `LAST_PCT` stabilization against momentary `255` wake-from-sleep readings).
+- **Laptop Adaptations & UI Polish in `Rustdows Studio` (`plugins/rustdows-studio`):**
+  - **Responsive HiDPI Laptop Auto-Fit Scaling (`studio.rs`):** Added `effective_layout_dpi` at startup and on `WM_DPICHANGED` so compact and high-DPI laptop displays (`1366×768 @ 125%`, `1920×1080 @ 150% / 175%`) scale the entire `920 × 640` Studio layout proportionally without ever clipping the bottom `"● Kaydı Başlat"` transport bar.
+  - **Precision Touchpad Smooth Scrolling (`studio.rs`):** Added `WHEEL_DELTA` (`120`) micro-delta accumulation (`accumulate_wheel_steps`) with instant direction-reversal reset so laptop two-finger precision touchpad scrolling glides smoothly across `Kliplerim` and volume faders instead of jumping `8×` per gesture.
+  - **Smart Laptop Battery Eco Guard & Critical Auto-Save (`cfg.rs`, `main.rs`, `hud.rs`, `studio.rs`, `widgets.rs`):**
+    - Added `battery_eco` (`Laptop Pil & Akıllı Eko Koruması`, default `true`) and `StudioPreset::LaptopEco` (`💻 Laptop / Pil Tasarrufu · 60 FPS · Akıllı Eko`): automatically steps `120 FPS` / `Unlimited` down to `60 FPS` (`0.75–0.85×` VBR) when a laptop runs unplugged on battery / Battery Saver, while staying `100%` uncapped on AC power and on all Desktops.
+    - Added `<= 5%` critical-battery graceful stop & `.mp4` / `.mic.wav` auto-finalization before sudden laptop power loss, plus a live `🪫 XX%` low-battery (`<= 20%`) alert pill in the floating recording HUD.
+    - Added an adaptive Liquid Glass vector battery & Eco capsule in the Studio header on laptops (completely hidden on desktops), live hardware power diagnostics in `Gelişmiş`, and dual-tone specular glass card & pill highlights.
+- **Oxid Dock & Control Center Battery UI Polish (`plugins/topbar`):**
+  - Wired `refresh_status` to `rustdows_common::power::battery_status()`, added a crisp anti-aliased vector charging lightning bolt on the Oxid dock battery icon when plugged in, proportional Segoe Fluent battery decile/charging/saver glyphs + remaining `h:mm` runtime in the Quick Settings / Control Center battery capsule, and full Turkish (`tr:`) localized tooltips (`Pil %XX · Şarj oluyor / Prize takılı / ~X sa Y dk kaldı`).
+
 ## v0.9.8
 
 ### Added & Fixed

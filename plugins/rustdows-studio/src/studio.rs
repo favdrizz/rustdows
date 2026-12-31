@@ -1,7 +1,8 @@
-//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v0.9.4`, `920 × 640`).
+//! Dedicated Apple/Oxid Liquid Glass `Rustdows Studio` (`v0.9.9`, `920 × 640`).
 //! - 3 Tabs (`Stüdyo`, `Kliplerim`, `Gelişmiş`) with uncapped `rustdows_common::vsync` spring animations
 //! - Live `16:9` scene preview (`4 Hz`, `0.0%` CPU when parked or recording)
-//! - True Unlimited FPS (uncapped VFR) + 30 / 60 / 120 FPS modes & quick 1-click profiles
+//! - True Unlimited FPS (uncapped VFR) + 30 / 60 / 120 FPS modes & Smart Laptop Battery Eco guard
+//! - Proportional HiDPI laptop auto-fit scaling (`effective_layout_dpi`) & precision touchpad smooth wheel
 //! - Calibrated `-48..0 dB` Peak-Hold VU meters, mute toggles, wheel ±5% & right-click 100% reset
 //! - Built-in Recordings Library with fast MF frame thumbnails, inline rename, Recycle Bin & Discord `CF_HDROP` copy
 //! - Borrow-free 2-phase modal dispatch (`v0.9.1` crash-proof invariant preserved)
@@ -19,6 +20,7 @@ use super::{
 };
 use rustdows_common::{
     audio::{Dev as AudioDev, devices as audio_devices},
+    power::{self as sys_power, BatteryStatus},
     spring::{Spring, SpringParams},
     style::{icon_face, pal, rgb, ui_face},
     vsync,
@@ -124,9 +126,10 @@ enum Hit {
     ClipReveal(usize),
     ClipRename(usize),
     ClipDelete(usize),
-    // Tab 3: Settings
+    // Tab 3: Settings & Laptop Power
     AutoCopy,
     KeepStudio,
+    BatteryEcoToggle,
     Countdown(Countdown),
     DirPick,
     DirOpen,
@@ -209,6 +212,7 @@ struct StudioSprings {
     hud: Spring,
     auto_copy: Spring,
     keep_studio: Spring,
+    battery_eco: Spring,
     last_us: u64,
 }
 
@@ -229,6 +233,7 @@ impl StudioSprings {
             hud: b(cfg.hide_hud_in_video),
             auto_copy: b(cfg.auto_copy_clipboard),
             keep_studio: b(cfg.keep_studio_on_record),
+            battery_eco: b(cfg.battery_eco),
             last_us: 0,
         }
     }
@@ -247,6 +252,7 @@ impl StudioSprings {
         self.hud.set_target(if cfg.hide_hud_in_video { 1.0 } else { 0.0 });
         self.auto_copy.set_target(if cfg.auto_copy_clipboard { 1.0 } else { 0.0 });
         self.keep_studio.set_target(if cfg.keep_studio_on_record { 1.0 } else { 0.0 });
+        self.battery_eco.set_target(if cfg.battery_eco { 1.0 } else { 0.0 });
     }
 
     fn step_all(&mut self, dt: f32) -> bool {
@@ -265,6 +271,7 @@ impl StudioSprings {
             &mut self.hud,
             &mut self.auto_copy,
             &mut self.keep_studio,
+            &mut self.battery_eco,
         ] {
             moving |= s.step(dt, b);
         }
@@ -370,6 +377,9 @@ struct StudioState {
     rename_buf: String,
     disk_cache: Option<(u64, u64)>,
     disk_last_ms: u64,
+    bat: BatteryStatus,
+    bat_last_ms: u64,
+    wheel_accum: i32,
     toast: Option<ToastState>,
     app_hold: PeakHoldState,
     mic_hold: PeakHoldState,
@@ -487,6 +497,34 @@ fn px(v: i32, dpi: i32) -> i32 {
     v * dpi / 96
 }
 
+/// Computes an effective layout DPI so the full `920 × 640` Studio canvas scales proportionally
+/// inside compact or high-DPI laptop work areas (`1366×768 @ 125%`, `1920×1080 @ 150%/175%`)
+/// without ever clipping the bottom Start Recording bar (`y = 576..640`).
+fn effective_layout_dpi(monitor_dpi: i32, work_w: i32, work_h: i32) -> i32 {
+    let base_dpi = monitor_dpi.max(96);
+    let pad = (16 * base_dpi) / 96;
+    let avail_w = (work_w - pad).max(560);
+    let avail_h = (work_h - pad).max(420);
+    let fit_w_dpi = avail_w * 96 / W_LOGICAL;
+    let fit_h_dpi = avail_h * 96 / H_LOGICAL;
+    base_dpi.min(fit_w_dpi).min(fit_h_dpi).max(60)
+}
+
+/// Accumulates precision touchpad micro-deltas (`±15`..`±30`) into standard `WHEEL_DELTA` (`120`) steps,
+/// resetting immediately when scroll direction reverses.
+fn accumulate_wheel_steps(accum: &mut i32, delta: i32) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    if (*accum > 0 && delta < 0) || (*accum < 0 && delta > 0) {
+        *accum = 0;
+    }
+    *accum += delta;
+    let steps = *accum / 120;
+    *accum %= 120;
+    steps
+}
+
 fn r_dpi(l: i32, t: i32, r: i32, b: i32, dpi: i32) -> RECT {
     RECT { left: px(l, dpi), top: px(t, dpi), right: px(r, dpi), bottom: px(b, dpi) }
 }
@@ -550,10 +588,15 @@ fn audio_target_pid(s: &StudioState) -> u32 {
     }
 }
 
-fn current_canvas_and_bps(s: &StudioState) -> (i32, i32, u32, u32) {
+fn current_canvas_and_bps(s: &StudioState) -> (i32, i32, FpsChoice, u32, u32, bool) {
     let mon = s.monitors.get(s.cfg.monitor_idx).or_else(|| s.monitors.first());
     let mon_hz = mon.map_or(60, |m| m.hz);
-    let nom_fps = s.cfg.fps.nominal_fps(mon_hz);
+    let (nom_fps, _is_unlim, bps_scale, eco_active) = s.cfg.effective_recording_params(mon_hz, s.bat);
+    let eff_fps = if eco_active && matches!(s.cfg.fps, FpsChoice::Fps120 | FpsChoice::Unlimited) {
+        FpsChoice::Fps60
+    } else {
+        s.cfg.fps
+    };
     let (rw, rh) = if s.cfg.mode == CaptureMode::Window && let Some(w) = s.windows.get(s.selected_win) {
         let mut wr: RECT = unsafe { zeroed() };
         let got = unsafe { GetWindowRect(w.hwnd as HWND, &mut wr) };
@@ -566,8 +609,9 @@ fn current_canvas_and_bps(s: &StudioState) -> (i32, i32, u32, u32) {
     } else {
         mon.map_or((1920, 1080), |m| (m.rect.2 - m.rect.0, m.rect.3 - m.rect.1))
     };
-    let bps = plan::bitrate_for(rw, rh, nom_fps, s.cfg.quality, s.cfg.codec);
-    (rw, rh, nom_fps, bps)
+    let raw_bps = plan::bitrate_for(rw, rh, nom_fps, s.cfg.quality, s.cfg.codec);
+    let bps = ((raw_bps as f64 * bps_scale).round() as u32).max(4_000_000);
+    (rw, rh, eff_fps, nom_fps, bps, eco_active)
 }
 
 fn fps_display_text(choice: FpsChoice) -> &'static str {
@@ -610,9 +654,11 @@ unsafe fn run_studio() {
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     GetMonitorInfoW(mon, &mut mi);
-    let (mut dpi, mut dy) = (96u32, 96u32);
-    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
-    let dpi = dpi.max(96) as i32;
+    let (mut raw_dpi, mut dy) = (96u32, 96u32);
+    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut raw_dpi, &mut dy);
+    let work_w = mi.rcWork.right - mi.rcWork.left;
+    let work_h = mi.rcWork.bottom - mi.rcWork.top;
+    let dpi = effective_layout_dpi(raw_dpi.max(96) as i32, work_w, work_h);
 
     let initial_win = windows.iter().position(|w| w.is_fullscreen_like).unwrap_or(0);
     let mut st = StudioState {
@@ -634,6 +680,9 @@ unsafe fn run_studio() {
         rename_buf: String::new(),
         disk_cache: None,
         disk_last_ms: 0,
+        bat: sys_power::battery_status(),
+        bat_last_ms: now_ms(),
+        wheel_accum: 0,
         toast: None,
         app_hold: PeakHoldState::default(),
         mic_hold: PeakHoldState::default(),
@@ -666,10 +715,8 @@ unsafe fn run_studio() {
     wc.lpszClassName = cls.as_ptr();
     RegisterClassExW(&wc);
 
-    let max_w = (mi.rcWork.right - mi.rcWork.left - px(24, dpi)).max(640);
-    let max_h = (mi.rcWork.bottom - mi.rcWork.top - px(24, dpi)).max(480);
-    let w = px(W_LOGICAL, dpi).min(max_w);
-    let h = px(H_LOGICAL, dpi).min(max_h);
+    let w = px(W_LOGICAL, dpi);
+    let h = px(H_LOGICAL, dpi);
     let x = (mi.rcWork.left + mi.rcWork.right - w) / 2;
     let y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
     let hw = CreateWindowExW(
@@ -755,7 +802,7 @@ unsafe fn paint_studio(hw: HWND) {
         let rec_on = super::running();
         let rec_paused = rec_on && super::active_is_paused();
         let t_ms = now_ms();
-        let (rw, rh, nom_fps, est_bps) = current_canvas_and_bps(s);
+        let (rw, rh, eff_fps, nom_fps, est_bps, eco_active) = current_canvas_and_bps(s);
         refresh_disk_cache(s, est_bps);
         let free_str = s.disk_cache.map(|(b, _)| library::format_bytes(b)).unwrap_or_else(|| "—".into());
         let est_str = s.disk_cache.map(|(_, sc)| library::format_duration_remaining(sc)).unwrap_or_else(|| "—".into());
@@ -772,7 +819,7 @@ unsafe fn paint_studio(hw: HWND) {
         let hbg = CreateSolidBrush(rgb(20, 21, 28));
         FillRect(dc, &RECT { left: 0, top: 0, right: cw, bottom: px(62, dpi) }, hbg);
         DeleteObject(hbg);
-        let hline = CreateSolidBrush(rgb(54, 58, 72));
+        let hline = CreateSolidBrush(rgb(58, 62, 78));
         FillRect(dc, &RECT { left: 0, top: px(62, dpi), right: cw, bottom: px(63, dpi) }, hline);
         DeleteObject(hline);
 
@@ -789,7 +836,7 @@ unsafe fn paint_studio(hw: HWND) {
         crate::fill_round(dc, px(198, dpi) as f32, px(17, dpi) as f32, px(46, dpi) as f32, px(17, dpi) as f32, px(6, dpi) as f32, rgb(42, 46, 62), 1.0);
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(145, 202, 255));
-        DrawTextW(dc, crate::wide("v0.9.8").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        DrawTextW(dc, crate::wide("v0.9.9").as_ptr(), -1, &mut r_dpi(198, 17, 244, 34, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         SelectObject(dc, f_xs);
         SetTextColor(dc, rgb(140, 146, 164));
@@ -797,8 +844,8 @@ unsafe fn paint_studio(hw: HWND) {
             dc,
             crate::wide(t!("Чистый Rust · Без лимита FPS · Без NVIDIA", "Pure Rust · Unlimited FPS · Zero NVIDIA", tr: "Saf Rust · Sınırsız FPS · Sıfır NVIDIA", tw: "純 Rust · 無限制 FPS · 免 NVIDIA")).as_ptr(),
             -1,
-            &mut r_dpi(38, 37, 266, 54, dpi),
-            DT_SINGLELINE | DT_VCENTER,
+            &mut r_dpi(38, 37, 252, 54, dpi),
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
 
         let clips_tab = if s.clips.is_empty() {
@@ -812,7 +859,12 @@ unsafe fn paint_studio(hw: HWND) {
             t!("Ещё", "Advanced", tr: "Gelişmiş", tw: "進階"),
         ];
         let tab_hov = [StudioTab::Capture, StudioTab::Library, StudioTab::Settings].iter().position(|t| hov == Some(Hit::Tab(*t)));
-        let tab_rects = widgets::draw_segmented(dc, r_dpi(274, 14, 646, 48, dpi), &tab_items, s.springs.tab.value, tab_hov, dpi, f_txt, accent);
+        let (tab_rc, preset_rc) = if s.bat.has_battery {
+            (r_dpi(254, 14, 582, 48, dpi), r_dpi(678, 16, 808, 46, dpi))
+        } else {
+            (r_dpi(274, 14, 646, 48, dpi), r_dpi(664, 16, 800, 46, dpi))
+        };
+        let tab_rects = widgets::draw_segmented(dc, tab_rc, &tab_items, s.springs.tab.value, tab_hov, dpi, f_txt, accent);
         for (i, tr) in tab_rects.into_iter().enumerate() {
             let tab_id = match i {
                 0 => StudioTab::Capture,
@@ -822,7 +874,12 @@ unsafe fn paint_studio(hw: HWND) {
             hits.push((tr, Hit::Tab(tab_id)));
         }
 
-        let (pr_r, pr_h) = push(&mut hits, r_dpi(664, 16, 800, 46, dpi), Hit::PresetBtn);
+        if s.bat.has_battery {
+            let (bat_r, bat_h) = push(&mut hits, r_dpi(590, 16, 672, 46, dpi), Hit::BatteryEcoToggle);
+            widgets::draw_battery_pill(dc, bat_r, s.bat, s.cfg.battery_eco, bat_h, dpi, f_xs);
+        }
+
+        let (pr_r, pr_h) = push(&mut hits, preset_rc, Hit::PresetBtn);
         widgets::draw_action_pill(
             dc,
             pr_r,
@@ -926,11 +983,15 @@ unsafe fn paint_studio(hw: HWND) {
                 DrawTextW(dc, crate::wide(&live_lbl).as_ptr(), -1, &mut r_dpi(40, 96, 178, 118, dpi), DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
                 // Bottom-left spec pill
-                let spec_txt = format!("{rw}×{rh} · {} · {}", fps_display_text(s.cfg.fps), codec_short_text(s.cfg.codec));
-                crate::fill_round(dc, px(40, dpi) as f32, px(284, dpi) as f32, px(236, dpi) as f32, px(22, dpi) as f32, px(7, dpi) as f32, rgb(14, 15, 20), 0.86);
+                let spec_txt = if eco_active {
+                    format!("{rw}×{rh} · 🔋 {} · {}", fps_display_text(eff_fps), codec_short_text(s.cfg.codec))
+                } else {
+                    format!("{rw}×{rh} · {} · {}", fps_display_text(eff_fps), codec_short_text(s.cfg.codec))
+                };
+                crate::fill_round(dc, px(40, dpi) as f32, px(284, dpi) as f32, px(258, dpi) as f32, px(22, dpi) as f32, px(7, dpi) as f32, rgb(14, 15, 20), 0.88);
                 SelectObject(dc, f_xs);
-                SetTextColor(dc, rgb(232, 236, 248));
-                DrawTextW(dc, crate::wide(&spec_txt).as_ptr(), -1, &mut r_dpi(48, 284, 272, 306, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                SetTextColor(dc, if eco_active { rgb(142, 238, 174) } else { rgb(232, 236, 248) });
+                DrawTextW(dc, crate::wide(&spec_txt).as_ptr(), -1, &mut r_dpi(48, 284, 292, 306, dpi), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
                 // Bottom-right bitrate pill
                 let br_txt = format!("~{} Mbps VBR", est_bps / 1_000_000);
@@ -1422,42 +1483,72 @@ unsafe fn paint_studio(hw: HWND) {
                 }
             }
             StudioTab::Settings => {
-                // Card A: Workflow Automation
-                widgets::draw_glass_card(dc, r_dpi(18, 74, 452, 330, dpi), dpi);
+                // Card A: Workflow & Laptop Power Automation
+                widgets::draw_glass_card(dc, r_dpi(18, 74, 452, 350, dpi), dpi);
                 SelectObject(dc, f_sec);
                 SetTextColor(dc, rgb(192, 198, 214));
-                DrawTextW(dc, crate::wide(t!("Автоматизация рабочего процесса", "Workflow Automation", tr: "İş Akışı Otomasyonu", tw: "工作流程自動化")).as_ptr(), -1, &mut r_dpi(34, 86, 436, 108, dpi), DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(dc, crate::wide(t!("Автоматизация и питание", "Workflow & Power Automation", tr: "İş Akışı & Laptop Güç Yönetimi", tw: "工作流程與電源自動化")).as_ptr(), -1, &mut r_dpi(34, 83, 436, 104, dpi), DT_SINGLELINE | DT_VCENTER);
 
-                let (ac_r, ac_h) = push(&mut hits, r_dpi(34, 120, 436, 178, dpi), Hit::AutoCopy);
+                let (ac_r, ac_h) = push(&mut hits, r_dpi(34, 109, 436, 161, dpi), Hit::AutoCopy);
                 widgets::fill_round_bordered(dc, ac_r.left as f32, ac_r.top as f32, (ac_r.right - ac_r.left) as f32, (ac_r.bottom - ac_r.top) as f32, px(10, dpi) as f32, if ac_h { rgb(38, 40, 50) } else { rgb(31, 33, 41) }, 1.0, rgb(68, 72, 88), 0.45, 1.0);
                 SelectObject(dc, f_txt);
                 SetTextColor(dc, rgb(236, 240, 248));
-                DrawTextW(dc, crate::wide(t!("Копировать в буфер после записи", "Auto-copy clip after recording", tr: "Kayıt bitince otomatik panoya kopyala", tw: "錄影完成自動複製到剪貼簿")).as_ptr(), -1, &mut r_dpi(48, 128, 376, 150, dpi), DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(dc, crate::wide(t!("Копировать в буфер после записи", "Auto-copy clip after recording", tr: "Kayıt bitince otomatik panoya kopyala", tw: "錄影完成自動複製到剪貼簿")).as_ptr(), -1, &mut r_dpi(48, 115, 376, 136, dpi), DT_SINGLELINE | DT_VCENTER);
                 SelectObject(dc, f_xs);
                 SetTextColor(dc, rgb(146, 152, 170));
-                DrawTextW(dc, crate::wide(t!("Сразу вставляйте видео через Ctrl+V в Discord.", "Paste video immediately into Discord with Ctrl+V.", tr: "Discord / Telegram'a anında Ctrl+V ile yapıştır.", tw: "可立即以 Ctrl+V 貼至 Discord。")).as_ptr(), -1, &mut r_dpi(48, 150, 376, 169, dpi), DT_SINGLELINE | DT_VCENTER);
-                widgets::draw_switch(dc, r_dpi(386, 138, 424, 160, dpi), s.springs.auto_copy.value, ac_h, accent);
+                DrawTextW(dc, crate::wide(t!("Сразу вставляйте видео через Ctrl+V в Discord.", "Paste video immediately into Discord with Ctrl+V.", tr: "Discord / Telegram'a anında Ctrl+V ile yapıştır.", tw: "可立即以 Ctrl+V 貼至 Discord。")).as_ptr(), -1, &mut r_dpi(48, 136, 376, 154, dpi), DT_SINGLELINE | DT_VCENTER);
+                widgets::draw_switch(dc, r_dpi(386, 124, 424, 146, dpi), s.springs.auto_copy.value, ac_h, accent);
 
-                let (kp_r, kp_h) = push(&mut hits, r_dpi(34, 190, 436, 248, dpi), Hit::KeepStudio);
+                let (kp_r, kp_h) = push(&mut hits, r_dpi(34, 167, 436, 219, dpi), Hit::KeepStudio);
                 widgets::fill_round_bordered(dc, kp_r.left as f32, kp_r.top as f32, (kp_r.right - kp_r.left) as f32, (kp_r.bottom - kp_r.top) as f32, px(10, dpi) as f32, if kp_h { rgb(38, 40, 50) } else { rgb(31, 33, 41) }, 1.0, rgb(68, 72, 88), 0.45, 1.0);
                 SelectObject(dc, f_txt);
                 SetTextColor(dc, rgb(236, 240, 248));
-                DrawTextW(dc, crate::wide(t!("Сворачивать вместо закрытия", "Minimize Studio while recording", tr: "Kayıt başlayınca Stüdyo'yu küçült", tw: "錄製時最小化而非關閉")).as_ptr(), -1, &mut r_dpi(48, 198, 376, 220, dpi), DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(dc, crate::wide(t!("Сворачивать вместо закрытия", "Minimize Studio while recording", tr: "Kayıt başlayınca Stüdyo'yu küçült", tw: "錄製時最小化而非關閉")).as_ptr(), -1, &mut r_dpi(48, 173, 376, 194, dpi), DT_SINGLELINE | DT_VCENTER);
                 SelectObject(dc, f_xs);
                 SetTextColor(dc, rgb(146, 152, 170));
-                DrawTextW(dc, crate::wide(t!("Новый клип сразу появится в «Клипах».", "New clip shows up automatically inside Clips.", tr: "Kapatmak yerine küçültür, bitince Kliplerim güncellenir.", tw: "完成後自動出現在片段列表。")).as_ptr(), -1, &mut r_dpi(48, 220, 376, 239, dpi), DT_SINGLELINE | DT_VCENTER);
-                widgets::draw_switch(dc, r_dpi(386, 208, 424, 230, dpi), s.springs.keep_studio.value, kp_h, accent);
+                DrawTextW(dc, crate::wide(t!("Новый клип сразу появится в «Клипах».", "New clip shows up automatically inside Clips.", tr: "Kapatmak yerine küçültür, bitince Kliplerim güncellenir.", tw: "完成後自動出現在片段列表。")).as_ptr(), -1, &mut r_dpi(48, 194, 376, 212, dpi), DT_SINGLELINE | DT_VCENTER);
+                widgets::draw_switch(dc, r_dpi(386, 182, 424, 204, dpi), s.springs.keep_studio.value, kp_h, accent);
 
+                let (ec_r, ec_h) = push(&mut hits, r_dpi(34, 225, 436, 281, dpi), Hit::BatteryEcoToggle);
+                widgets::fill_round_bordered(dc, ec_r.left as f32, ec_r.top as f32, (ec_r.right - ec_r.left) as f32, (ec_r.bottom - ec_r.top) as f32, px(10, dpi) as f32, if ec_h { rgb(38, 42, 52) } else { rgb(31, 34, 42) }, 1.0, if s.bat.on_battery() && s.cfg.battery_eco { rgb(76, 198, 128) } else { rgb(68, 72, 88) }, 0.50, 1.0);
                 SelectObject(dc, f_txt);
+                SetTextColor(dc, rgb(236, 240, 248));
+                DrawTextW(dc, crate::wide(t!("Эко-защита батареи ноутбука", "Smart Laptop Battery Eco Guard", tr: "Laptop Pil & Akıllı Eko Koruması", tw: "筆電電池智慧節能保護")).as_ptr(), -1, &mut r_dpi(48, 231, 376, 252, dpi), DT_SINGLELINE | DT_VCENTER);
+                let (hw_sub, hw_col) = if !s.bat.has_battery {
+                    (
+                        t!("ПК от сети (батарея не найдена · 100% мощность)", "Desktop AC detected (no battery · 100% uncapped)", tr: "Masaüstü güç algılandı (Pil yok · %100 tam performans)", tw: "偵測到桌機電源（無電池 · 100% 全速）").to_string(),
+                        rgb(126, 204, 162),
+                    )
+                } else if s.bat.ac_online {
+                    let p = s.bat.percent.unwrap_or(100);
+                    (
+                        tf!("Ноутбук: {p}% · от сети (без лимитов FPS)", "Laptop battery: {p}% · AC power (uncapped FPS)", tr: "Laptop pili algılandı: %{p} · Şarjda (Tam güç)", tw: "偵測到筆電電池：{p}% · 已接電源（無限制）"),
+                        rgb(122, 224, 152),
+                    )
+                } else {
+                    let p = s.bat.percent.unwrap_or(100);
+                    let line = if let Some((h, m)) = s.bat.remaining_hm() {
+                        tf!("От батареи: {p}% (~{h}ч {m}м) · Эко 60 FPS", "On battery: {p}% (~{h}h {m}m) · Eco 60 FPS", tr: "Pilde: %{p} (~{h} sa {m} dk) · Eko 60 FPS aktif", tw: "使用電池：{p}%（約 {h}小時 {m}分）· 節能 60 FPS")
+                    } else {
+                        tf!("От батареи: {p}% · Эко 60 FPS и автосохранение ≤5%", "On battery: {p}% · Eco 60 FPS & ≤5% auto-save", tr: "Pilde: %{p} · Eko 60 FPS & ≤%5 güvenli oto-kayıt", tw: "使用電池：{p}% · 節能 60 FPS 與 ≤5% 自動存檔")
+                    };
+                    (line, if s.bat.is_low() { rgb(255, 196, 72) } else { rgb(146, 232, 174) })
+                };
+                SelectObject(dc, f_xs);
+                SetTextColor(dc, hw_col);
+                DrawTextW(dc, crate::wide(&hw_sub).as_ptr(), -1, &mut r_dpi(48, 253, 376, 274, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                widgets::draw_switch(dc, r_dpi(386, 242, 424, 264, dpi), s.springs.battery_eco.value, ec_h, rgb(48, 209, 88));
+
+                SelectObject(dc, f_sm);
                 SetTextColor(dc, rgb(206, 212, 226));
-                DrawTextW(dc, crate::wide(t!("Обратный отсчёт перед стартом", "Countdown before recording", tr: "Başlangıç Geri Sayımı", tw: "開始前倒數")).as_ptr(), -1, &mut r_dpi(36, 260, 434, 280, dpi), DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(dc, crate::wide(t!("Обратный отсчёт перед стартом", "Countdown before recording", tr: "Başlangıç Geri Sayımı", tw: "開始前倒數")).as_ptr(), -1, &mut r_dpi(36, 287, 434, 306, dpi), DT_SINGLELINE | DT_VCENTER);
                 for (i, (cd, lbl)) in [
                     (Countdown::Off, t!("Нет", "Off", tr: "Yok", tw: "關閉")),
                     (Countdown::Sec3, t!("3 сек", "3 s", tr: "3 sn", tw: "3 秒")),
                     (Countdown::Sec5, t!("5 сек", "5 s", tr: "5 sn", tw: "5 秒")),
                 ].into_iter().enumerate() {
                     let x = 34 + i as i32 * 136;
-                    let (cr, chov) = push(&mut hits, r_dpi(x, 286, x + 130, 316, dpi), Hit::Countdown(cd));
+                    let (cr, chov) = push(&mut hits, r_dpi(x, 310, x + 130, 338, dpi), Hit::Countdown(cd));
                     let on = s.cfg.countdown == cd;
                     widgets::draw_action_pill(
                         dc,
@@ -1473,33 +1564,33 @@ unsafe fn paint_studio(hw: HWND) {
                 }
 
                 // Card B: Storage & Capacity Analyzer
-                widgets::draw_glass_card(dc, r_dpi(18, 342, 452, 566, dpi), dpi);
+                widgets::draw_glass_card(dc, r_dpi(18, 360, 452, 566, dpi), dpi);
                 SelectObject(dc, f_sec);
                 SetTextColor(dc, rgb(192, 198, 214));
-                DrawTextW(dc, crate::wide(t!("Хранилище и ёмкость", "Storage & Capacity", tr: "Depolama & Kapasite Analizi", tw: "儲存空間與容量")).as_ptr(), -1, &mut r_dpi(34, 354, 436, 376, dpi), DT_SINGLELINE | DT_VCENTER);
-                crate::fill_round(dc, px(34, dpi) as f32, px(388, dpi) as f32, px(402, dpi) as f32, px(32, dpi) as f32, px(8, dpi) as f32, rgb(18, 19, 25), 1.0);
+                DrawTextW(dc, crate::wide(t!("Хранилище и ёмкость", "Storage & Capacity", tr: "Depolama & Kapasite Analizi", tw: "儲存空間與容量")).as_ptr(), -1, &mut r_dpi(34, 369, 436, 390, dpi), DT_SINGLELINE | DT_VCENTER);
+                crate::fill_round(dc, px(34, dpi) as f32, px(396, dpi) as f32, px(402, dpi) as f32, px(30, dpi) as f32, px(8, dpi) as f32, rgb(18, 19, 25), 1.0);
                 SelectObject(dc, f_sm);
                 SetTextColor(dc, rgb(224, 228, 242));
-                DrawTextW(dc, crate::wide(&s.cfg.output_dir.to_string_lossy()).as_ptr(), -1, &mut r_dpi(46, 388, 424, 420, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextW(dc, crate::wide(&s.cfg.output_dir.to_string_lossy()).as_ptr(), -1, &mut r_dpi(46, 396, 424, 426, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-                let (dp_r, dp_h) = push(&mut hits, r_dpi(34, 430, 230, 462, dpi), Hit::DirPick);
+                let (dp_r, dp_h) = push(&mut hits, r_dpi(34, 434, 230, 464, dpi), Hit::DirPick);
                 widgets::draw_action_pill(dc, dp_r, t!("Выбрать папку", "Browse Folder", tr: "Klasör Seç", tw: "選擇資料夾"), rgb(38, 40, 50), rgb(78, 84, 102), rgb(228, 232, 244), px(8, dpi), f_sm, dp_h);
-                let (do_r, do_h) = push(&mut hits, r_dpi(240, 430, 436, 462, dpi), Hit::DirOpen);
+                let (do_r, do_h) = push(&mut hits, r_dpi(240, 434, 436, 464, dpi), Hit::DirOpen);
                 widgets::draw_action_pill(dc, do_r, t!("Открыть папку", "Open Folder", tr: "Klasörü Aç", tw: "開啟資料夾"), rgb(48, 78, 140), rgb(96, 142, 232), rgb(255, 255, 255), px(8, dpi), f_sm, do_h);
 
                 SelectObject(dc, f_title);
                 SetTextColor(dc, rgb(108, 224, 146));
-                DrawTextW(dc, crate::wide(&format!("{free_str} {}", t!("свободно", "free", tr: "boş alan", tw: "可用空間"))).as_ptr(), -1, &mut r_dpi(34, 480, 436, 508, dpi), DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(dc, crate::wide(&format!("{free_str} {}", t!("свободно", "free", tr: "boş alan", tw: "可用空間"))).as_ptr(), -1, &mut r_dpi(34, 476, 436, 503, dpi), DT_SINGLELINE | DT_VCENTER);
                 SelectObject(dc, f_sm);
                 SetTextColor(dc, rgb(176, 182, 198));
                 let cap_line = format!("{} ~{est_str} ({mb_per_min} {})", t!("Оценочное время записи:", "Est. recording time:", tr: "Mevcut kalitede tahmini kayıt:", tw: "預估可錄製時間："), t!("МБ/мин", "MB/min", tr: "MB/dk", tw: "MB/分"));
-                DrawTextW(dc, crate::wide(&cap_line).as_ptr(), -1, &mut r_dpi(34, 508, 436, 530, dpi), DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(dc, crate::wide(&cap_line).as_ptr(), -1, &mut r_dpi(34, 504, 436, 526, dpi), DT_SINGLELINE | DT_VCENTER);
                 // Visual storage headroom indicator bar (scaled up to 250 GB display gauge)
                 let free_gb = s.disk_cache.map_or(0.0, |(b, _)| b as f32 / (1024.0 * 1024.0 * 1024.0));
                 let gauge = (free_gb / 250.0).clamp(0.05, 1.0);
                 let gcol = if free_gb < 10.0 { rgb(255, 69, 58) } else if free_gb < 40.0 { rgb(255, 214, 10) } else { rgb(48, 209, 88) };
-                crate::fill_round(dc, px(34, dpi) as f32, px(538, dpi) as f32, px(402, dpi) as f32, px(8, dpi) as f32, 4.0, rgb(18, 20, 26), 1.0);
-                crate::fill_round(dc, px(34, dpi) as f32, px(538, dpi) as f32, px((402.0 * gauge) as i32, dpi) as f32, px(8, dpi) as f32, 4.0, gcol, 0.92);
+                crate::fill_round(dc, px(34, dpi) as f32, px(536, dpi) as f32, px(402, dpi) as f32, px(8, dpi) as f32, 4.0, rgb(18, 20, 26), 1.0);
+                crate::fill_round(dc, px(34, dpi) as f32, px(536, dpi) as f32, px((402.0 * gauge) as i32, dpi) as f32, px(8, dpi) as f32, 4.0, gcol, 0.92);
 
                 // Card C: Shortcuts Guide
                 widgets::draw_glass_card(dc, r_dpi(466, 74, 902, 566, dpi), dpi);
@@ -1550,9 +1641,13 @@ unsafe fn paint_studio(hw: HWND) {
         if let Some((ttxt, tok)) = toast_active {
             widgets::draw_toast(dc, r_dpi(20, 589, 512, 625, dpi), ttxt, tok, dpi, f_sm);
         } else {
+            let fps_part = if eco_active {
+                format!("🔋 {}", fps_display_text(eff_fps))
+            } else {
+                fps_display_text(eff_fps).to_string()
+            };
             let sum = format!(
-                "{rw}×{rh} · {} · {} · {} · {free_str} {}",
-                fps_display_text(s.cfg.fps),
+                "{rw}×{rh} · {fps_part} · {} · {} · {free_str} {}",
                 codec_short_text(s.cfg.codec),
                 match s.cfg.app_audio {
                     AppAudioMode::TargetAppOnly => t!("Звук окна", "App Audio", tr: "Program Sesi", tw: "程式音訊"),
@@ -1562,7 +1657,7 @@ unsafe fn paint_studio(hw: HWND) {
                 t!("своб.", "free", tr: "Boş", tw: "可用")
             );
             SelectObject(dc, f_sm);
-            SetTextColor(dc, rgb(168, 174, 192));
+            SetTextColor(dc, if eco_active { rgb(148, 232, 178) } else { rgb(168, 174, 192) });
             DrawTextW(dc, crate::wide(&sum).as_ptr(), -1, &mut r_dpi(22, 586, 516, 628, dpi), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
 
@@ -1639,11 +1734,13 @@ unsafe fn popup_preset(hw: HWND, rc: RECT) -> Option<StudioPreset> {
         t!("🎮 Игра · Без лимита FPS · HEVC · Звук игры", "🎮 Gaming · Unlimited FPS · HEVC · App Audio", tr: "🎮 Oyun · Sınırsız FPS · HEVC · Sadece Oyun Sesi", tw: "🎮 遊戲 · 無限制 FPS · HEVC · 程式音訊").to_string(),
         t!("🖥 Рабочий стол · 60 FPS · Мик. + Клики", "🖥 Desktop / Guide · 60 FPS · Mic + Clicks", tr: "🖥 Masaüstü / Rehber · 60 FPS · Mik + Tık Halkası", tw: "🖥 桌面教學 · 60 FPS · 麥克風 + 點擊光環").to_string(),
         t!("💬 Клип Discord · 60 FPS · Автокопирование", "💬 Discord Clip · 60 FPS · Auto-copy Clipboard", tr: "💬 Discord Klip · 60 FPS · Otomatik Panoya Kopyala", tw: "💬 Discord 片段 · 60 FPS · 自動複製").to_string(),
+        t!("💻 Ноутбук / Эко · 60 FPS · Защита батареи", "💻 Laptop / Battery Saver · 60 FPS · Smart Eco", tr: "💻 Laptop / Pil Tasarrufu · 60 FPS · Akıllı Eko", tw: "💻 筆電省電 · 60 FPS · 智慧節能").to_string(),
     ];
     match popup_pick(hw, rc, &items, usize::MAX)? {
         0 => Some(StudioPreset::GamingUnlimited),
         1 => Some(StudioPreset::DesktopGuide60),
-        _ => Some(StudioPreset::DiscordClip),
+        2 => Some(StudioPreset::DiscordClip),
+        _ => Some(StudioPreset::LaptopEco),
     }
 }
 
@@ -1920,6 +2017,19 @@ unsafe fn prepare_click_action(hw: HWND, rc: RECT, hit: Hit) -> StudioAction {
             trigger_anim(hw, s);
             StudioAction::None
         }
+        Hit::BatteryEcoToggle => {
+            s.cfg.battery_eco = !s.cfg.battery_eco;
+            s.cfg.save();
+            s.disk_last_ms = 0;
+            trigger_anim(hw, s);
+            let msg = if s.cfg.battery_eco {
+                t!("🔋 Эко-защита батареи включена (60 FPS от батареи)", "🔋 Laptop Battery Eco enabled (60 FPS on battery)", tr: "🔋 Laptop Pil Eko Koruması: Açık (Pilde 60 FPS)", tw: "🔋 已啟用筆電電池節能保護（電池 60 FPS）")
+            } else {
+                t!("⚡ Эко-защита батареи выключена (полная мощность)", "⚡ Laptop Battery Eco disabled (uncapped on battery)", tr: "⚡ Laptop Pil Eko Koruması: Kapalı (Pilde tam güç)", tw: "⚡ 已停用筆電電池節能保護（全速）")
+            };
+            set_toast(s, msg, true);
+            StudioAction::None
+        }
         Hit::Countdown(cd) => {
             s.cfg.countdown = cd;
             s.cfg.save();
@@ -2006,6 +2116,7 @@ fn apply_picker_result(hw: HWND, res: PickerResult, allow_probe: bool) {
                 StudioPreset::GamingUnlimited => t!("Профиль: Игра (без лимита FPS)", "Preset: Gaming (Unlimited FPS)", tr: "🎮 Oyun profili uygulandı (Sınırsız FPS)", tw: "已套用遊戲預設（無限制 FPS）"),
                 StudioPreset::DesktopGuide60 => t!("Профиль: Рабочий стол (60 FPS)", "Preset: Desktop / Guide (60 FPS)", tr: "🖥 Masaüstü / Rehber profili uygulandı", tw: "已套用桌面教學預設"),
                 StudioPreset::DiscordClip => t!("Профиль: Клип Discord", "Preset: Discord Clip (auto-copy)", tr: "💬 Discord Klip profili uygulandı", tw: "已套用 Discord 片段預設"),
+                StudioPreset::LaptopEco => t!("Профиль: Ноутбук / Эко (60 FPS)", "Preset: Laptop / Battery Eco (60 FPS)", tr: "💻 Laptop / Pil Tasarrufu profili uygulandı", tw: "已套用筆電省電預設"),
             };
             set_toast(s, lbl, true);
         }
@@ -2147,11 +2258,31 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let new_dpi = (wp & 0xFFFF) as i32;
             if new_dpi >= 96 {
                 let rc = &*(lp as *const RECT);
+                let mon = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                let eff_dpi = if GetMonitorInfoW(mon, &mut mi) != 0 {
+                    effective_layout_dpi(new_dpi, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top)
+                } else {
+                    new_dpi
+                };
                 try_with_st_mut(|s| {
-                    s.dpi = new_dpi;
+                    s.dpi = eff_dpi;
                     s.res = None;
                 });
-                SetWindowPos(hw, null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                let w = px(W_LOGICAL, eff_dpi);
+                let h = px(H_LOGICAL, eff_dpi);
+                let cx = (rc.left + rc.right) / 2;
+                let cy = (rc.top + rc.bottom) / 2;
+                let (x, y) = if mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top {
+                    (
+                        (cx - w / 2).clamp(mi.rcWork.left, (mi.rcWork.right - w).max(mi.rcWork.left)),
+                        (cy - h / 2).clamp(mi.rcWork.top, (mi.rcWork.bottom - h).max(mi.rcWork.top)),
+                    )
+                } else {
+                    (rc.left, rc.top)
+                };
+                SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 InvalidateRect(hw, null(), 0);
             }
             return 0;
@@ -2167,6 +2298,16 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 if toast_expired {
                     s.toast = None;
                 }
+                let mut bat_changed = false;
+                if t.saturating_sub(s.bat_last_ms) >= 2500 {
+                    s.bat_last_ms = t;
+                    let next_bat = sys_power::battery_status();
+                    if next_bat != s.bat {
+                        s.bat = next_bat;
+                        s.disk_last_ms = 0;
+                        bat_changed = true;
+                    }
+                }
                 let rec_on = super::running();
                 let rec_paused = rec_on && super::active_is_paused();
                 let secs = if rec_on { super::active_elapsed_secs() } else { 0 };
@@ -2174,7 +2315,7 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let mic_vu = s.live.mic_peak_vu.load(Relaxed);
                 let hold_anim = s.tab == StudioTab::Capture && (s.app_hold.is_animating(app_vu, t) || s.mic_hold.is_animating(mic_vu, t));
                 let cur = (app_vu, mic_vu, rec_on, rec_paused, secs);
-                vu_changed(&mut s.last_vu, cur) || hold_anim || toast_expired
+                vu_changed(&mut s.last_vu, cur) || hold_anim || toast_expired || bat_changed
             })
             .unwrap_or(false);
             if dirty {
@@ -2215,14 +2356,17 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) as i16) as i32;
-            let step = if delta > 0 { 1i32 } else { -1i32 };
             let mut pt = POINT { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 };
             ScreenToClient(hw, &mut pt);
             let hov = hit_test(pt.x, pt.y).map(|x| x.1);
             let redrawn = try_with_st_mut(|s| {
+                let steps = accumulate_wheel_steps(&mut s.wheel_accum, delta);
+                if steps == 0 {
+                    return false;
+                }
                 if s.tab == StudioTab::Library {
                     let max_sc = s.clips.len().saturating_sub(LIB_VISIBLE_CARDS) as i32;
-                    let next = (s.scroll_idx as i32 - step).clamp(0, max_sc) as usize;
+                    let next = (s.scroll_idx as i32 - steps).clamp(0, max_sc) as usize;
                     if next != s.scroll_idx {
                         s.scroll_idx = next;
                         return true;
@@ -2231,14 +2375,14 @@ unsafe extern "system" fn studio_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 match hov {
                     Some(Hit::AppVolSlide) => {
-                        let v = (s.cfg.app_volume_pct as i32 + step * 5).clamp(0, 150) as u32;
+                        let v = (s.cfg.app_volume_pct as i32 + steps * 5).clamp(0, 150) as u32;
                         s.cfg.app_volume_pct = v;
                         s.live.app_gain_pct.store(v, Relaxed);
                         s.cfg.save();
                         true
                     }
                     Some(Hit::MicVolSlide) => {
-                        let v = (s.cfg.mic_volume_pct as i32 + step * 5).clamp(0, 200) as u32;
+                        let v = (s.cfg.mic_volume_pct as i32 + steps * 5).clamp(0, 200) as u32;
                         s.cfg.mic_volume_pct = v;
                         s.live.mic_gain_pct.store(v, Relaxed);
                         s.cfg.save();
@@ -2547,6 +2691,9 @@ mod tests {
             rename_buf: String::new(),
             disk_cache: Some((139 * 1024 * 1024 * 1024, 15000)),
             disk_last_ms: u64::MAX / 2,
+            bat: BatteryStatus::default(),
+            bat_last_ms: u64::MAX / 2,
+            wheel_accum: 0,
             toast: None,
             app_hold: PeakHoldState::default(),
             mic_hold: PeakHoldState::default(),
@@ -2614,6 +2761,42 @@ mod tests {
         assert!(vu_changed(&mut last, (120, 0, false, false, 0)));
         assert!(!vu_changed(&mut last, (120, 0, false, false, 0)));
         assert!(vu_changed(&mut last, (120, 0, true, false, 1)));
+    }
+
+    #[test]
+    fn laptop_effective_layout_dpi_prevents_bottom_transport_clipping_and_touchpad_accumulates() {
+        // Desktop 1080p @ 100% keeps native 96 DPI (920 × 640).
+        assert_eq!(effective_layout_dpi(96, 1920, 1032), 96);
+
+        // Laptop 1366×768 @ 125% (120 DPI, work_h = 720): scales down proportionally so px(640, eff) <= 700.
+        let eff_768 = effective_layout_dpi(120, 1366, 720);
+        assert!((96..120).contains(&eff_768));
+        assert!(px(W_LOGICAL, eff_768) <= 1366 - 16);
+        assert!(px(H_LOGICAL, eff_768) <= 720 - 16);
+        assert!(px(630, eff_768) < px(H_LOGICAL, eff_768), "Start Recording button (y=630) must never clip");
+
+        // Laptop 1920×1080 @ 175% (168 DPI, work_h = 1008): fits cleanly inside 1008 px work height.
+        let eff_175 = effective_layout_dpi(168, 1920, 1008);
+        assert!((140..168).contains(&eff_175));
+        assert!(px(W_LOGICAL, eff_175) <= 1920 - 24);
+        assert!(px(H_LOGICAL, eff_175) <= 1008 - 24);
+
+        // Precision laptop touchpad micro-deltas (8 × 15 = 120) emit exactly 1 step instead of 8!
+        let mut acc = 0;
+        let mut total_steps = 0;
+        for _ in 0..7 {
+            assert_eq!(accumulate_wheel_steps(&mut acc, 15), 0);
+        }
+        total_steps += accumulate_wheel_steps(&mut acc, 15);
+        assert_eq!(total_steps, 1);
+        assert_eq!(acc, 0);
+
+        // Reversing finger direction resets residual accumulation immediately.
+        assert_eq!(accumulate_wheel_steps(&mut acc, 90), 0);
+        assert_eq!(accumulate_wheel_steps(&mut acc, -120), -1);
+
+        // Standard desktop mouse wheel (120) remains 1:1.
+        assert_eq!(accumulate_wheel_steps(&mut acc, 120), 1);
     }
 
     #[test]

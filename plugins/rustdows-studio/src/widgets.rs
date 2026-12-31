@@ -105,15 +105,20 @@ pub(crate) unsafe fn draw_glass_card(dc: HDC, rc: RECT, dpi: i32) {
     let y = rc.top as f32;
     let w = (rc.right - rc.left) as f32;
     let h = (rc.bottom - rc.top) as f32;
-    fill_round_bordered(dc, x, y, w, h, rad, rgb(25, 26, 33), 0.96, rgb(78, 82, 98), 0.42, 1.0);
-    // Subtle top specular glass glint
+    fill_round_bordered(dc, x, y, w, h, rad, rgb(25, 26, 34), 0.97, rgb(84, 90, 110), 0.46, 1.0);
+    // Subtle top specular glass glint + bottom inner depth rim
     let mut g: *mut GpGraphics = null_mut();
     if w > rad * 2.0 && GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
         GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
         let mut pen: *mut GpPen = null_mut();
-        if GdipCreatePen1(argb(rgb(255, 255, 255), 0.09), 1.0, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        if GdipCreatePen1(argb(rgb(255, 255, 255), 0.13), 1.0, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
             GdipDrawLine(g, pen, x + rad, y + 1.0, x + w - rad, y + 1.0);
             GdipDeletePen(pen);
+        }
+        let mut bpen: *mut GpPen = null_mut();
+        if GdipCreatePen1(argb(rgb(0, 0, 0), 0.28), 1.0, UNIT_PIXEL, &mut bpen) == 0 && !bpen.is_null() {
+            GdipDrawLine(g, bpen, x + rad, y + h - 1.0, x + w - rad, y + h - 1.0);
+            GdipDeletePen(bpen);
         }
         GdipDeleteGraphics(g);
     }
@@ -191,25 +196,153 @@ pub(crate) unsafe fn draw_action_pill(
     f: HFONT,
     hovered: bool,
 ) {
-    let fbg = if hovered { mix_rgb(bg, rgb(255, 255, 255), 0.12) } else { bg };
-    let fbdr = if hovered { mix_rgb(border, rgb(255, 255, 255), 0.18) } else { border };
+    let fbg = if hovered { mix_rgb(bg, rgb(255, 255, 255), 0.13) } else { bg };
+    let fbdr = if hovered { mix_rgb(border, rgb(255, 255, 255), 0.22) } else { border };
+    let x = rc.left as f32;
+    let y = rc.top as f32;
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    fill_round_bordered(
+        dc,
+        x,
+        y,
+        w,
+        h,
+        rad as f32,
+        fbg,
+        1.0,
+        fbdr,
+        0.58,
+        1.0,
+    );
+    let mut g: *mut GpGraphics = null_mut();
+    if w > (rad * 2) as f32 && GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut pen: *mut GpPen = null_mut();
+        if GdipCreatePen1(argb(rgb(255, 255, 255), if hovered { 0.18 } else { 0.10 }), 1.0, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+            GdipDrawLine(g, pen, x + rad as f32, y + 1.0, x + w - rad as f32, y + 1.0);
+            GdipDeletePen(pen);
+        }
+        GdipDeleteGraphics(g);
+    }
+    SelectObject(dc, f);
+    SetTextColor(dc, text_col);
+    let mut tr = rc;
+    DrawTextW(dc, crate::wide(label).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+/// Apple/Oxid vector battery & Eco indicator capsule for laptop headers (hidden on desktops without a battery).
+pub(crate) unsafe fn draw_battery_pill(
+    dc: HDC,
+    rc: RECT,
+    bat: rustdows_common::power::BatteryStatus,
+    eco_on: bool,
+    hovered: bool,
+    dpi: i32,
+    f_xs: HFONT,
+) {
+    let pct = bat.percent.unwrap_or(100).min(100);
+    let on_bat = bat.on_battery();
+    let (base_bg, base_bdr, txt_col) = if bat.is_critical() {
+        (rgb(82, 26, 28), rgb(245, 78, 68), rgb(255, 198, 194))
+    } else if on_bat && bat.is_low() {
+        (rgb(64, 46, 22), rgb(255, 184, 64), rgb(255, 222, 148))
+    } else if on_bat && eco_on {
+        (rgb(26, 48, 38), rgb(76, 198, 128), rgb(168, 246, 198))
+    } else {
+        (rgb(34, 37, 48), rgb(86, 96, 122), rgb(228, 234, 248))
+    };
+    let bg = if hovered { mix_rgb(base_bg, rgb(255, 255, 255), 0.12) } else { base_bg };
+    let bdr = if hovered { mix_rgb(base_bdr, rgb(255, 255, 255), 0.20) } else { base_bdr };
+    let rad = (8 * dpi / 96) as f32;
     fill_round_bordered(
         dc,
         rc.left as f32,
         rc.top as f32,
         (rc.right - rc.left) as f32,
         (rc.bottom - rc.top) as f32,
-        rad as f32,
-        fbg,
+        rad,
+        bg,
         1.0,
-        fbdr,
-        0.55,
+        bdr,
+        0.62,
         1.0,
     );
-    SelectObject(dc, f);
-    SetTextColor(dc, text_col);
-    let mut tr = rc;
-    DrawTextW(dc, crate::wide(label).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    let sc_px = |v: i32| (v * dpi / 96).max(1);
+    let bw = sc_px(18);
+    let bh = sc_px(10);
+    let bx = rc.left + sc_px(8);
+    let by = (rc.top + rc.bottom - bh) / 2;
+    // Outer battery shell
+    fill_round_bordered(
+        dc,
+        bx as f32,
+        by as f32,
+        bw as f32,
+        bh as f32,
+        (2.5 * dpi as f32 / 96.0).max(1.5),
+        rgb(16, 18, 24),
+        0.65,
+        txt_col,
+        0.75,
+        1.1,
+    );
+    // Terminal nub
+    let nub_w = (2 * dpi / 96).max(1);
+    let nub_h = (4 * dpi / 96).max(2);
+    crate::fill_round(
+        dc,
+        (bx + bw + 1) as f32,
+        ((rc.top + rc.bottom - nub_h) / 2) as f32,
+        nub_w as f32,
+        nub_h as f32,
+        1.0,
+        txt_col,
+        0.65,
+    );
+    // Inner charge fill
+    let pad = (2 * dpi / 96).max(1);
+    let max_fw = (bw - pad * 2).max(2) as f32;
+    let fw = (max_fw * (pct.max(6) as f32 / 100.0)).clamp(1.5, max_fw);
+    let fill_col = if bat.ac_online || bat.charging {
+        rgb(48, 209, 88)
+    } else if pct <= 15 {
+        rgb(255, 69, 58)
+    } else if pct <= 25 || bat.battery_saver {
+        rgb(255, 196, 46)
+    } else if eco_on {
+        rgb(72, 218, 136)
+    } else {
+        rgb(232, 238, 252)
+    };
+    crate::fill_round(
+        dc,
+        (bx + pad) as f32,
+        (by + pad) as f32,
+        fw,
+        (bh - pad * 2).max(2) as f32,
+        1.2,
+        fill_col,
+        0.96,
+    );
+
+    let lbl = if bat.charging || bat.ac_online {
+        format!("⚡{pct}%")
+    } else if eco_on {
+        format!("{pct}%·E")
+    } else {
+        format!("{pct}%")
+    };
+    SelectObject(dc, f_xs);
+    SetTextColor(dc, txt_col);
+    let mut tr = RECT {
+        left: bx + bw + nub_w + sc_px(4),
+        top: rc.top,
+        right: rc.right - sc_px(5),
+        bottom: rc.bottom,
+    };
+    DrawTextW(dc, crate::wide(&lbl).as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
 }
 
 /// iOS / macOS Liquid Glass sliding toggle switch (`anim_0_1`: 0.0 off .. 1.0 on).

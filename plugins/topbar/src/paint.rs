@@ -211,6 +211,32 @@ pub(super) static CHARGING: AtomicBool = AtomicBool::new(false); // BatteryFlag 
 /// On while Windows' battery saver (or the "best power efficiency" power mode) is in force; read once a second with the
 /// rest of the battery state (quick::energy_saver).
 pub(super) static SAVER: AtomicBool = AtomicBool::new(false);
+/// Remaining battery discharge runtime in seconds (`0` when unknown or on AC power).
+pub(crate) static BAT_SECS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Proportional Segoe Fluent / MDL2 battery glyph matching charge decile, AC state, and Battery Saver.
+pub(crate) fn battery_glyph(pct: i32, ac: bool, saver: bool) -> &'static str {
+    let step = (pct.clamp(0, 100) + 5) / 10;
+    if ac {
+        const AC_GLYPHS: [&str; 11] = [
+            "\u{E85A}", "\u{E85B}", "\u{E85C}", "\u{E85D}", "\u{E85E}",
+            "\u{E85F}", "\u{E860}", "\u{E861}", "\u{E862}", "\u{EA93}", "\u{E83E}",
+        ];
+        AC_GLYPHS[step as usize]
+    } else if saver {
+        const SAVER_GLYPHS: [&str; 11] = [
+            "\u{E863}", "\u{E864}", "\u{E865}", "\u{E866}", "\u{E867}",
+            "\u{E868}", "\u{E869}", "\u{E86A}", "\u{E86B}", "\u{EA94}", "\u{EA95}",
+        ];
+        SAVER_GLYPHS[step as usize]
+    } else {
+        const BAT_GLYPHS: [&str; 11] = [
+            "\u{E850}", "\u{E851}", "\u{E852}", "\u{E853}", "\u{E854}",
+            "\u{E855}", "\u{E856}", "\u{E857}", "\u{E858}", "\u{E859}", "\u{E83F}",
+        ];
+        BAT_GLYPHS[step as usize]
+    }
+}
 
 /// The colour of the PC's battery: green while plugged in, red at 15 % or less, yellow with the power saver on, `normal`
 /// otherwise. Charging and the low warning outrank the saver, as they do on Windows.

@@ -144,7 +144,6 @@ use windows_sys::Win32::{
     NetworkManagement::WiFi::*,
     System::{
         LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
-        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
         SystemInformation::{GetLocalTime, GetSystemTime, GetTickCount64},
         Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess},
         Time::{FileTimeToSystemTime, SystemTimeToFileTime},

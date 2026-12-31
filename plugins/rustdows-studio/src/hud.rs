@@ -54,6 +54,8 @@ pub(super) struct HudShared {
     pub click_ring: bool,
     pub click_hwnd: HWND,
     pub click_down: (bool, bool),
+    pub low_bat_pct: Option<u8>,
+    pub bat_ticks: u8,
 }
 
 thread_local! {
@@ -303,8 +305,22 @@ pub(super) unsafe fn create_hud(
     let pause_right = if show_mic { mic_rc.left - px(4) } else { stop_rc.left - px(6) };
     let pause_rc = RECT { left: pause_right - btn, top: (h - btn) / 2, right: pause_right, bottom: (h + btn) / 2 };
 
+    let init_bat = rustdows_common::power::battery_status();
+    let init_low = init_bat.is_low().then_some(init_bat.percent).flatten();
     HUD_UI.set(HudState { dpi, pause_rc, mic_rc, stop_rc, show_mic, hot: 0 });
-    HUD_SHARED.set(Some(HudShared { stop, paused, time_100ns, fps, unlimited, live, click_ring, click_hwnd, click_down: (false, false) }));
+    HUD_SHARED.set(Some(HudShared {
+        stop,
+        paused,
+        time_100ns,
+        fps,
+        unlimited,
+        live,
+        click_ring,
+        click_hwnd,
+        click_down: (false, false),
+        low_bat_pct: init_low,
+        bat_ticks: 0,
+    }));
 
     let (x, y) = plan::pill_at(r, (work.left, work.top, work.right, work.bottom), w, h, px(12));
     let pill = CreateWindowExW(ex, pill_cls.as_ptr(), null(), WS_POPUP, x, y, w, h, null_mut(), null_mut(), hi, null());
@@ -339,7 +355,7 @@ unsafe fn paint_hud(hw: HWND) {
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT as i32);
 
-    let (time, paused, saving, fps, unlimited, mic_muted, mic_vu) = try_with_hud(|sh| {
+    let (time, paused, saving, fps, unlimited, mic_muted, mic_vu, low_bat) = try_with_hud(|sh| {
         (
             sh.time_100ns.load(Relaxed),
             sh.paused.load(Relaxed),
@@ -348,9 +364,10 @@ unsafe fn paint_hud(hw: HWND) {
             sh.unlimited,
             sh.live.mic_muted.load(Relaxed),
             sh.live.mic_peak_vu.load(Relaxed),
+            sh.low_bat_pct,
         )
     })
-    .unwrap_or((0, false, false, 60, false, false, 0));
+    .unwrap_or((0, false, false, 60, false, false, 0, None));
     let f = ui_font(ui.dpi, 13, 600);
     let fs = ui_font(ui.dpi, 11, 500);
     let fi = ico_font(ui.dpi, 13);
@@ -387,17 +404,21 @@ unsafe fn paint_hud(hw: HWND) {
         let mut tr = RECT { left: px(32), top: 0, right: px(84), bottom: c.bottom };
         let ttxt = crate::wide(&plan::time_text((time.max(0) / 10_000_000) as u64));
         DrawTextW(dc, ttxt.as_ptr(), -1, &mut tr, one);
-        // FPS badge (`MAX` / live measured FPS in Unlimited VFR mode)
+        // FPS badge (`MAX` / live measured FPS in Unlimited VFR mode, or low-battery alert on laptops <= 20%)
         SelectObject(dc, fs);
-        SetTextColor(dc, if unlimited { rgb(120, 200, 255) } else { p.dim });
         let mut fr = RECT { left: px(82), top: 0, right: ui.pause_rc.left - px(4), bottom: c.bottom };
-        let fps_label = if unlimited {
+        let fps_label = if let Some(bp) = low_bat {
+            SetTextColor(dc, if bp <= 10 { rgb(255, 69, 58) } else { rgb(255, 179, 64) });
+            format!("🪫 {bp}%")
+        } else if unlimited {
+            SetTextColor(dc, rgb(120, 200, 255));
             if fps > 0 {
                 format!("{fps} MAX")
             } else {
                 t!("Без лим.", "MAX FPS", tr: "SINIRSIZ", tw: "無限制").into()
             }
         } else {
+            SetTextColor(dc, p.dim);
             format!("{fps} FPS")
         };
         let ftxt = crate::wide(&fps_label);
@@ -477,7 +498,17 @@ unsafe extern "system" fn pill_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_ERASEBKGND => return 1,
         WM_PAINT => paint_hud(hw),
-        WM_TIMER if wp == 1 => { InvalidateRect(hw, null(), 0); }
+        WM_TIMER if wp == 1 => {
+            try_with_hud_mut(|sh| {
+                sh.bat_ticks = sh.bat_ticks.wrapping_add(1);
+                if sh.bat_ticks >= 10 {
+                    sh.bat_ticks = 0;
+                    let bat = rustdows_common::power::battery_status();
+                    sh.low_bat_pct = bat.is_low().then_some(bat.percent).flatten();
+                }
+            });
+            InvalidateRect(hw, null(), 0);
+        }
         WM_TIMER if wp == RING_TIMER => {
             let show = try_with_hud_mut(|sh| {
                 if !sh.click_ring || sh.click_hwnd.is_null() {

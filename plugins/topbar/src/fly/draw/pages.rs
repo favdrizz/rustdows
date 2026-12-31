@@ -141,15 +141,22 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
             };
             text(dc, glyph, *rc, ink, DT_CENTER);
         }
-        // footer: the battery in a pill, the settings gear in a circle
+        // footer: the battery in a pill (only on laptops / PCs with a battery), the settings gear in a circle
         let (pct, ac) = BAT.get();
         if pct >= 0 {
-            let pill = r(16, h - 48, 102, h - 12);
+            let saver = SAVER.load(Relaxed);
+            let secs = crate::BAT_SECS.load(Relaxed);
+            let (pill_r, lbl) = if !ac && secs >= 60 {
+                (152, format!("{pct}% · {}:{:02}", secs / 3600, (secs % 3600) / 60))
+            } else {
+                (102, format!("{pct}%"))
+            };
+            let pill = r(16, h - 48, pill_r, h - 12);
             panel(dc, pill, card, edge(card), sc(36));
             SelectObject(dc, f_glyph);
-            text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(26, h - 48, 50, h - 12), battery_color(pct, ac, SAVER.load(Relaxed), pal().text), DT_CENTER);
+            text(dc, crate::battery_glyph(pct, ac, saver), r(26, h - 48, 50, h - 12), battery_color(pct, ac, saver, pal().text), DT_CENTER);
             SelectObject(dc, f_semi);
-            text(dc, &format!("{pct}%"), r(54, h - 48, 98, h - 12), pal().text, DT_LEFT);
+            text(dc, &lbl, r(54, h - 48, pill_r - 6, h - 12), pal().text, DT_LEFT);
         }
         let rec_rc = r(w - 54 - 8 - 40, h - 50, w - 54 - 8, h - 10);
         let hr = over == Some(Act::Recorder);

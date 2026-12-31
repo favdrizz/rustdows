@@ -1226,6 +1226,33 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             windows_sys::Win32::Graphics::GdiPlus::GdipSetSolidFillColor(br, argb(ink, 0.55));
             GdipFillPath(g, br as *mut GpBrush, nub);
             GdipDeletePath(nub);
+            if ac {
+                use windows_sys::Win32::Graphics::GdiPlus::{GdipAddPathPolygon, GdipDrawPath, PointF};
+                let cx = x as f32 + bw as f32 * 0.5;
+                let cy = by as f32 + bh as f32 * 0.5;
+                let bh_f = (bh as f32 * 0.92).max(6.0);
+                let bw_f = bh_f * 0.62;
+                let pts = [
+                    PointF { X: cx + bw_f * 0.12, Y: cy - bh_f * 0.50 },
+                    PointF { X: cx - bw_f * 0.48, Y: cy + bh_f * 0.06 },
+                    PointF { X: cx - bw_f * 0.04, Y: cy + bh_f * 0.06 },
+                    PointF { X: cx - bw_f * 0.16, Y: cy + bh_f * 0.50 },
+                    PointF { X: cx + bw_f * 0.48, Y: cy - bh_f * 0.06 },
+                    PointF { X: cx + bw_f * 0.04, Y: cy - bh_f * 0.06 },
+                ];
+                let mut bp: *mut GpPath = null_mut();
+                if GdipCreatePath(FillModeAlternate, &mut bp) == 0 && !bp.is_null() {
+                    GdipAddPathPolygon(bp, pts.as_ptr(), pts.len() as i32);
+                    let mut bpen: *mut GpPen = null_mut();
+                    if GdipCreatePen1(argb(rgb(0, 0, 0), 0.45), (sc(1) as f32 * 0.85).max(0.8), UnitPixel, &mut bpen) == 0 && !bpen.is_null() {
+                        GdipDrawPath(g, bpen, bp);
+                        GdipDeletePen(bpen);
+                    }
+                    windows_sys::Win32::Graphics::GdiPlus::GdipSetSolidFillColor(br, argb(rgb(255, 255, 255), 0.98));
+                    GdipFillPath(g, br as *mut GpBrush, bp);
+                    GdipDeletePath(bp);
+                }
+            }
             GdipDeleteBrush(br as *mut GpBrush);
             GdipDeleteGraphics(g);
         }

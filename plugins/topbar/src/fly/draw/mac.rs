@@ -163,15 +163,22 @@ pub(super) unsafe fn mac_quick(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
         text(dc, glyph, *rc, if m.is_some() { pal().text } else { mix(pal().dim, pal().bg, 0.35) }, DT_CENTER);
     }
 
-    // the foot: the battery in a capsule, the gear in a circle
+    // the foot: the battery in a capsule (only on laptops / PCs with a battery), the gear in a circle
     let (pct, ac) = BAT.get();
     if pct >= 0 {
-        let pill = r(QM, h - QM - 36, QM + 94, h - QM);
+        let saver = SAVER.load(Relaxed);
+        let secs = crate::BAT_SECS.load(Relaxed);
+        let (pill_r, lbl) = if !ac && secs >= 60 {
+            (QM + 144, format!("{pct}% · {}:{:02}", secs / 3600, (secs % 3600) / 60))
+        } else {
+            (QM + 94, format!("{pct}%"))
+        };
+        let pill = r(QM, h - QM - 36, pill_r, h - QM);
         wash(dc, pill, 0.09, sc(18));
         SelectObject(dc, f_glyph);
-        text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(QM + 10, h - QM - 36, QM + 38, h - QM), battery_color(pct, ac, SAVER.load(Relaxed), pal().text), DT_CENTER);
+        text(dc, crate::battery_glyph(pct, ac, saver), r(QM + 10, h - QM - 36, QM + 38, h - QM), battery_color(pct, ac, saver, pal().text), DT_CENTER);
         SelectObject(dc, f_semi);
-        text(dc, &format!("{pct}%"), r(QM + 44, h - QM - 36, QM + 90, h - QM), pal().text, DT_LEFT);
+        text(dc, &lbl, r(QM + 42, h - QM - 36, pill_r - 8, h - QM), pal().text, DT_LEFT);
     }
     if let Some(rec) = at(Act::Recorder) {
         let on = crate::rec::running();

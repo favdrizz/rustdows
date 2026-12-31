@@ -78,6 +78,7 @@ impl FpsChoice {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StudioPreset {
     GamingUnlimited,
+    LaptopEco,
     DesktopGuide60,
     DiscordClip,
 }
@@ -227,6 +228,7 @@ pub(crate) struct RecorderConfig {
     pub countdown: Countdown,
     pub auto_copy_clipboard: bool,
     pub keep_studio_on_record: bool,
+    pub battery_eco: bool,
     pub app_muted: bool,
     pub output_dir: PathBuf,
 }
@@ -253,6 +255,7 @@ impl Default for RecorderConfig {
             countdown: Countdown::Off,
             auto_copy_clipboard: false,
             keep_studio_on_record: true,
+            battery_eco: true,
             app_muted: false,
             output_dir: default_output_dir(),
         }
@@ -293,6 +296,17 @@ impl RecorderConfig {
                 self.hide_hud_in_video = true;
                 self.hide_yellow_border = true;
             }
+            StudioPreset::LaptopEco => {
+                self.mode = CaptureMode::Monitor;
+                self.fps = FpsChoice::Fps60;
+                self.quality = QualityPreset::High;
+                self.codec = VideoCodec::AutoHevc;
+                self.app_audio = AppAudioMode::FullSystem;
+                self.app_muted = false;
+                self.battery_eco = true;
+                self.hide_hud_in_video = true;
+                self.hide_yellow_border = true;
+            }
             StudioPreset::DesktopGuide60 => {
                 self.mode = CaptureMode::Monitor;
                 self.fps = FpsChoice::Fps60;
@@ -316,10 +330,30 @@ impl RecorderConfig {
         }
     }
 
+    /// Resolves `(effective_fps, show_unlimited_badge, bitrate_scale, eco_active)` for the current power state.
+    /// Desktops (`!bat.has_battery`) and plugged-in laptops (`bat.ac_online && !bat.battery_saver`) always run
+    /// at 100% uncapped requested FPS and bitrate; unplugged laptops with `battery_eco` enabled step smoothly
+    /// to `<= 60 FPS` and `0.78x` VBR to prevent dGPU thermal throttling and rapid battery drain.
+    pub(crate) fn effective_recording_params(
+        &self,
+        monitor_hz: u32,
+        bat: rustdows_common::power::BatteryStatus,
+    ) -> (u32, bool, f64, bool) {
+        let nom = self.fps.nominal_fps(monitor_hz);
+        let on_eco_power = bat.has_battery && (bat.on_battery() || bat.battery_saver);
+        if self.battery_eco && on_eco_power {
+            let capped_fps = nom.min(60);
+            let scale = if self.quality == QualityPreset::ScreenIdentical { 0.75 } else { 0.85 };
+            (capped_fps, false, scale, true)
+        } else {
+            (nom, self.fps.is_unlimited(), 1.0, false)
+        }
+    }
+
     pub(crate) fn serialize(&self) -> String {
         let b = |v: bool| if v { "1" } else { "0" };
         format!(
-            "mode={}\nmonitor={}\nfps={}\nquality={}\ncodec={}\napp_audio={}\napp_vol={}\napp_muted={}\nmic_on={}\nmic_id={}\nmic_vol={}\nnoise_gate={}\nseparate_wav={}\ncursor={}\nclick_ring={}\nhide_border={}\nhide_hud={}\ncountdown={}\nauto_copy={}\nkeep_studio={}\noutput_dir={}\n",
+            "mode={}\nmonitor={}\nfps={}\nquality={}\ncodec={}\napp_audio={}\napp_vol={}\napp_muted={}\nmic_on={}\nmic_id={}\nmic_vol={}\nnoise_gate={}\nseparate_wav={}\ncursor={}\nclick_ring={}\nhide_border={}\nhide_hud={}\ncountdown={}\nauto_copy={}\nkeep_studio={}\nbattery_eco={}\noutput_dir={}\n",
             self.mode.as_str(),
             self.monitor_idx,
             self.fps.as_str(),
@@ -340,6 +374,7 @@ impl RecorderConfig {
             self.countdown.seconds(),
             b(self.auto_copy_clipboard),
             b(self.keep_studio_on_record),
+            b(self.battery_eco),
             self.output_dir.to_string_lossy().replace(['\r', '\n'], ""),
         )
     }
@@ -371,6 +406,7 @@ impl RecorderConfig {
                 "countdown" => c.countdown = Countdown::parse(v),
                 "auto_copy" => c.auto_copy_clipboard = flag(v),
                 "keep_studio" => c.keep_studio_on_record = flag(v),
+                "battery_eco" => c.battery_eco = flag(v),
                 "output_dir" if !v.is_empty() => c.output_dir = PathBuf::from(v),
                 _ => {}
             }
@@ -450,11 +486,46 @@ mod tests {
             countdown: Countdown::Sec3,
             auto_copy_clipboard: true,
             keep_studio_on_record: false,
+            battery_eco: false,
             app_muted: true,
             output_dir: PathBuf::from(r"D:\Clips"),
         };
         let parsed = RecorderConfig::parse(&cfg.serialize());
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn laptop_battery_eco_throttles_only_on_battery_and_never_on_desktop_or_ac() {
+        use rustdows_common::power::BatteryStatus;
+        let mut cfg = RecorderConfig {
+            fps: FpsChoice::Unlimited,
+            quality: QualityPreset::ScreenIdentical,
+            battery_eco: true,
+            ..RecorderConfig::default()
+        };
+        // Desktop PC (no battery): full 180 FPS, 1.0x bitrate, eco=false
+        let desktop = BatteryStatus::default();
+        assert_eq!(cfg.effective_recording_params(180, desktop), (180, true, 1.0, false));
+
+        // Gaming laptop plugged into AC wall charger: full 240 FPS, 1.0x bitrate, eco=false
+        let laptop_ac = BatteryStatus {
+            has_battery: true,
+            is_laptop: true,
+            percent: Some(85),
+            ac_online: true,
+            charging: true,
+            battery_saver: false,
+            remaining_secs: None,
+        };
+        assert_eq!(cfg.effective_recording_params(240, laptop_ac), (240, true, 1.0, false));
+
+        // Gaming laptop unplugged on battery: capped cleanly to 60 FPS & 0.75x VBR, eco=true
+        let laptop_bat = BatteryStatus { ac_online: false, charging: false, ..laptop_ac };
+        assert_eq!(cfg.effective_recording_params(240, laptop_bat), (60, false, 0.75, true));
+
+        // User explicitly disables battery_eco: runs full 240 FPS even on battery
+        cfg.battery_eco = false;
+        assert_eq!(cfg.effective_recording_params(240, laptop_bat), (240, true, 1.0, false));
     }
 
     #[test]

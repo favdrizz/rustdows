@@ -289,11 +289,11 @@ pub(crate) fn start_configured(
         *g = Some(live.clone());
     }
     unsafe { ipc::notify_bar_state(true) };
-    let unlimited = cfg.fps.is_unlimited();
-    let fps = cfg.fps.nominal_fps(monitor_hz);
+    let bat = rustdows_common::power::battery_status();
+    let (fps, unlimited, bps_scale, _) = cfg.effective_recording_params(monitor_hz, bat);
     let auto_copy = cfg.auto_copy_clipboard;
     thread::spawn(move || {
-        let result = unsafe { session(cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, unlimited, stop_flag, live) };
+        let result = unsafe { session(cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, bps_scale, unlimited, stop_flag, live) };
         if let Ok(ref film) = result && auto_copy {
             let copied = unsafe { library::copy_file_to_clipboard(null_mut(), Path::new(&film.0)) };
             studio::notify_clip_finished(copied);
@@ -348,6 +348,7 @@ unsafe fn session(
     r: Rt,
     monitor_hmon: isize,
     fps: u32,
+    bps_scale: f64,
     unlimited: bool,
     stop_flag: Arc<AtomicBool>,
     live: Arc<audio::LiveAudioControls>,
@@ -395,7 +396,7 @@ unsafe fn session(
     let (file, to) = (path.clone(), pill as isize);
     let stop_w = stop_flag.clone();
     let worker = thread::spawn(move || {
-        let result = capture(&cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, unlimited, &file, &stop_w, &paused, &time_100ns, &fps_atom, live);
+        let result = capture(&cfg, target_hwnd, audio_pid, r, monitor_hmon, fps, bps_scale, unlimited, &file, &stop_w, &paused, &time_100ns, &fps_atom, live);
         PostMessageW(to as HWND, hud::OVER_MSG, 0, 0);
         result
     });
@@ -804,16 +805,21 @@ unsafe fn open_source(
     r: Rt,
     monitor_hmon: isize,
     fps: u32,
+    bps_scale: f64,
     want_audio: bool,
     path: &Path,
 ) -> Result<(Source, EncoderHandle), String> {
+    let scaled_bps = |vw: i32, vh: i32| -> u32 {
+        let raw = plan::bitrate_for(vw, vh, fps, cfg.quality, cfg.codec);
+        ((raw as f64 * bps_scale).round() as u32).max(4_000_000)
+    };
     let try_open_wgc = |target: wgc::WgcTarget| -> Option<(Source, EncoderHandle)> {
         if !wgc::Wgc::supported() {
             return None;
         }
         let mut w = wgc::Wgc::open(mf, target, r, cfg.show_cursor, cfg.hide_yellow_border).ok()?;
         let (vw, vh) = w.size;
-        let bps = plan::bitrate_for(vw, vh, fps, cfg.quality, cfg.codec);
+        let bps = scaled_bps(vw, vh);
         let tex = w.grab().ok()?;
         let enc = EncoderHandle::spawn(
             path.to_path_buf(),
@@ -832,7 +838,7 @@ unsafe fn open_source(
 
     let try_open_dxgi = || -> Option<(Source, EncoderHandle)> {
         let (vw, vh) = plan::video_size(r.2 - r.0, r.3 - r.1);
-        let bps = plan::bitrate_for(vw, vh, fps, cfg.quality, cfg.codec);
+        let bps = scaled_bps(vw, vh);
         let mut g = gpu::Gpu::open(mf, r, (vw, vh))?;
         let p = if cfg.show_cursor { Pointer::new(r).now() } else { None };
         let tex = g.grab(p).ok()?;
@@ -882,7 +888,7 @@ unsafe fn open_source(
     }
 
     let (vw, vh) = plan::video_size(r.2 - r.0, r.3 - r.1);
-    let bps = plan::bitrate_for(vw, vh, fps, cfg.quality, cfg.codec);
+    let bps = scaled_bps(vw, vh);
     let mut screen = Screen::new(r, (vw, vh)).ok_or("CreateDIBSection")?;
     let mut ptr = Pointer::new(r);
     let first = EncoderMsg::VideoCpu {
@@ -893,6 +899,7 @@ unsafe fn open_source(
     Ok((Source::Gdi(screen), enc))
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn capture(
     cfg: &RecorderConfig,
     target_hwnd: Option<isize>,
@@ -900,6 +907,7 @@ unsafe fn capture(
     r: Rt,
     monitor_hmon: isize,
     fps: u32,
+    bps_scale: f64,
     unlimited: bool,
     path: &Path,
     until: &AtomicBool,
@@ -919,15 +927,28 @@ unsafe fn capture(
     // Warm WASAPI streams BEFORE grabbing video frame 0 so frame 0 (pts=0) and audio sample 0 start together
     // without a 50–150 ms post-frame-0 activation gap.
     let mut audio_eng = audio::AudioEngine::open(cfg, audio_pid, path, live);
-    let result = match open_source(&mf, cfg, target_hwnd, r, monitor_hmon, fps, want_audio, path) {
+    let result = match open_source(&mf, cfg, target_hwnd, r, monitor_hmon, fps, bps_scale, want_audio, path) {
         Ok((mut source, encoder)) => {
-            let recorded = record(&mut source, &mut audio_eng, &encoder, r, unlimited, cfg.show_cursor, until, paused, time_100ns, fps_atom);
+            let recorded = record(
+                &mut source,
+                &mut audio_eng,
+                &encoder,
+                r,
+                unlimited,
+                cfg.show_cursor,
+                cfg.battery_eco,
+                until,
+                paused,
+                time_100ns,
+                fps_atom,
+            );
             audio_eng.finish();
             let closed = encoder.finish();
             match (recorded, closed) {
                 (Err(why), Err(_)) => Err(why.message()),
-                (Ok(()), Err(why)) => Err(why),
-                (recorded, Ok(())) => Ok(recorded.err().map(|e| e.message())),
+                (Ok(_), Err(why)) => Err(why),
+                (Ok(note), Ok(())) => Ok(note),
+                (Err(why), Ok(())) => Ok(Some(why.message())),
             }
         }
         Err(e) => {
@@ -943,6 +964,7 @@ unsafe fn capture(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn record(
     source: &mut Source,
     audio_eng: &mut audio::AudioEngine,
@@ -950,11 +972,12 @@ unsafe fn record(
     r: Rt,
     unlimited: bool,
     show_cursor: bool,
+    battery_guard: bool,
     until: &AtomicBool,
     paused: &AtomicBool,
     time_100ns: &AtomicI64,
     fps_atom: &AtomicU32,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<Option<String>> {
     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     let mut pointer = Pointer::new(r);
     let timer = HiResTimer::new();
@@ -966,6 +989,8 @@ unsafe fn record(
     let mut fps_win_start = 0i64;
     let mut fps_win_frames = 0u32;
     let mut was_paused = false;
+    let mut last_bat_check = 0i64;
+    let mut early_note: Option<String> = None;
     let want_audio = audio_eng.wants_audio_stream();
 
     while !until.load(Relaxed) && !encoder.has_failed() {
@@ -978,6 +1003,26 @@ unsafe fn record(
         }
         let now = clock.tick(real);
         time_100ns.store(now, Relaxed);
+
+        // Laptop critical-battery auto-save: finalize cleanly at <= 5% before sudden power loss corrupts the MP4.
+        if battery_guard && real - last_bat_check >= 20_000_000 {
+            last_bat_check = real;
+            let bat = rustdows_common::power::battery_status();
+            if bat.is_critical() {
+                early_note = Some(
+                    t!(
+                        "Критический заряд батареи (≤5%): запись безопасно сохранена",
+                        "Critical laptop battery (≤5%): recording safely saved",
+                        tr: "Kritik pil seviyesi (≤%5): Kayıt bozulmaması için güvenle kaydedildi",
+                        zh: "电池电量极低 (≤5%)：已安全保存录制文件",
+                        tw: "電池電量極低 (≤5%)：已安全儲存錄影檔案",
+                        uk: "Критичний заряд батареї (≤5%): запис безпечно збережено"
+                    )
+                    .into(),
+                );
+                break;
+            }
+        }
 
         if !p {
             let n = now * fps as i64 / 10_000_000;
@@ -1026,7 +1071,7 @@ unsafe fn record(
         let final_video_end = ((last + 1) * 10_000_000 / fps as i64).max(time_100ns.load(Relaxed));
         let _ = audio_eng.pump_to_clock(final_video_end, false, true, &mut written, |chunk, from| encoder.send_audio(chunk, from));
     }
-    Ok(())
+    Ok(early_note)
 }
 
 unsafe fn init_dpi_awareness() {
