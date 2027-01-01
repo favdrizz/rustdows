@@ -245,9 +245,10 @@ pub(crate) fn st_install() -> Result<(), String> {
     let wp_player = wp_dir().join("rs-wallpaper.exe");
     let player = if wp_player.is_file() { wp_player } else { st_dir().join("rs-wallpaper.exe") };
     if player.is_file()
-        && i18n::live_wallpaper::should_run_player(
+        && i18n::live_wallpaper::should_run_player_ext(
             i18n::live_wallpaper::Live::load().active(),
             i18n::live_wallpaper::wallpaper_engine_running(),
+            i18n::live_wallpaper::external_frame_rust_playing(),
         )
     {
         let _ = rustdows_common::launch::executable_args(&player, &["--player"]);

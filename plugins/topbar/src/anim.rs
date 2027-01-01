@@ -470,7 +470,7 @@ pub(super) unsafe fn bar_step(hwnd: HWND) {
     }
     if p == target {
         finish_bar_slide(hwnd);
-        if p == 1.0 && mac_dock() {
+        if p == 1.0 && mac_dock() && i18n::style::bar_opacity() > 0 {
             // It came back over something else than it left: the glass looks at what is behind it again. Only now:
             // looking and bending take 50 ms, which the slide used to wait for before its first step.
             liquid::refresh(hwnd);

@@ -831,6 +831,22 @@ pub(crate) unsafe fn apply_ready_panel(hwnd: HWND) -> bool {
     })
 }
 
+pub(crate) fn bar_needs_backdrop(mat: Mat, raw_bar_opacity: u8) -> bool {
+    !(mat == Mat::Bar && raw_bar_opacity == 0)
+}
+
+#[inline]
+pub(crate) fn repair_drawn_alpha(pixel: u32, base_cut: u32, light: bool) -> u32 {
+    if (base_cut >> 24) >= 255 || light {
+        return pixel | 0xFF00_0000;
+    }
+    let r = (pixel >> 16) & 255;
+    let g = (pixel >> 8) & 255;
+    let b = pixel & 255;
+    let cov = r.max(g).max(b).max(base_cut >> 24).min(255);
+    (cov << 24) | (pixel & 0x00FF_FFFF)
+}
+
 /// Fills the frame of a surface (`bits`: `w` x `h` BGRA pixels) with its glass: the whole client area is one shape
 /// with corners of `radius` px. `live`: the surface stays on screen (the dock), so its screen copy spans the screen's
 /// width (the dock's width changes) and is taken again after `refresh`.
@@ -848,7 +864,9 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
     let h = bh;
     let cfg = rustdows_common::style::glass_cfg();
     let light = rustdows_common::style::mac_light();
-    let gpu = cfg.liquid && mat != Mat::Label;
+    let raw_bar_op = if mat == Mat::Bar { rustdows_common::style::bar_opacity().min(100) } else { 100 };
+    let needs_backdrop = bar_needs_backdrop(mat, raw_bar_op);
+    let gpu = cfg.liquid && mat != Mat::Label && needs_backdrop;
     if gpu {
         warm();
     }
@@ -896,10 +914,22 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
     CACHE.with_borrow_mut(|c| {
         let e = c.entry(id).or_default();
         e.live = live;
-        let bar_op = if mat == Mat::Bar { rustdows_common::style::bar_opacity().clamp(1, 100) } else { 100 };
-        let key = Key { serial: if use_gpu || async_panel { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, opacity: bar_op, light, gpu: use_gpu };
+        let key = Key { serial: if use_gpu || async_panel { e.serial } else { 0 }, x: scene.left, y: scene.top, w, h, radius, mat: mat as u8, tint: cfg.tint, clarity: cfg.clarity, opacity: raw_bar_op, light, gpu: use_gpu };
         if e.key != key || e.baked.len() != frame.len() {
             let t0 = std::time::Instant::now();
+            if !needs_backdrop {
+                let mut baked = vec![0x0100_0000u32; frame.len()];
+                e.spans = cut(&mut baked, w, h, radius);
+                e.top_pad = pad;
+                e.async_preview = false;
+                e.was.clear();
+                e.fade = None;
+                e.baked = baked;
+                e.key = key;
+                trace("clear-bar", t0, w, h);
+                frame.copy_from_slice(&e.baked);
+                return;
+            }
             let (sw, sh) = (w + 2 * m, h + 2 * m);
             // The bar is rendered pixel for pixel: its bend and its rim are fine detail. A panel is a deep blur:
             // rendered at half size asynchronously off-thread, with an instant sub-millisecond frosted CPU preview
@@ -996,10 +1026,11 @@ pub(crate) unsafe fn base(hwnd: HWND, bits: *mut u32, w: i32, h: i32, radius: i3
             };
             apply_top_rim(&mut baked, w, h, radius, light);
             e.spans = cut(&mut baked, w, h, radius);
-            if bar_op < 100 {
-                let mul = (bar_op as u32 * 255 + 50) / 100;
+            if raw_bar_op < 100 {
+                let mul = (raw_bar_op as u32 * 255 + 50) / 100;
                 for p in &mut baked {
-                    let a = (*p >> 24) * mul / 255;
+                    let src_a = *p >> 24;
+                    let a = if src_a > 0 { (src_a * mul / 255).max(1) } else { 0 };
                     let r = ((*p >> 16) & 255) * mul / 255;
                     let g = ((*p >> 8) & 255) * mul / 255;
                     let b = (*p & 255) * mul / 255;
@@ -1028,6 +1059,7 @@ pub(crate) unsafe fn finish(hwnd: HWND, bits: *mut u32, w: i32, h: i32) {
         return;
     }
     GdiFlush();
+    let light = rustdows_common::style::mac_light();
     let frame = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
     CACHE.with_borrow_mut(|c| {
         let e = c.entry(hwnd as isize).or_default();
@@ -1043,7 +1075,7 @@ pub(crate) unsafe fn finish(hwnd: HWND, bits: *mut u32, w: i32, h: i32) {
                 row[b as usize..].copy_from_slice(&cut[b as usize..]);
                 for x in a as usize..b as usize {
                     if row[x] != cut[x] && row[x] >> 24 == 0 {
-                        row[x] |= 0xFF00_0000;
+                        row[x] = repair_drawn_alpha(row[x], cut[x], light);
                     }
                 }
             }
@@ -1280,14 +1312,27 @@ impl Drop for Frame {
 }
 
 #[inline]
-fn blend(p: &mut u32, src: [f32; 3], a: f32) {
+pub(crate) fn blend_premul_pixel(d: u32, src: [f32; 3], a: f32) -> u32 {
     if a >= 0.996 {
-        *p = 0xFF00_0000 | (src[2] as u32) << 16 | (src[1] as u32) << 8 | src[0] as u32;
-    } else if a > 0.003 {
-        let d = *p;
-        let m = |dc: u32, sc: f32| (dc as f32 + (sc - dc as f32) * a) as u32;
-        *p = 0xFF00_0000 | m(d >> 16 & 255, src[2]) << 16 | m(d >> 8 & 255, src[1]) << 8 | m(d & 255, src[0]);
+        return 0xFF00_0000 | (src[2] as u32) << 16 | (src[1] as u32) << 8 | src[0] as u32;
     }
+    if a <= 0.003 {
+        return d;
+    }
+    let da = d >> 24;
+    if da >= 255 {
+        let m = |dc: u32, sc: f32| (dc as f32 + (sc - dc as f32) * a) as u32;
+        return 0xFF00_0000 | m(d >> 16 & 255, src[2]) << 16 | m(d >> 8 & 255, src[1]) << 8 | m(d & 255, src[0]);
+    }
+    let inv = 1.0 - a;
+    let out_a = ((a * 255.0 + da as f32 * inv).round() as u32).clamp(1, 255);
+    let ch = |dc: u32, sc: f32| ((sc * a + dc as f32 * inv).round() as u32).min(out_a);
+    (out_a << 24) | ch((d >> 16) & 255, src[2]) << 16 | ch((d >> 8) & 255, src[1]) << 8 | ch(d & 255, src[0])
+}
+
+#[inline]
+fn blend(p: &mut u32, src: [f32; 3], a: f32) {
+    *p = blend_premul_pixel(*p, src, a);
 }
 
 /// Fills a rounded rectangle (corner radius `radius`) with COLORREF `c` at opacity `a`, if `dc` draws on a frame of
@@ -1455,5 +1500,28 @@ mod tests {
             assert_ne!(e.baked, preview, "baked glass upgraded to GPU output");
         });
         forget(hwnd);
+    }
+
+    #[test]
+    fn zero_opacity_bar_skips_backdrop_and_blends_translucent_washes_without_opaque_black_flash() {
+        assert!(!bar_needs_backdrop(Mat::Bar, 0));
+        assert!(bar_needs_backdrop(Mat::Bar, 40));
+        assert!(bar_needs_backdrop(Mat::Panel, 0));
+
+        let px = blend_premul_pixel(0x0100_0000, [255.0, 255.0, 255.0], 0.10);
+        let a = px >> 24;
+        let r = (px >> 16) & 255;
+        let g = (px >> 8) & 255;
+        let b = px & 255;
+        assert!((25..=27).contains(&a), "expected translucent white alpha, got {a} (px={px:#010x})");
+        assert_eq!(r, g);
+        assert_eq!(g, b);
+        assert!(r <= a, "premultiplied channel {r} exceeded alpha {a}");
+
+        assert_eq!(blend_premul_pixel(0xFF20_2020, [255.0, 255.0, 255.0], 0.10), 0xFF36_3636);
+
+        assert_eq!(repair_drawn_alpha(0x0040_4040, 0x0100_0000, false), 0x4040_4040);
+        assert_eq!(repair_drawn_alpha(0x0040_4040, 0xFF20_2020, false), 0xFF40_4040);
+        assert_eq!(repair_drawn_alpha(0x001C_1C1E, 0x0100_0000, true), 0xFF1C_1C1E);
     }
 }

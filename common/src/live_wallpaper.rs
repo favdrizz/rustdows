@@ -116,9 +116,19 @@ pub fn wallpaper_engine_running() -> bool {
         .any(|n| !crate::proc::pids(n).is_empty())
 }
 
+/// True when external `frame-rust` is actively rendering a wallpaper (`frame-tools.exe` worker running).
+pub fn external_frame_rust_playing() -> bool {
+    !crate::proc::pids("frame-tools.exe").is_empty()
+}
+
 /// Pure guard: Rustdows's own live wallpaper player should stay inactive when nothing is chosen or Wallpaper Engine runs.
 pub fn should_run_player(live_active: bool, we_running: bool) -> bool {
     live_active && !we_running
+}
+
+/// Extended guard: also steps aside when external `frame-rust` (`frame-tools.exe`) is actively rendering a wallpaper.
+pub fn should_run_player_ext(live_active: bool, we_running: bool, ext_frame_playing: bool) -> bool {
+    live_active && !we_running && !ext_frame_playing
 }
 
 /// A picture was chosen as the wallpaper: it must not stay hidden behind a video.
@@ -184,6 +194,10 @@ mod tests {
         assert!(!should_run_player(false, false));
         assert!(!should_run_player(true, true));
         assert!(!should_run_player(false, true));
+        assert!(should_run_player_ext(true, false, false));
+        assert!(!should_run_player_ext(true, false, true));
+        assert!(!should_run_player_ext(true, true, false));
+        assert!(!should_run_player_ext(false, false, false));
     }
 
     #[test]

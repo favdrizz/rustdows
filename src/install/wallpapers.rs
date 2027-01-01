@@ -239,13 +239,28 @@ pub(crate) fn wp_install() -> Result<(), String> {
                 let mut live = fs::read_to_string(&live_file)
                     .map(|s| i18n::live_wallpaper::Live::parse(&s))
                     .unwrap_or_default();
-                live.set_video(None, &format!("catalog:{slug}"));
-                match write_atomic(&live_file, live.text().as_bytes()) {
+                let updated = if !live.active() {
+                    live.set_video(None, &format!("catalog:{slug}"));
+                    write_atomic(&live_file, live.text().as_bytes())
+                } else {
+                    Ok(())
+                };
+                match updated {
                     Ok(()) => {
-                        let cmd = format!("\"{}\" --player", player.display());
-                        soft("RustdowsWallpaper run key", run("reg", &["add", RUN_KEY, "/v", "RustdowsWallpaper", "/t", "REG_SZ", "/d", &cmd, "/f"]));
-                        if !i18n::launch::executable_args(&player, &["--player"]) {
-                            soft("rs-wallpaper launch", Err(format!("could not launch {}", player.display())));
+                        if let Some(parent) = live_file.parent() {
+                            let p_str = parent.display().to_string();
+                            let _ = run("icacls", &[&p_str, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"]);
+                        }
+                        if live_file.is_file() {
+                            let f_str = live_file.display().to_string();
+                            let _ = run("icacls", &[&f_str, "/grant", "*S-1-5-32-545:(M)", "/Q"]);
+                        }
+                        if !i18n::live_wallpaper::external_frame_rust_playing() {
+                            let cmd = format!("\"{}\" --player", player.display());
+                            soft("RustdowsWallpaper run key", run("reg", &["add", RUN_KEY, "/v", "RustdowsWallpaper", "/t", "REG_SZ", "/d", &cmd, "/f"]));
+                            if !i18n::launch::executable_args(&player, &["--player"]) {
+                                soft("rs-wallpaper launch", Err(format!("could not launch {}", player.display())));
+                            }
                         }
                     }
                     Err(e) => soft("wallpaper.txt", Err(e.to_string())),

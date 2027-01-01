@@ -16,9 +16,31 @@ pub(crate) fn volume_at(last: i32, x: i32, left: i32, len: i32) -> (i32, Option<
     (v, (v != last).then_some(v))
 }
 
+/// Track origin (`left`) and travel (`len`) for an Oxid glass capsule slider (`capsule_left..capsule_right`)
+/// whose round white knob has diameter `knob_d`.
+pub(crate) fn glass_track_span(capsule_left: i32, capsule_right: i32, knob_d: i32) -> (i32, i32) {
+    let r = knob_d / 2;
+    (capsule_left + r, (capsule_right - capsule_left - knob_d).max(1))
+}
+
+/// Center X coordinate of the Oxid glass slider's round white knob for `pct` (`0..=100`).
+#[cfg(test)]
+pub(crate) fn glass_knob_center_x(capsule_left: i32, capsule_right: i32, knob_d: i32, pct: i32) -> f32 {
+    let cw = (capsule_right - capsule_left) as f32;
+    let kd = knob_d as f32;
+    let frac = (pct.clamp(0, 100) as f32 / 100.0).clamp(0.0, 1.0);
+    capsule_left as f32 + kd * 0.5 + (cw - kd) * frac
+}
+
+/// Track origin (`left`) and travel (`len`) for the classic Quick Settings slider row,
+/// matching `fly::draw::track` (`rc.left + inset_px` to `rc.right - inset_px - pct_w_px`).
+pub(crate) fn classic_track_span(row_left: i32, row_right: i32, inset_px: i32, pct_w_px: i32) -> (i32, i32) {
+    (row_left + inset_px, (row_right - row_left - 2 * inset_px - pct_w_px).max(1))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{brightness_at, volume_at};
+    use super::{brightness_at, classic_track_span, glass_knob_center_x, glass_track_span, volume_at};
 
     #[test]
     fn a_brightness_drag_takes_effect_as_it_moves() {
@@ -38,5 +60,37 @@ mod tests {
         assert_eq!(volume_at(38, -20, 0, 100), (0, Some(0)));
         assert_eq!(volume_at(0, 500, 0, 100), (100, Some(100)));
         assert_eq!(volume_at(-1, 0, 0, 0), (0, Some(0)));
+    }
+
+    #[test]
+    fn glass_slider_knob_center_tracks_cursor_without_leading_across_dpi_scales() {
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let c_left = (52.0 * s) as i32;
+            let c_right = (394.0 * s) as i32;
+            let kd = (30.0 * s) as i32;
+            let (left, len) = glass_track_span(c_left, c_right, kd);
+            for x in c_left..=left {
+                let (pct, _) = volume_at(-1, x, left, len);
+                assert_eq!(pct, 0, "scale={s} x={x}");
+                assert!((glass_knob_center_x(c_left, c_right, kd, pct) - left as f32).abs() <= 0.5);
+            }
+            for x in (left + len)..=c_right {
+                let (pct, _) = volume_at(-1, x, left, len);
+                assert_eq!(pct, 100, "scale={s} x={x}");
+                assert!((glass_knob_center_x(c_left, c_right, kd, pct) - (left + len) as f32).abs() <= 0.5);
+            }
+            // Integer percent rounding contributes up to 0.5% of travel, and odd knob_d adds 0.5 px center rounding.
+            let tol = len as f32 * 0.005 + 0.5;
+            for x in left..=(left + len) {
+                let (pct, _) = volume_at(-1, x, left, len);
+                let knob_x = glass_knob_center_x(c_left, c_right, kd, pct);
+                assert!((knob_x - x as f32).abs() <= tol, "scale={s} x={x} pct={pct} knob_x={knob_x} tol={tol}");
+            }
+        }
+    }
+
+    #[test]
+    fn classic_slider_track_span_matches_drawn_track_insets() {
+        assert_eq!(classic_track_span(64, 296, 10, 46), (74, 166));
     }
 }

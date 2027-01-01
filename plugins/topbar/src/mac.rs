@@ -262,7 +262,11 @@ pub(crate) unsafe fn width_step(hwnd: HWND) {
     let (x, w) = bar_x_w();
     let pad = headroom();
     SetWindowPos(hwnd, null_mut(), x, bar_y() - pad, w, bar_h() + pad, SWP_NOZORDER | SWP_NOACTIVATE);
-    InvalidateRect(hwnd, null(), 0);
+    if IsWindowVisible(hwnd) != 0 {
+        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+    } else {
+        InvalidateRect(hwnd, null(), 0);
+    }
     corner_place(hwnd);
 }
 
@@ -478,6 +482,22 @@ unsafe fn seen_apps() {
     }
 }
 
+fn fg_overlaps_dock_glass(own_process: bool, class: &str, ex_style: u32, zoomed: bool, win: [i32; 4], frame: i32, dock: [i32; 4]) -> bool {
+    if own_process {
+        return false;
+    }
+    if matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustdowsClip" | "FrameRustWallpaperWindow_1" | "RustdowsLiveWallpaper") {
+        return false;
+    }
+    if class == "RustExplorer" && !zoomed {
+        return false;
+    }
+    if ex_style & WS_EX_APPWINDOW == 0 && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) != 0 {
+        return false;
+    }
+    win[3] - frame > dock[1] && win[1] < dock[3] && win[2] > dock[0] && win[0] < dock[2]
+}
+
 /// Once a second: when the window in front lies under the bar (or just left), the glass copies the screen again.
 /// A maximized window never does: the bar keeps its own strip.
 pub(crate) unsafe fn tick(hwnd: HWND) {
@@ -488,8 +508,9 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
         GetWindowRect(fg, &mut r);
         GetWindowRect(hwnd, &mut b);
         b.top += headroom();
+        let zoomed = IsZoomed(fg) != 0;
         // a maximized window hangs over its edges by its (invisible) frame: that part does not count
-        let frame = if IsZoomed(fg) != 0 {
+        let frame = if zoomed {
             let mut mi: MONITORINFO = zeroed();
             mi.cbSize = size_of::<MONITORINFO>() as u32;
             let mon_left = if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 { mi.rcMonitor.left } else { 0 };
@@ -497,7 +518,22 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
         } else {
             0
         };
-        over = r.bottom - frame > b.top && r.top < b.bottom && r.right > b.left && r.left < b.right;
+        let (mut own_pid, mut fg_pid) = (0u32, 0u32);
+        GetWindowThreadProcessId(hwnd, &mut own_pid);
+        GetWindowThreadProcessId(fg, &mut fg_pid);
+        let mut cls = [0u16; 64];
+        let cn = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
+        let class = String::from_utf16_lossy(&cls[..cn]);
+        let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        over = fg_overlaps_dock_glass(
+            fg_pid == own_pid,
+            &class,
+            ex_style,
+            zoomed,
+            [r.left, r.top, r.right, r.bottom],
+            frame,
+            [b.left, b.top, b.right, b.bottom],
+        );
         at = [r.left, r.top, r.right, r.bottom];
     }
     // "fill the screen" switched, or the list of exceptions changed: the strip comes or goes, the windows follow
@@ -517,7 +553,7 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
     // Avoid blind 2-second GPU screen captures when nothing behind the dock moved or changed focus.
     thread_local! { static LAST_FG: Cell<isize> = const { Cell::new(0) }; }
     let fg_changed = LAST_FG.replace(fg as isize) != fg as isize;
-    if moved_under || (over && fg_changed && HOT.get() == NONE && !fly::any_open()) {
+    if (moved_under || (over && fg_changed && HOT.get() == NONE && !fly::any_open())) && i18n::style::bar_opacity() > 0 {
         liquid::refresh(hwnd);
         InvalidateRect(hwnd, null(), 0);
     }
@@ -1282,7 +1318,7 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let cb = cell(l.clock.0, l.clock.1 - l.clock.0);
     wash(dc, cb, lit(CLOCK, hot == CLOCK || fly::is_open(fly::Kind::Cal) && !fly::month_only()), sc(8));
     SelectObject(dc, f_txt);
-    text(dc, &clock_line(), cb, ink, DT_CENTER);
+    rustdows_common::dwrite::draw_text_tabular(dc, &clock_line(), cb, ink, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 }
 
 /// The bar's corner radius for a bar `h` px tall (the roundness setting: nearly square .. capsule).
@@ -1442,7 +1478,23 @@ pub(crate) unsafe fn power_with_update(restart: bool) -> bool {
 
 #[cfg(test)]
 mod icon_mask_tests {
-    use super::{apply_legacy_mask, window_overlaps_dock};
+    use super::{apply_legacy_mask, fg_overlaps_dock_glass, window_overlaps_dock};
+
+    #[test]
+    fn fg_overlaps_dock_glass_ignores_desktop_own_popups_and_tool_overlays() {
+        const EX_NOACTIVATE: u32 = 0x0800_0000;
+        const EX_LAYERED: u32 = 0x0008_0000;
+        const EX_TOOLWINDOW: u32 = 0x0000_0080;
+        let dock = [300, 1033, 1620, 1076];
+        assert!(!fg_overlaps_dock_glass(true, "topbar_fly", 0, false, [800, 500, 1200, 1050], 0, dock));
+        assert!(!fg_overlaps_dock_glass(false, "Progman", 0x80, false, [0, 0, 1920, 1080], 0, dock));
+        assert!(!fg_overlaps_dock_glass(false, "WorkerW", 0, false, [0, 0, 1920, 1080], 0, dock));
+        assert!(!fg_overlaps_dock_glass(false, "RustExplorer", 0, false, [0, 0, 1920, 1080], 0, dock));
+        assert!(fg_overlaps_dock_glass(false, "RustExplorer", 0, true, [-8, -8, 1928, 1088], 8, dock));
+        assert!(!fg_overlaps_dock_glass(false, "CEF-OSC-WIDGET", EX_NOACTIVATE | EX_LAYERED | EX_TOOLWINDOW, false, [0, 0, 1920, 1080], 0, dock));
+        assert!(!fg_overlaps_dock_glass(false, "Chrome_WidgetWin_1", 0x0020_0100, true, [-8, -8, 1928, 1041], 8, dock));
+        assert!(fg_overlaps_dock_glass(false, "CASCADIA_HOSTING_WINDOW_CLASS", 0x0020_0100, false, [400, 200, 1400, 1060], 0, dock));
+    }
 
     #[test]
     fn app_under_dock_classifies_desktop_and_maximized_apps() {

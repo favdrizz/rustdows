@@ -378,18 +378,24 @@ pub(super) unsafe fn open(path: &[u16]) {
             return;
         }
     }
+    if p.to_lowercase().ends_with(".lnk") {
+        let exe = file_manager::link_path(path).filter(|t| direct_app(t)).unwrap_or_default();
+        if !exe.is_empty() && i18n::launch::new_instance(&exe, &lnk_args(path), &p) {
+            return;
+        }
+    }
     // A program is a path to Explorer, and Explorer is not the shell on a Rustdows machine: `explorer.exe wt.exe` only
     // opens a folder window, so the Win+X "Terminal" item showed the file manager and a task manager never started.
     if rustdows_common::launch::is_program(&p) {
         rustdows_common::launch::program(&p);
         return;
     }
-    // Everything else through explorer.exe: it hands paths, shortcuts, shell addresses and URIs to the shell with the
-    // desktop user's normal token. ShellExecuteW from here would inherit this bar's admin rights, and an elevated app
-    // cannot receive files dragged in from normal windows (UIPI), and PrtSc / Win+Shift+S (ms-screenclip:) do not work
-    // when started elevated. With an argument and no explorer shell running, explorer.exe hands the target to its COM
-    // host and does not become a shell or raise a taskbar.
-    if Command::new("explorer.exe").arg(&p).spawn().is_err() {
+    // Everything else through explorer.exe with the desktop user's normal token (de-elevated via launch::executable_args
+    // so elevated topbar never leaks admin rights or split-admin %APPDATA% into child apps).
+    let explorer = rustdows_common::launch::system_program("explorer.exe");
+    if !rustdows_common::launch::executable_args(std::path::Path::new(&explorer), &[&p])
+        && Command::new(&explorer).arg(&p).spawn().is_err()
+    {
         ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
     }
 }

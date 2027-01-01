@@ -197,6 +197,12 @@ pub(super) unsafe fn text_size(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
     rustdows_common::dwrite::measure_text(dc, s, 0, DT_SINGLELINE | DT_NOPREFIX)
 }
 
+/// Width and height of `s` using OpenType tabular figures (`tnum`) so clock digits keep constant width.
+pub(super) unsafe fn text_size_tabular(dc: HDC, f: HFONT, s: &str) -> (i32, i32) {
+    SelectObject(dc, f);
+    rustdows_common::dwrite::measure_text_tabular(dc, s, 0, DT_SINGLELINE | DT_NOPREFIX)
+}
+
 /// The clock cell: the wider of the time and the date in the bar's own fonts (the ones it paints them with), with the
 /// same air on both sides, so a narrow clock ("9:05") and a wide date sit the same in it.
 pub(super) fn clock_w() -> i32 {
@@ -209,7 +215,7 @@ pub(super) fn clock_width_for(dock: bool) -> i32 {
         let [f_txt, f_small, _, f_bold] = bar_fonts();
         let dc = CreateCompatibleDC(null_mut());
         if dock {
-            let w = text_size(dc, f_txt, &mac::clock_line()).0 + 2 * sc(10);
+            let w = text_size_tabular(dc, f_txt, &mac::clock_line()).0 + 2 * sc(10);
             DeleteDC(dc);
             return w;
         }

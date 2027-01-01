@@ -43,7 +43,36 @@ pub(super) unsafe fn fullscreen_now(bar: HWND) -> bool {
 }
 
 fn quns_is_fullscreen(state: i32) -> bool {
-    matches!(state, 2..=4) // QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
+    matches!(state, 3..=4) // QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE (QUNS_BUSY fires falsely under rs-shell + overlays)
+}
+
+pub(super) fn is_fullscreen_ignored_window(class: &str, file: &str, ex_style: u32) -> bool {
+    if matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "RustExplorer"
+            | "RustdowsClip"
+            | "RustdowsBarSettings"
+            | "FrameRustWallpaperWindow_1"
+            | "RustdowsLiveWallpaper"
+    ) {
+        return true;
+    }
+    let capture = !file.is_empty()
+        && (file.starts_with("sniplite")
+            || [
+                "snippingtool.exe", "screenclippinghost.exe", "snipaste.exe", "pixpin.exe", "fscapture.exe",
+                "greenshot.exe", "sharex.exe", "screentogif.exe", "flameshot.exe", "winshuncapture.exe",
+                "picpick.exe",
+            ]
+            .contains(&file));
+    let overlay = ex_style & WS_EX_APPWINDOW == 0
+        && (ex_style & WS_EX_NOACTIVATE != 0
+            || (ex_style & WS_EX_TOPMOST != 0 && ex_style & (WS_EX_TOOLWINDOW | WS_EX_LAYERED) != 0));
+    capture || overlay
 }
 
 /// True when Windows reports a fullscreen game, video, or presentation via `SHQueryUserNotificationState`.
@@ -116,32 +145,20 @@ pub(super) unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     }
     let mut cls = [0u16; 64];
     let n = GetClassNameW(fg, cls.as_mut_ptr(), 64).max(0) as usize;
-    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustExplorer" | "RustdowsClip" | "RustdowsBarSettings") {
-        return None; // the desktop itself is full size (rs-shell's desktop is a rust-explorer window; a file manager is never "fullscreen")
+    let cls_str = String::from_utf16_lossy(&cls[..n]);
+    let exs = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+    if is_fullscreen_ignored_window(&cls_str, "", exs) {
+        return None; // desktop/wallpaper hosts, file manager, non-activating overlays are never "fullscreen"
     }
     // a maximized window that fills the screen under the macOS dock is an app, not a game: the dock decides for itself.
     // Not one that dropped its whole frame, though: that is a browser's video or a player gone full screen
     let style = GetWindowLongW(fg, GWL_STYLE) as u32;
     let zoomed = IsZoomed(fg) != 0;
     let fs = window_covers_monitor(fg, m, style, zoomed) && !(zoomed && mac_dock() && mac::floats() && !bare(style));
-    // Screen-capture tools keep their own full-screen overlay (topmost, borderless, usually a tool window) up while
-    // the selection is made: the bar sliding away under it flickered (#224) and, for overlays held for the whole
-    // capture, the bar sat the capture out and only came back ~1.5 s after it. Keep the bar in place for them.
-    // Known exes first (portable builds rename the exe, so Sniplite is matched by its file-name prefix), then any
-    // borderless topmost tool/layered window: a fullscreen game or video is neither while covering the screen.
+    // Screen-capture tools keep their own full-screen overlay up while the selection is made: keep the bar in place for them.
     let exe = if fs { exe_of(fg).to_lowercase() } else { String::new() };
     let file = exe.rsplit('\\').next().unwrap_or("");
-    let capture = file.starts_with("sniplite")
-        || [
-            "snippingtool.exe", "screenclippinghost.exe", "snipaste.exe", "pixpin.exe", "fscapture.exe",
-            "greenshot.exe", "sharex.exe", "screentogif.exe", "flameshot.exe", "winshuncapture.exe",
-            "picpick.exe",
-        ].contains(&file);
-    let exs = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
-    let overlay = exs & WS_EX_TOPMOST != 0
-        && exs & WS_EX_APPWINDOW == 0
-        && exs & (WS_EX_TOOLWINDOW | WS_EX_LAYERED) != 0;
-    if capture || overlay {
+    if fs && is_fullscreen_ignored_window(&cls_str, file, exs) {
         return None;
     }
     if fs {
@@ -414,7 +431,7 @@ pub(super) unsafe fn keep_in_place(hwnd: HWND) {
     let wrong_height = if vert() { r.bottom - r.top != crate::barmon::height() } else { r.bottom - r.top != bar_h() + mac::headroom() };
     let wrong_width = !vert() && r.right - r.left != bar_x_w().1;
     if !FULLSCREEN.load(Relaxed) && (wrong_height || wrong_width) {
-        if !wrong_height && wrong_width && IsWindowVisible(hwnd) != 0 {
+        if !wrong_height && wrong_width && (IsWindowVisible(hwnd) != 0 || DESK_HIDE.load(Relaxed)) {
             resize_bar_only(hwnd);
         } else {
             place(hwnd);
@@ -438,16 +455,31 @@ pub(super) unsafe fn keep_in_place(hwnd: HWND) {
 
 #[cfg(test)]
 mod quns_tests {
-    use super::quns_is_fullscreen;
+    use super::{is_fullscreen_ignored_window, quns_is_fullscreen};
 
     #[test]
     fn matches_fullscreen_and_presentation_states() {
         assert!(!quns_is_fullscreen(1)); // QUNS_NOT_PRESENT
-        assert!(quns_is_fullscreen(2));  // QUNS_BUSY
+        assert!(!quns_is_fullscreen(2)); // QUNS_BUSY (falsely reported under rs-shell + overlays)
         assert!(quns_is_fullscreen(3));  // QUNS_RUNNING_D3D_FULL_SCREEN
         assert!(quns_is_fullscreen(4));  // QUNS_PRESENTATION_MODE
         assert!(!quns_is_fullscreen(5)); // QUNS_ACCEPTS_NOTIFICATIONS
         assert!(!quns_is_fullscreen(6)); // QUNS_QUIET_TIME
         assert!(!quns_is_fullscreen(7)); // QUNS_APP
+    }
+
+    #[test]
+    fn ignores_wallpaper_hosts_and_noactivate_overlays_in_fg_covers() {
+        const EX_TOPMOST: u32 = 0x0000_0008;
+        const EX_TOOLWINDOW: u32 = 0x0000_0080;
+        const EX_APPWINDOW: u32 = 0x0004_0000;
+        const EX_LAYERED: u32 = 0x0008_0000;
+        const EX_NOACTIVATE: u32 = 0x0800_0000;
+        assert!(is_fullscreen_ignored_window("FrameRustWallpaperWindow_1", "frame-tools.exe", 0));
+        assert!(is_fullscreen_ignored_window("RustdowsLiveWallpaper", "rs-wallpaper.exe", 0));
+        assert!(is_fullscreen_ignored_window("CEF-OSC-WIDGET", "nvidia overlay.exe", EX_NOACTIVATE | EX_TOOLWINDOW | EX_LAYERED));
+        assert!(is_fullscreen_ignored_window("OverlayClass", "app.exe", EX_TOPMOST | EX_TOOLWINDOW));
+        assert!(!is_fullscreen_ignored_window("UnityWndClass", "game.exe", 0));
+        assert!(!is_fullscreen_ignored_window("UnrealWindow", "game.exe", EX_APPWINDOW));
     }
 }

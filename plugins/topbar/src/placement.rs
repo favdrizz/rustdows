@@ -93,7 +93,11 @@ pub(super) unsafe fn resize_bar_only(hwnd: HWND) {
     let (x, w) = bar_x_w();
     let pad = mac::headroom();
     SetWindowPos(hwnd, HWND_TOPMOST, x, bar_y() - pad, w, bar_h() + pad, SWP_NOACTIVATE | SWP_NOZORDER);
-    InvalidateRect(hwnd, null(), 0);
+    if mac_glass_mode() && IsWindowVisible(hwnd) != 0 {
+        RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+    } else {
+        InvalidateRect(hwnd, null(), 0);
+    }
     if mac_dock() {
         mac::corner_place(hwnd);
     }

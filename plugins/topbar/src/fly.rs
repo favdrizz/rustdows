@@ -510,9 +510,9 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             }
             let mut y = sl_top();
             if glass {
-                // a slider is a capsule 30 high from QM + 38 to the right margin; its knob's centre runs from 15 inside
-                // one end to 15 inside the other, and slide() reads a row 8 inside its rectangle: so 7 in at each end
-                let row = |y: i32| r(QM + 38 + 7, y, w - QM - 7, y + 40);
+                // a slider is a capsule 30 high from QM + 38 to the right margin; its knob's centre runs from
+                // kd / 2 inside one end to kd / 2 inside the other (handled by `slider::glass_track_span`)
+                let row = |y: i32| r(QM + 38, y, w - QM, y + 40);
                 if BRIGHT.get() >= 0 {
                     v.push((row(y), Act::BrightSlide));
                     y += 44;
@@ -1555,7 +1555,11 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
 // ---------- actions ----------
 
 unsafe fn slide(a: Act, x: i32, rect: RECT) -> bool {
-    let (left, len) = (rect.left + sc(8), rect.right - rect.left - sc(16 + SL_PCT_W));
+    let (left, len) = if crate::mac() {
+        crate::slider::glass_track_span(rect.left, rect.right, sc(30))
+    } else {
+        crate::slider::classic_track_span(rect.left, rect.right, sc(10), sc(SL_PCT_W))
+    };
     if a == Act::VolSlide {
         let (_, write) = crate::slider::volume_at(VOL.get().0, x, left, len);
         if let Some(v) = write {

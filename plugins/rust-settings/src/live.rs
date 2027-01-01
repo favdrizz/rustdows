@@ -368,7 +368,7 @@ pub fn chosen(live: &Live, path: &str) -> bool {
         }
     }
     if let Some(slug) = catalog_slug(path) {
-        if ext_frame_running() && frame_active_slug() == Some(slug) {
+        if rustdows_common::live_wallpaper::external_frame_rust_playing() && frame_active_slug() == Some(slug) {
             return true;
         }
     }
@@ -395,7 +395,7 @@ pub fn shown(live: &Live) -> Option<(Option<PathBuf>, Option<std::time::SystemTi
         let preview = ["preview.bmp", "preview.jpg", "preview.gif", "preview.png"].iter().map(|n| dir.join(n)).find(|p| p.is_file()).or_else(|| Some(p.into()));
         return Some((preview, None));
     }
-    if ext_frame_running() {
+    if rustdows_common::live_wallpaper::external_frame_rust_playing() {
         if let Some(slug) = frame_active_slug() {
             return Some((rustdows_common::frame_catalog::ensure_preview_bmp(slug), None));
         }

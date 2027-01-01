@@ -663,6 +663,44 @@ pub unsafe fn draw_text_batch(
     })
 }
 
+/// Measures `text` with OpenType tabular figures (`tnum`) enabled so clock and counter digits keep
+/// constant width across updates. Falls back to `measure_text` if DirectWrite layout creation fails.
+///
+/// # Safety
+/// `dc` must be a valid Win32 device context for the duration of the call.
+pub unsafe fn measure_text_tabular(dc: HDC, text: &str, max_w: i32, flags: u32) -> (i32, i32) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let parsed = parse_flags(flags);
+    let measured = unsafe { active_font(dc) }.and_then(|spec| {
+        let key = FormatKey::new(spec, parsed);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let mw = if max_w > 0 && parsed.word_break { max_w as f32 } else { 100_000.0 };
+        with_engine(|slot| {
+            let eng = slot.as_mut()?;
+            let fmt = unsafe { eng.format(key) }?.clone();
+            let layout = unsafe { eng.dw.CreateTextLayout(&utf16, &fmt, mw, 100_000.0) }.ok()?;
+            if let Ok(typo) = unsafe { eng.dw.CreateTypography() } {
+                let feat = DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 };
+                if unsafe { typo.AddFontFeature(feat) }.is_ok() {
+                    let range = DWRITE_TEXT_RANGE { startPosition: 0, length: utf16.len() as u32 };
+                    let _ = unsafe { layout.SetTypography(&typo, range) };
+                }
+            }
+            let mut m = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut m) }.ok()?;
+            Some((m.widthIncludingTrailingWhitespace.ceil() as i32, m.height.ceil() as i32))
+        })
+    });
+
+    if let Some(sz) = measured {
+        return sz;
+    }
+
+    unsafe { measure_text(dc, text, max_w, flags) }
+}
+
 /// Measures `text` using the `HFONT` currently selected in `dc` via DirectWrite `IDWriteTextLayout`.
 /// Pass `max_w > 0` with `DT_WORDBREAK` for wrapped height measurement, or `0` for single-line width.
 ///
@@ -782,6 +820,26 @@ mod tests {
             SelectObject(dc, old_bmp);
             DeleteObject(font);
             DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn tabular_measurement_keeps_clock_digit_widths_constant() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, SelectObject,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            let font = CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            let old_f = SelectObject(dc, font);
+            let w_narrow = measure_text_tabular(dc, "11:11  \u{2022}  Cum 1", 0, FLAG_SINGLELINE).0;
+            let w_wide = measure_text_tabular(dc, "08:48  \u{2022}  Cum 1", 0, FLAG_SINGLELINE).0;
+            assert_eq!(w_narrow, w_wide, "tabular clock widths differed: {w_narrow} vs {w_wide}");
+            SelectObject(dc, old_f);
+            DeleteObject(font);
             DeleteDC(dc);
         }
     }

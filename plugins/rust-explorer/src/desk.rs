@@ -576,10 +576,35 @@ unsafe fn detect_external_behind(rs_desktop: HWND, mons: &[RECT]) -> (bool, Vec<
     (ctx.found, ctx.cutouts, ctx.screens)
 }
 
+/// Keeps empty Explorer `"Program Manager"` `Progman` stubs below `rs-desktop` so external wallpaper
+/// engines calling `FindWindowW("Progman", null)` always attach to `rs-desktop`.
+unsafe fn sink_empty_progman_stubs(rs_desktop: HWND) {
+    let mut cur = GetWindow(rs_desktop, GW_HWNDPREV);
+    while !cur.is_null() {
+        let prev = GetWindow(cur, GW_HWNDPREV);
+        if cur != rs_desktop {
+            let mut cls_buf = [0u16; 32];
+            let cn = GetClassNameW(cur, cls_buf.as_mut_ptr(), cls_buf.len() as i32).max(0) as usize;
+            if String::from_utf16_lossy(&cls_buf[..cn]).eq_ignore_ascii_case("Progman") {
+                let mut txt_buf = [0u16; 64];
+                let tn = GetWindowTextW(cur, txt_buf.as_mut_ptr(), txt_buf.len() as i32).max(0) as usize;
+                let txt = String::from_utf16_lossy(&txt_buf[..tn]);
+                if txt.eq_ignore_ascii_case("Program Manager")
+                    && FindWindowExW(cur, ptr::null_mut(), w("SHELLDLL_DefView").as_ptr(), ptr::null()).is_null()
+                {
+                    SetWindowPos(cur, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+                }
+            }
+        }
+        cur = prev;
+    }
+}
+
 /// Checks for visible live wallpaper windows parented directly inside `rs-desktop` (e.g. `frame-rust`,
 /// modern Win11 wallpaper hosts), inside any child `WorkerW` (classic Wallpaper Engine / Lively), or behind
 /// `rs-desktop` in external `Progman`/`WorkerW`, toggling transparent live-alpha icon compositing automatically.
 pub unsafe fn check_live(h: HWND, list: HWND) {
+    sink_empty_progman_stubs(h);
     let (vx, vy, ..) = virt();
     let mons = super::wall::monitors(vx, vy);
     let (mut live, mut cutouts, mut screens) = (false, vec![], vec![]);

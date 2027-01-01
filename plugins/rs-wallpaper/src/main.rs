@@ -172,16 +172,17 @@ struct HostCandidate {
     classic_worker: usize,
 }
 
-/// Pure host selector: prefers visible `rs-desktop`'s child `WorkerW`, skips empty `Progman` stubs,
-/// handles Win11 24H2+ Raised Desktop (`Progman` + `insert_after: SHELLDLL_DefView`), classic sibling
-/// `WorkerW`, and child `WorkerW` fallback.
+/// Pure host selector: prefers visible `rs-desktop` first, then other visible `Progman` windows,
+/// skipping empty stubs. Embeds behind `SHELLDLL_DefView` whenever `Progman` owns it directly
+/// (both `rs-desktop` and Win11 24H2+/26H2 regardless of `WS_EX_NOREDIRECTIONBITMAP`), falling back
+/// to classic sibling `WorkerW` or child `WorkerW`.
 fn pick_host_candidate(cands: &[HostCandidate]) -> Option<EmbedTarget> {
     let target_from = |c: &HostCandidate| -> Option<EmbedTarget> {
+        if c.child_defview != 0 {
+            return Some(EmbedTarget { parent: c.progman as HWND, insert_after: Some(c.child_defview as HWND) });
+        }
         if c.is_rs_desktop && c.child_worker != 0 {
             return Some(EmbedTarget { parent: c.child_worker as HWND, insert_after: None });
-        }
-        if c.child_defview != 0 && (c.ex_noredir || (c.child_worker != 0 && c.classic_worker == 0)) {
-            return Some(EmbedTarget { parent: c.progman as HWND, insert_after: Some(c.child_defview as HWND) });
         }
         if c.classic_worker != 0 {
             return Some(EmbedTarget { parent: c.classic_worker as HWND, insert_after: None });
@@ -189,10 +190,10 @@ fn pick_host_candidate(cands: &[HostCandidate]) -> Option<EmbedTarget> {
         if c.child_worker != 0 {
             return Some(EmbedTarget { parent: c.child_worker as HWND, insert_after: None });
         }
-        (c.child_defview != 0).then_some(EmbedTarget { parent: c.progman as HWND, insert_after: Some(c.child_defview as HWND) })
+        None
     };
 
-    if let Some(c) = cands.iter().find(|c| c.visible && c.is_rs_desktop && c.child_worker != 0) {
+    if let Some(c) = cands.iter().find(|c| c.visible && c.is_rs_desktop && (c.child_defview != 0 || c.child_worker != 0)) {
         return target_from(c);
     }
     if let Some(t) = cands.iter().filter(|c| c.visible).find_map(target_from) {
@@ -227,17 +228,26 @@ fn host(send_spawn: bool) -> Option<EmbedTarget> {
         }
         unsafe extern "system" fn find_classic(w: HWND, out: LPARAM) -> i32 {
             unsafe {
-                if window_text_string(w).eq_ignore_ascii_case("rs-desktop") {
+                // Only classic sibling WorkerW hosting SHELLDLL_DefView counts (never Progman or tiny utility WorkerWs).
+                if !window_class_is(w, "WorkerW") || window_text_string(w).eq_ignore_ascii_case("rs-desktop") {
                     return 1;
                 }
                 let view = wide("SHELLDLL_DefView");
                 if FindWindowExW(w, null_mut(), view.as_ptr(), null()).is_null() {
                     return 1;
                 }
-                let worker = FindWindowExW(null_mut(), w, wide("WorkerW").as_ptr(), null());
-                if !worker.is_null() {
-                    *(out as *mut HWND) = worker;
-                    return 0;
+                let worker_cls = wide("WorkerW");
+                let mut cur = w;
+                loop {
+                    cur = FindWindowExW(null_mut(), cur, worker_cls.as_ptr(), null());
+                    if cur.is_null() {
+                        break;
+                    }
+                    let mut rc: RECT = std::mem::zeroed();
+                    if GetWindowRect(cur, &mut rc) != 0 && (rc.right - rc.left) >= 320 && (rc.bottom - rc.top) >= 240 {
+                        *(out as *mut HWND) = cur;
+                        return 0;
+                    }
                 }
                 1
             }
@@ -253,7 +263,8 @@ fn host(send_spawn: bool) -> Option<EmbedTarget> {
         for p in progmans {
             let is_rs_desktop = window_text_string(p).eq_ignore_ascii_case("rs-desktop");
             let visible = IsWindowVisible(p) != 0;
-            if send_spawn && !is_rs_desktop {
+            if send_spawn {
+                // Also wake rs-desktop so it spawns WorkerW and runs its check_live compositor timer.
                 SendMessageTimeoutW(p, 0x052C, 0xD, 1, SMTO_ABORTIFHUNG, 1000, null_mut());
                 SendMessageTimeoutW(p, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, null_mut());
             }
@@ -261,7 +272,7 @@ fn host(send_spawn: bool) -> Option<EmbedTarget> {
             let child_defview = FindWindowExW(p, null_mut(), defview_cls.as_ptr(), null());
             let child_worker = FindWindowExW(p, null_mut(), worker_cls.as_ptr(), null());
             let mut classic: HWND = null_mut();
-            if !is_rs_desktop && (!ex_noredir || child_defview.is_null()) {
+            if !is_rs_desktop && child_defview.is_null() {
                 EnumWindows(Some(find_classic), &mut classic as *mut _ as LPARAM);
             }
             cands.push(HostCandidate {
@@ -358,7 +369,7 @@ impl Surface {
                 surface_ex_style(is_scene),
                 class.as_ptr(),
                 null(),
-                WS_CHILD | WS_VISIBLE,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 at.x,
                 at.y,
                 w,
@@ -510,6 +521,26 @@ fn modified() -> Option<SystemTime> {
 fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> (bool, Vec<HWND>) {
     let want: Vec<(Display, String)> = displays().into_iter().filter_map(|d| live.video_for(&d.key).map(|v| (d.clone(), v.to_string()))).collect();
     let probe = host(false);
+    let mut changed = false;
+    let mut fresh_scenes = Vec::new();
+    // Hot-swap animated scenes in place to avoid DestroyWindow/CreateWindowExW flicker and VSync gaps.
+    for s in surfaces.iter_mut() {
+        if (unsafe { IsWindow(s.hwnd) == 0 }) || probe.is_some_and(|t| s.parent != t.parent) {
+            continue;
+        }
+        if let Some((_, new_video)) = want.iter().find(|(d, _)| *d == s.display) {
+            if *new_video != s.video
+                && matches!(s.kind, Kind::Scene(_))
+                && let Some(new_id) = scenes::parse_scene_id(new_video)
+            {
+                let (l, t, r, b) = s.display.rect;
+                s.video = new_video.clone();
+                s.kind = Kind::Scene(scenes::SceneState::new(new_id, r - l, b - t));
+                changed = true;
+                fresh_scenes.push(s.hwnd);
+            }
+        }
+    }
     let before = surfaces.len();
     surfaces.retain(|s| {
         (unsafe { IsWindow(s.hwnd) != 0 })
@@ -527,13 +558,13 @@ fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> (bool, Vec<HWND>) {
             }
         }
     }
-    let mut changed = surfaces.len() != before;
+    changed |= surfaces.len() != before;
     let missing: Vec<_> = want.into_iter().filter(|(d, _)| !surfaces.iter().any(|s| s.display == *d)).collect();
-    let mut fresh_scenes = Vec::new();
     if missing.is_empty() {
         return (changed, fresh_scenes);
     }
     let Some(target) = host(true).or(probe) else { return (changed, fresh_scenes) };
+    let mut created_any = false;
     for (d, v) in missing {
         match Surface::new(target, d, v) {
             Ok(s) => {
@@ -542,9 +573,13 @@ fn sync(surfaces: &mut Vec<Surface>, live: &Live) -> (bool, Vec<HWND>) {
                 }
                 surfaces.push(s);
                 changed = true;
+                created_any = true;
             }
             Err(e) => eprintln!("player: {e}"),
         }
+    }
+    if created_any && unsafe { window_text_string(target.parent).eq_ignore_ascii_case("rs-desktop") } {
+        unsafe { SendMessageTimeoutW(target.parent, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 200, null_mut()) };
     }
     (changed, fresh_scenes)
 }
@@ -568,7 +603,12 @@ fn poll_player(force_reload: bool) {
         }
         (s.0.clone(), s.2)
     });
-    if !live_wallpaper::should_run_player(live.active(), live_wallpaper::wallpaper_engine_running()) {
+    if live_wallpaper::external_frame_rust_playing() {
+        live_wallpaper::off();
+        unsafe { PostQuitMessage(0) };
+        return;
+    }
+    if !live_wallpaper::should_run_player_ext(live.active(), live_wallpaper::wallpaper_engine_running(), false) {
         unsafe { PostQuitMessage(0) };
         return;
     }
@@ -631,7 +671,11 @@ fn run_player() -> windows_core::Result<()> {
             return Ok(());
         }
         let (live, stamp) = (Live::load(), modified());
-        if !live_wallpaper::should_run_player(live.active(), live_wallpaper::wallpaper_engine_running()) {
+        if !live_wallpaper::should_run_player_ext(
+            live.active(),
+            live_wallpaper::wallpaper_engine_running(),
+            live_wallpaper::external_frame_rust_playing(),
+        ) {
             return Ok(());
         }
         PLAYER_STATE.with(|st| *st.borrow_mut() = (live, stamp, null_mut()));
@@ -659,6 +703,7 @@ fn run_player() -> windows_core::Result<()> {
         RegisterClassW(&cwc);
         let ctl_hwnd = CreateWindowExW(0, ctl_class.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), hinst, null());
         if !ctl_hwnd.is_null() {
+            let _ = ChangeWindowMessageFilterEx(ctl_hwnd, live_wallpaper::WM_PLAYER_RELOAD, MSGFLT_ALLOW, null_mut());
             SetTimer(ctl_hwnd, TIMER_POLL, POLL_MS, None);
         }
 
@@ -714,6 +759,7 @@ mod tests {
     #[test]
     fn cli_mode_routes_player_ui_and_legacy_autostart() {
         assert_eq!(resolve_run_mode(&["--ui".into()], true, true), RunMode::Ui);
+        assert_eq!(resolve_run_mode(&["--ui".into(), "--unelevated".into()], true, true), RunMode::Ui);
         assert_eq!(resolve_run_mode(&["--player".into()], false, false), RunMode::Player);
         assert_eq!(resolve_run_mode(&[], true, false), RunMode::Player);
         assert_eq!(resolve_run_mode(&[], true, true), RunMode::Player);
@@ -731,40 +777,49 @@ mod tests {
             child_worker: 0,
             classic_worker: 0,
         };
+        // rs-desktop owning SHELLDLL_DefView embeds directly behind DefView (above child WorkerW static bg).
         let rs_desktop = HostCandidate {
             progman: 0x303A4,
             is_rs_desktop: true,
             visible: true,
             ex_noredir: false,
-            child_defview: 0x101,
+            child_defview: 0x40138,
             child_worker: 0x2020C,
             classic_worker: 0x999,
         };
         assert_eq!(
             pick_host_candidate(&[empty, rs_desktop]),
+            Some(EmbedTarget { parent: 0x303A4 as HWND, insert_after: Some(0x40138 as HWND) }),
+        );
+        // rs-desktop without SHELLDLL_DefView falls back to child WorkerW.
+        let rs_desktop_no_defview = HostCandidate { child_defview: 0, ..rs_desktop };
+        assert_eq!(
+            pick_host_candidate(&[empty, rs_desktop_no_defview]),
             Some(EmbedTarget { parent: 0x2020C as HWND, insert_after: None }),
         );
 
-        let win11_24h2 = HostCandidate {
-            progman: 0x5000,
-            is_rs_desktop: false,
-            visible: true,
-            ex_noredir: true,
-            child_defview: 0x6000,
-            child_worker: 0,
-            classic_worker: 0x7000,
-        };
-        assert_eq!(
-            pick_host_candidate(&[empty, win11_24h2]),
-            Some(EmbedTarget { parent: 0x5000 as HWND, insert_after: Some(0x6000 as HWND) }),
-        );
-
-        let win10_classic = HostCandidate {
+        // Win11 24H2+/26H2 Progman owning SHELLDLL_DefView (even with ex_noredir=false & stray utility WorkerW).
+        let win11_raised_no_flag = HostCandidate {
             progman: 0x5000,
             is_rs_desktop: false,
             visible: true,
             ex_noredir: false,
             child_defview: 0x6000,
+            child_worker: 0x6100,
+            classic_worker: 0x7000,
+        };
+        assert_eq!(
+            pick_host_candidate(&[empty, win11_raised_no_flag]),
+            Some(EmbedTarget { parent: 0x5000 as HWND, insert_after: Some(0x6000 as HWND) }),
+        );
+
+        // Classic Win10/23H2 (SHELLDLL_DefView reparented onto sibling WorkerW).
+        let win10_classic = HostCandidate {
+            progman: 0x5000,
+            is_rs_desktop: false,
+            visible: true,
+            ex_noredir: false,
+            child_defview: 0,
             child_worker: 0,
             classic_worker: 0x7000,
         };

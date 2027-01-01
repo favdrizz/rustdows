@@ -309,6 +309,17 @@ impl UiState {
             .into();
             return;
         }
+        // Explicitly selecting a Rustdows scene/video hands control back from external frame-rust.
+        if !rustdows_common::proc::pids("frame-tools.exe").is_empty()
+            || !rustdows_common::proc::pids("frame-rust.exe").is_empty()
+        {
+            if let (Some(fr), Some(ad)) = (
+                frame_catalog::find_frame_rust_exe_for_user(None),
+                std::env::var_os("APPDATA").map(PathBuf::from),
+            ) {
+                frame_catalog::deactivate_frame_rust(&fr, &ad);
+            }
+        }
         self.live.set_video(None, value);
         match self.live.save() {
             Ok(()) => {
@@ -713,6 +724,15 @@ unsafe extern "system" fn ui_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 pub fn run_ui() -> windows_core::Result<()> {
+    if (unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0)
+        && !std::env::args().any(|a| a.eq_ignore_ascii_case("--unelevated"))
+    {
+        if let Ok(me) = std::env::current_exe()
+            && executable_args(&me, &["--ui", "--unelevated"])
+        {
+            return Ok(());
+        }
+    }
     unsafe {
         let mutex_name = wide(r"Local\RustdowsWallpaperUI");
         CreateMutexW(null(), 0, mutex_name.as_ptr());

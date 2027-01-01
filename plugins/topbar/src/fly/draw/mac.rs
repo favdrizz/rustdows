@@ -103,7 +103,7 @@ pub(super) unsafe fn mac_quick(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> boo
         }
         SelectObject(dc, f_glyph);
         text(dc, glyph, b, ink, DT_CENTER);
-        let c = r(QM + 38, y + 5, w - QM, y + 35);
+        let c = RECT { left: sc(QM + 38), top: sc(y + 5), right: sc(w - QM), bottom: sc(y + 5) + sc(30) };
         let (cw, kd) = ((c.right - c.left) as f32, (c.bottom - c.top) as f32);
         wash(dc, c, 0.12, (kd / 2.0) as i32);
         let end = kd + (cw - kd) * frac.clamp(0.0, 1.0);

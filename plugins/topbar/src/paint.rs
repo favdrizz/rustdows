@@ -863,7 +863,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let expected_h = bar_h() + if glass_dock { mac::headroom() } else { 0 };
     if glass_dock != has_liquid || (fluent && ex_layered) || (!vert() && h != expected_h) {
         // Never paint or UpdateLayeredWindow across a stale layer mode or height (e.g. win7 -> oxid transition).
-        SetTimer(hwnd, 45, 1, None);
+        SetTimer(hwnd, CHROME_SYNC_TIMER, 1, None);
         EndPaint(hwnd, &ps);
         return;
     }
@@ -909,7 +909,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             false
         }
     };
-    let _pm = rustdows_common::dwrite::premultiplied_scope(fluent || (!glass_dock && alpha < 255));
+    let _pm = rustdows_common::dwrite::premultiplied_scope(fluent || alpha < 255);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);

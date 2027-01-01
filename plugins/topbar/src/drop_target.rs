@@ -63,15 +63,18 @@ const BRING_REST_MS: u32 = 30;
 /// still, because DragOver only answers while it moves.
 const DRAG_TICK_MS: u32 = 30;
 
+/// Timer ID on the main bar fired after `BRING_REST_MS` of hovering a file drag over an app button.
+pub(crate) const DROP_REST_TIMER: usize = 49;
+
 /// The drag resting on an app button brings that app forward (#265). Armed here, off the drop target's own
 /// DragOver, which answers at once: the 1 s poll behind drag_hover() answered 1-2 s late, which read as the bar
-/// taking forever to open the app while a file was in the air. Timer 45 fires `bring_rest` on the bar.
+/// taking forever to open the app while a file was in the air. `DROP_REST_TIMER` fires `bring_rest` on the bar.
 unsafe fn rest_bring(bar: HWND, h: i32) {
     if DRAG_HIT.replace(h) != h {
         if h >= 1 {
-            SetTimer(bar.0, 45, BRING_REST_MS, None); // SetTimer resets a pending rest: the count starts at the newest button
+            SetTimer(bar.0, DROP_REST_TIMER, BRING_REST_MS, None); // SetTimer resets a pending rest: the count starts at the newest button
         } else {
-            KillTimer(bar.0, 45); // empty space, Start, the tray: no window of theirs to bring up
+            KillTimer(bar.0, DROP_REST_TIMER); // empty space, Start, the tray: no window of theirs to bring up
         }
     }
 }

@@ -254,6 +254,7 @@ const WIN_EMOJI: u32 = WM_APP + 23; // not 22: that is START_CHANGED // posted b
 const EXPLORER_GONE: u32 = WM_APP + 24; // posted by watch_explorer: the process of explorer's taskbar ended
 const CLOSE_HOST: u32 = WM_APP + 27; // sent by close_bar: wp 0 = release host for Explorer, 1 = restore after rollback
 const HOST_TIMER: usize = 45; // tray host gone with explorer: is the new explorer the shell yet (host_back)
+pub(crate) const CHROME_SYNC_TIMER: usize = 48; // deferred chrome/layer mode sync requested from paint()
 static OPEN_REC_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const SNIP: u32 = WM_APP + 13; // posted by the keyboard hook: PrtSc / Win+Shift+S with no explorer to handle them
 static EXPLORER_UP: AtomicBool = AtomicBool::new(true); // explorer's taskbar exists (it handles PrtSc itself then); refreshed by the bar
@@ -1126,16 +1127,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 41 => mac::width_step(hwnd),
-        WM_TIMER if wp == 45 => {
-            KillTimer(hwnd, 45);
+        WM_TIMER if wp == CHROME_SYNC_TIMER => {
+            KillTimer(hwnd, CHROME_SYNC_TIMER);
             if !sync_style_if_changed() {
                 relook(true);
             }
         }
         WM_TIMER if wp == 43 => {
             KillTimer(hwnd, 43);
-            liquid::refresh(hwnd);
-            InvalidateRect(hwnd, null(), 0);
+            if i18n::style::bar_opacity() > 0 {
+                liquid::refresh(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
         }
         WM_TIMER if wp == 42 => {
             KillTimer(hwnd, 42);
@@ -1191,7 +1194,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp == 3 => fs_update(hwnd),
         WM_TIMER if wp == tray::hover::TIMER => tray::hover::show(hwnd),
         WM_TIMER if wp == 44 => edge_watch(hwnd),
-        WM_TIMER if wp == 45 => drop_target::bring_rest(hwnd), // a drag rested on an app button: its first window comes forward
+        WM_TIMER if wp == drop_target::DROP_REST_TIMER => drop_target::bring_rest(hwnd), // a drag rested on an app button: its first window comes forward
         WM_TIMER if wp == 46 => drop_target::drag_tick(), // a drag is over the bar: its picture stays above the bar, the cancel is polled
         EXPLORER_GONE => explorer_gone(hwnd),
         CLOSE_HOST => if wp == 0 { release_host(hwnd); } else { restore_host(); },
@@ -2683,5 +2686,17 @@ mod announce_tests {
         let mut resized = base;
         resized.glass_dock = 54;
         assert!(super::chrome_state_changed(Some(base), resized));
+    }
+
+    #[test]
+    fn bar_timer_ids_for_host_chrome_and_drop_target_are_distinct() {
+        let reserved = [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 41, 42, 43, 44, 46, 47];
+        let ours = [super::HOST_TIMER, super::CHROME_SYNC_TIMER, super::drop_target::DROP_REST_TIMER];
+        for i in 0..ours.len() {
+            assert!(!reserved.contains(&ours[i]), "timer {} collides with reserved id", ours[i]);
+            for j in (i + 1)..ours.len() {
+                assert_ne!(ours[i], ours[j], "timer ids must be pairwise distinct");
+            }
+        }
     }
 }

@@ -183,6 +183,18 @@ impl Pacer {
         }
     }
 
+    fn record_request(&self, hwnd: HWND, slot: u8) -> (bool, bool) {
+        let s = &self.slots[slot as usize];
+        let prev = s.hwnd.swap(hwnd as isize, Ordering::AcqRel);
+        let was_active = s.active.swap(true, Ordering::AcqRel);
+        let changed = !was_active || prev != hwnd as isize;
+        if changed {
+            // Drop any stale pending flag left by a destroyed/previous window so the new hwnd ticks immediately.
+            s.pending.store(false, Ordering::Release);
+        }
+        (changed, was_active)
+    }
+
     pub fn any_active(&self) -> bool {
         self.slots.iter().any(|s| s.active.load(Ordering::Acquire))
     }
@@ -360,10 +372,8 @@ pub fn request(hwnd: HWND, slot: u8) {
         return;
     }
     let p = global();
-    let s = &p.slots[idx];
-    let prev = s.hwnd.swap(hwnd as isize, Ordering::AcqRel);
-    let was_active = s.active.swap(true, Ordering::AcqRel);
-    if !was_active || prev != hwnd as isize {
+    let (changed, was_active) = p.record_request(hwnd, slot);
+    if changed {
         // Keep the fallback timer aligned with the target display (RDP or DWM without composition).
         unsafe { update_refresh_hz(hwnd) };
     }
@@ -501,5 +511,27 @@ mod tests {
     fn slot_count_supports_24_concurrent_slots() {
         assert_eq!(SLOT_COUNT, 24);
         assert!(global().slots.len() >= 24);
+    }
+
+    #[test]
+    fn request_resets_pending_when_hwnd_changes_or_reactivates() {
+        let p = Pacer::new();
+        let s = &p.slots[0];
+        // Active with hwnd=1 and stale pending=true -> switching to hwnd=2 clears pending.
+        s.hwnd.store(1, Ordering::Release);
+        s.active.store(true, Ordering::Release);
+        s.pending.store(true, Ordering::Release);
+        let (refresh, was_active) = p.record_request(2usize as HWND, 0);
+        assert!(refresh && was_active);
+        assert_eq!(s.hwnd.load(Ordering::Acquire), 2);
+        assert!(!s.pending.load(Ordering::Acquire));
+
+        // Same hwnd=2 while inactive with stale pending=true -> reactivation clears pending.
+        s.active.store(false, Ordering::Release);
+        s.pending.store(true, Ordering::Release);
+        let (refresh, was_active) = p.record_request(2usize as HWND, 0);
+        assert!(refresh && !was_active);
+        assert!(s.active.load(Ordering::Acquire));
+        assert!(!s.pending.load(Ordering::Acquire));
     }
 }
